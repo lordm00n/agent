@@ -1,0 +1,141 @@
+"""核心 agent loop:流式请求模型 → 收集工具调用 → 执行 → 结果回填 → 循环。
+
+一个 turn = 一次完整的模型流式响应(+ 其工具执行)。
+终止条件:模型不再发起工具调用(纯文本回答)即 done;
+超过 max_turns 视为失控,发 error 事件。所有事件通过 async generator
+yield 给上层(api 层直接转成 SSE 推给客户端)。
+"""
+
+import json
+from collections.abc import AsyncIterator
+
+from server.agent.context import ToolCall, assistant_message, tool_result_message
+from server.agent.events import (
+    AgentEvent,
+    DoneEvent,
+    ErrorEvent,
+    TextDeltaEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+)
+from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+
+# finish_reason == "length" 时模型输出被 max_tokens 截断,流里的工具调用参数
+# 可能是不完整的 JSON(甚至“碰巧”能解析)。这类调用一律不执行,统一回填
+# 此错误让模型重新发(参考 pi #6285 的教训)。
+TRUNCATED_ERROR = (
+    "tool call was not executed: the response hit the output token limit, "
+    "so its arguments may be truncated; re-issue the tool call"
+)
+
+
+def _assemble(calls: dict[int, dict]) -> list[tuple[str, str, str]]:
+    """把按 index 累积的流式分片拼成完整调用,返回 (id, name, raw_args) 列表。
+
+    流式协议下,同一次工具调用的 id/name 只在首个分片出现,arguments
+    会被切成任意多段陆续到达,所以收集阶段必须按 index 聚合、逐片段拼接。
+    """
+    result = []
+    for index in sorted(calls):
+        c = calls[index]
+        result.append(
+            (c["id"] or f"call_{index}", c["name"] or "", "".join(c["fragments"]))
+        )
+    return result
+
+
+def _parse_args(raw: str) -> tuple[dict | None, str | None]:
+    """解析工具参数 JSON;返回 (args, problem),两者恰好一个为 None。
+
+    解析失败在这里就地降级为 problem 文本,由调用方决定回填错误
+    —— 保证模型给坏参数时循环不中断,它自己能看到报错并重试。
+    """
+    try:
+        args = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, f"invalid tool arguments JSON: {raw!r}"
+    if not isinstance(args, dict):
+        return None, f"tool arguments must be a JSON object, got: {raw!r}"
+    return args, None
+
+
+async def agent_loop(
+    messages: list,
+    client,
+    registry,
+    max_turns: int = 20,
+) -> AsyncIterator[AgentEvent]:
+    """跑完整的工具调用循环,yield AgentEvent 直到 done/error。
+
+    messages 会被就地修改并随 DoneEvent 返回,客户端下次请求
+    原样传回即可延续会话(服务端无状态)。
+    """
+    try:
+        # 一个 turn = 一次模型流式响应。for 上限是 max_turns 保险丝:
+        # 模型若无限要求调工具,循环也能终止。
+        for _ in range(max_turns):
+            text_parts: list[str] = []  # 本轮的文本增量累积(拼完整回答用)
+            calls: dict[int, dict] = {}  # 本轮工具调用,index → {id, name, fragments}
+            finish_reason = None
+
+            # 消费一条完整的模型流。registry.schemas() 把工具定义
+            # 转成 OpenAI tools 参数;事件已在 llm 层翻译成统一类型。
+            async for event in client.stream(messages, registry.schemas()):
+                match event:
+                    # 文本增量:即时透传给上层(客户端打字机效果),同时留底拼接完整回答
+                    case TextDelta(content=content):
+                        text_parts.append(content)
+                        yield TextDeltaEvent(content=content)
+                    # 工具调用分片:首片带 id/name,后续片只有 arguments 片段 —— 按 index 聚合
+                    case ToolCallDelta(index=index, id=id, name=name, args_fragment=frag):
+                        slot = calls.setdefault(index, {"id": None, "name": None, "fragments": []})
+                        slot["id"] = id or slot["id"]
+                        slot["name"] = name or slot["name"]
+                        slot["fragments"].append(frag)
+                    case Finish(reason=reason):
+                        finish_reason = reason
+
+            # 流结束:先拼出完整回答文本,再把本轮(连同工具调用)写入历史。
+            # 注意 OpenAI 协议要求 arguments 是 JSON 字符串,assistant_message 负责编码;
+            # 这条消息必须入历史,下一轮模型才知道自己发过什么调用。
+            content = "".join(text_parts) or None
+            pending = [
+                (id, name, raw, *_parse_args(raw)) for id, name, raw in _assemble(calls)
+            ]
+            messages.append(
+                assistant_message(content, [ToolCall(id, name, args or {}) for id, name, _raw, args, _p in pending])
+            )
+
+            # 没有工具调用 = 模型认为任务完成,发 done 并结束。
+            # done 携带完整历史,客户端下次请求原样传回。
+            if not pending:
+                yield DoneEvent(messages=messages)
+                return
+
+            # 逐个执行本轮的工具调用(顺序执行,按模型给出的顺序回填)。
+            # 三个失败分支都产出 error JSON 字符串而不是抛异常:
+            #   1. truncated —— 输出被截断,参数不可信,不执行
+            #   2. problem  —— 参数 JSON 解析失败,让模型重发
+            #   3. registry.execute —— 工具内部异常在 registry 层已被兜底
+            # 每个结果立刻回填历史:OpenAI 要求 assistant 的每个 tool_call
+            # 都有对应的 tool 消息,缺一条 API 就拒绝下一轮请求。
+            truncated = finish_reason == "length"
+            for id, name, _raw, args, problem in pending:
+                yield ToolStartEvent(id=id, name=name, args=args or {})
+                if truncated:
+                    result = json.dumps({"error": TRUNCATED_ERROR})
+                elif problem:
+                    result = json.dumps({"error": problem}, ensure_ascii=False)
+                else:
+                    result = await registry.execute(name, args)
+                yield ToolEndEvent(id=id, result=result)
+                messages.append(tool_result_message(id, result))
+            # 工具结果已入历史,回到循环顶部发起下一轮模型请求 ——
+            # 模型看到结果后或继续调工具,或给出最终回答。
+
+        # 走到这里说明 max_turns 用尽仍在要工具:视为失控,不再无限循环。
+        yield ErrorEvent(message=f"max turns ({max_turns}) exceeded")
+    # 任何未预期异常(如 llm 流中途断掉)统一转成 error 事件终止流,
+    # 上层客户端永远收到结构化终点,而不是断流。
+    except Exception as e:
+        yield ErrorEvent(message=f"agent loop failed: {e}")
