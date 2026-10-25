@@ -1,5 +1,7 @@
 """settings 模块:环境变量 / .env 配置加载。"""
 
+import os
+
 import pytest
 
 from server.settings import Settings, load_settings
@@ -19,8 +21,11 @@ def test_load_settings_reads_env_vars(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://opencode.ai/zen/v1")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-5-nano")
+    monkeypatch.setenv("WORKSPACE_ROOT", "/tmp/ws")
     s = load_settings()
-    assert s == Settings(api_key="sk-test", base_url="https://opencode.ai/zen/v1", model="gpt-5-nano")
+    assert s == Settings(
+        api_key="sk-test", base_url="https://opencode.ai/zen/v1", model="gpt-5-nano", workspace_root="/tmp/ws"
+    )
 
 
 # base_url 不设置时应为 None —— openai SDK 收到 None 时用官方地址
@@ -29,9 +34,11 @@ def test_load_settings_defaults(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
     s = load_settings()
     assert s.base_url is None
     assert s.model == "gpt-4o-mini"
+    assert s.workspace_root == os.getcwd()
 
 
 # 缺 API key 必须立刻报错,而不是等到第一次调模型时才神秘失败

@@ -16,8 +16,9 @@ from server.tools.builtin import default_registry
 def create_app(llm=None, registry=None, settings: Settings | None = None) -> FastAPI:
     """Wire the app; llm/registry injectable for tests."""
     app = FastAPI(title="agent")
-    llm = llm or OpenAIClient(settings or load_settings())
-    registry = registry or default_registry()
+    settings = settings or load_settings()
+    llm = llm or OpenAIClient(settings)
+    registry = registry or default_registry(settings.workspace_root)
 
     async def sse(req: ChatRequest) -> StreamingResponse:
         async def gen() -> AsyncIterator[str]:

@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from server.llm.openai_client import Finish, OpenAIClient, TextDelta, ToolCallDelta
 from server.settings import Settings
 
-SETTINGS = Settings(api_key="sk-test", base_url=None, model="gpt-4o-mini")
+SETTINGS = Settings(api_key="sk-test", base_url=None, model="gpt-4o-mini", workspace_root="/tmp")
 
 
 class FakeStream:

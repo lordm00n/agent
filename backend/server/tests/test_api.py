@@ -3,9 +3,16 @@
 import json
 
 import httpx
+import pytest
 
 from server.api.app import create_app
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+
+
+@pytest.fixture(autouse=True)
+def _fake_api_key(monkeypatch):
+    """create_app 会加载 settings;测试没有真实 key,给个假的。"""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 
 
 class FakeLLM:

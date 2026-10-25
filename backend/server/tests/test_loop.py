@@ -43,7 +43,7 @@ async def _collect(gen):
 async def test_plain_text_round_trips():
     llm = FakeLLM([[TextDelta("你好"), Finish(reason="stop")]])
     messages = [{"role": "user", "content": "hi"}]
-    events = await _collect(agent_loop(messages, llm, default_registry()))
+    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
     assert events == [
         TextDeltaEvent(content="你好"),
         DoneEvent(messages=[
@@ -61,7 +61,7 @@ async def test_tool_call_round():
         [TextDelta("it is noon"), Finish(reason="stop")],
     ])
     messages = [{"role": "user", "content": "what time is it"}]
-    events = await _collect(agent_loop(messages, llm, default_registry()))
+    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
 
     kinds = [type(e) for e in events]
     assert kinds == [ToolStartEvent, ToolEndEvent, TextDeltaEvent, DoneEvent]
@@ -93,7 +93,7 @@ async def test_multiple_tool_calls():
         ],
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry()))
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
     starts = [e for e in events if isinstance(e, ToolStartEvent)]
     assert [s.id for s in starts] == ["c1", "c2"]
     # 两个 tool result 都进了历史,末尾是第二轮的最终 assistant 回复
@@ -107,7 +107,7 @@ async def test_invalid_tool_args_return_error():
         _tool_call_events(args="not-json"),
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry()))
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
     tool_end = events[1]
     assert "error" in tool_end.result
     # 模型第二次请求能看到该 error
@@ -121,7 +121,7 @@ async def test_length_truncated_tool_calls_not_executed():
         _tool_call_events(finish="length"),
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry()))
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
     tool_end = events[1]
     # 工具结果是一条说明截断的 error,且模型在下一轮可以重试
     assert "truncated" in tool_end.result
@@ -132,7 +132,7 @@ async def test_max_turns_fuse():
     endless = [_tool_call_events() for _ in range(100)]
     llm = FakeLLM(endless)
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], llm, default_registry(), max_turns=3)
+        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), max_turns=3)
     )
     assert isinstance(events[-1], ErrorEvent)
     assert "max turns" in events[-1].message
@@ -146,6 +146,6 @@ async def test_llm_error_yields_error_event():
             raise RuntimeError("provider down")
 
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], ExplodingLLM(), default_registry())
+        agent_loop([{"role": "user", "content": "x"}], ExplodingLLM(), default_registry("/tmp"))
     )
     assert isinstance(events[-1], ErrorEvent)

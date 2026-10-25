@@ -13,6 +13,7 @@ class Settings:
     api_key: str
     base_url: str | None
     model: str
+    workspace_root: str
 
 
 def load_settings() -> Settings:
@@ -25,4 +26,5 @@ def load_settings() -> Settings:
         api_key=api_key,
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
         model=os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL,
+        workspace_root=os.environ.get("WORKSPACE_ROOT") or os.getcwd(),
     )

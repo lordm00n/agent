@@ -2,14 +2,19 @@
 
 from datetime import datetime, timezone
 
+from .bash import make_bash_tool
+from .edit import make_edit_tool
+from .read import make_read_tool
 from .registry import Tool, ToolRegistry
+from .write import make_write_tool
 
 
 def _get_current_time(args: dict) -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def default_registry() -> ToolRegistry:
+def default_registry(cwd: str) -> ToolRegistry:
+    """Register all built-in tools, file tools bound to cwd."""
     reg = ToolRegistry()
     reg.register(
         Tool(
@@ -19,4 +24,6 @@ def default_registry() -> ToolRegistry:
             fn=_get_current_time,
         )
     )
+    for make in (make_read_tool, make_bash_tool, make_edit_tool, make_write_tool):
+        reg.register(make(cwd))
     return reg
