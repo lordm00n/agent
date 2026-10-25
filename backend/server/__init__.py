@@ -1,5 +1,5 @@
 """Agent backend server."""
 
-from server.api.app import main
+from server.main import main
 
 __all__ = ["main"]

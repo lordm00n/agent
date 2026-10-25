@@ -1,4 +1,4 @@
-"""HTTP request/response schemas."""
+"""Chat schemas."""
 
 from pydantic import BaseModel, Field
 

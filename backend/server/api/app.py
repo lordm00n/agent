@@ -1,9 +1,29 @@
-"""App assembly and entry point."""
+"""App factory:装配路由与依赖,不含业务逻辑。"""
 
-import uvicorn
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from server.api.routes import create_app
+from server.api.routes import agents, chat
+from server.db.base import make_engine, make_session_factory
+from server.llm.openai_client import OpenAIClient
+from server.settings import Settings, load_settings
+from server.tools.builtin import default_registry
 
 
-def main() -> None:
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+def create_app(
+    llm=None,
+    registry=None,
+    settings: Settings | None = None,
+    session_factory: async_sessionmaker | None = None,
+) -> FastAPI:
+    """Wire the app; llm/registry/session_factory injectable for tests."""
+    settings = settings or load_settings()
+    if session_factory is None:
+        session_factory = make_session_factory(make_engine(settings.database_url))
+    app = FastAPI(title="agent")
+    app.state.llm = llm or OpenAIClient(settings)
+    app.state.registry = registry or default_registry(settings.workspace_root)
+    app.state.session_factory = session_factory
+    app.include_router(agents.router)
+    app.include_router(chat.router)
+    return app

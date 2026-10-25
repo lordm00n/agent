@@ -15,23 +15,30 @@ def _no_dotenv(monkeypatch):
     monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
 
 
-# 正常路径:三个环境变量都提供时,原样读取
+# 正常路径:全部环境变量都提供时,原样读取
 # (base_url 为空表示走 OpenAI 官方默认地址)
 def test_load_settings_reads_env_vars(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://opencode.ai/zen/v1")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-5-nano")
     monkeypatch.setenv("WORKSPACE_ROOT", "/tmp/ws")
+    monkeypatch.setenv("DATABASE_URL", "mysql+asyncmy://u:p@localhost/agent")
     s = load_settings()
     assert s == Settings(
-        api_key="sk-test", base_url="https://opencode.ai/zen/v1", model="gpt-5-nano", workspace_root="/tmp/ws"
+        api_key="sk-test",
+        base_url="https://opencode.ai/zen/v1",
+        model="gpt-5-nano",
+        workspace_root="/tmp/ws",
+        database_url="mysql+asyncmy://u:p@localhost/agent",
     )
 
 
-# base_url 不设置时应为 None —— openai SDK 收到 None 时用官方地址
-# model 不设置时使用默认值,免得本地开发必须配全三个变量
+# 可选项缺省:base_url=None(走官方地址)、model 用默认、workspace 用 cwd
+# DATABASE_URL 是必填项,缺了必须启动即报错
+# (缺 OPENAI_API_KEY 的报错在下一个测试覆盖)
 def test_load_settings_defaults(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
     monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
@@ -41,11 +48,14 @@ def test_load_settings_defaults(monkeypatch):
     assert s.workspace_root == os.getcwd()
 
 
-# 缺 API key 必须立刻报错,而不是等到第一次调模型时才神秘失败
-def test_load_settings_missing_key_raises(monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+# 缺必填项必须立刻报错,而不是等到第一次用到时才神秘失败
+@pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "DATABASE_URL"])
+def test_load_settings_missing_required_raises(monkeypatch, missing):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
+    monkeypatch.delenv(missing, raising=False)
     try:
         load_settings()
         raise AssertionError("expected ValueError")
     except ValueError as e:
-        assert "OPENAI_API_KEY" in str(e)
+        assert missing in str(e)

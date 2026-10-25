@@ -11,6 +11,10 @@ class ToolCall:
     args: dict
 
 
+def system_message(content: str) -> dict:
+    return {"role": "system", "content": content}
+
+
 def user_message(content: str) -> dict:
     return {"role": "user", "content": content}
 
