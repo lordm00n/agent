@@ -20,6 +20,7 @@
 | 页面 | area | severity | 摘要 |
 |---|---|---|---|
 | [general-test-required](guardrails/general-test-required.md) | general | must | 行为改动必须附带 pytest 测试;每个测试必须有注释说明意图,方便 review |
+| [backend-logic-placement](guardrails/backend-logic-placement.md) | backend | should | 不设 services 目录:逻辑按包分工存放,领域规则出现时住进所属概念的包 |
 
 ## 维护规则
 
