@@ -24,6 +24,8 @@ def create_app(
     app.state.llm = llm or OpenAIClient(settings)
     app.state.registry = registry or default_registry(settings.workspace_root)
     app.state.session_factory = session_factory
+    # chat 路由此处扫描 skills roots(<workspace_root>/.agents/skills),不重新加载 settings
+    app.state.workspace_root = settings.workspace_root
     app.include_router(agents.router)
     app.include_router(chat.router)
     return app

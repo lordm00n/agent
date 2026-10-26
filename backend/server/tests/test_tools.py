@@ -21,9 +21,9 @@ def test_registry_schemas_match_openai_format(tmp_path):
     assert fn["name"] == "get_current_time"
     assert "description" in fn
     assert fn["parameters"]["type"] == "object"
-    # 验收标准:5 个内置工具全部注册
+    # 验收标准:全部内置工具注册(5 个文件/系统工具 + skill)
     assert {s["function"]["name"] for s in schemas} == {
-        "get_current_time", "read", "bash", "edit", "write"
+        "get_current_time", "read", "bash", "edit", "write", "skill"
     }
 
 

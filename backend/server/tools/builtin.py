@@ -8,6 +8,9 @@ from .read import make_read_tool
 from .registry import Tool, ToolRegistry
 from .write import make_write_tool
 
+# skills 是独立领域包(逻辑住自己的包,见 backend-logic-placement),这里只做注册
+from ..skills.tool import make_skill_tool
+
 
 def _get_current_time(args: dict) -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -24,6 +27,6 @@ def default_registry(cwd: str) -> ToolRegistry:
             fn=_get_current_time,
         )
     )
-    for make in (make_read_tool, make_bash_tool, make_edit_tool, make_write_tool):
+    for make in (make_read_tool, make_bash_tool, make_edit_tool, make_write_tool, make_skill_tool):
         reg.register(make(cwd))
     return reg

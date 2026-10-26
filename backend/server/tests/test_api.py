@@ -22,8 +22,8 @@ class FakeLLM:
             yield event
 
 
-async def _chat(session_factory, llm, agent_id, body):
-    app = create_app(llm=llm, session_factory=session_factory)
+async def _chat(session_factory, llm, agent_id, body, settings=None):
+    app = create_app(llm=llm, session_factory=session_factory, settings=settings)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.post(f"/api/v1/agents/{agent_id}/chat", json=body)
@@ -72,12 +72,21 @@ async def test_chat_streams_tool_events(session_factory):
 
 
 # system_prompt 注入:LLM 收到的历史头部是 system 消息;
-# done 事件的 messages 把它剥掉 —— 客户端原样回传,契约保持“回传=收到的”
-async def test_chat_injects_system_prompt(session_factory):
+# done 事件的 messages 把它剥掉 —— 客户端原样回传,契约保持“回传=收到的”。
+# HOME 与 workspace_root 都指向空目录:chat 路由两个 skills roots 全部隔离,
+# 不受本机 ~/.agents/skills 真实 skill 干扰。
+async def test_chat_injects_system_prompt(session_factory, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     agent = await _make_agent(session_factory, system_prompt="you write")
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
-    resp = await _chat(session_factory, llm, agent.id, {"messages": [{"role": "user", "content": "hello"}]})
+    resp = await _chat(
+        session_factory, llm, agent.id,
+        {"messages": [{"role": "user", "content": "hello"}]},
+        settings=_skills_settings(tmp_path),
+    )
     assert llm.seen_messages[0] == {"role": "system", "content": "you write"}
+    events = _parse_sse(resp.text)
+    assert events[-1]["messages"][0]["role"] == "user"
     events = _parse_sse(resp.text)
     assert events[-1]["messages"][0]["role"] == "user"
 
@@ -112,3 +121,67 @@ async def test_chat_rejects_bad_messages_type(session_factory):
     agent = await _make_agent(session_factory)
     resp = await _chat(session_factory, FakeLLM([]), agent.id, {"messages": "not-a-list"})
     assert resp.status_code == 422
+
+
+# ---------- skills 接线(workspace_root 下发现 skill)----------
+
+
+def _skills_settings(tmp_path) -> "Settings":
+    """可控 workspace_root 的 settings:chat 路由从它扫 <root>/.agents/skills。"""
+    from server.settings import Settings
+
+    return Settings(
+        api_key="sk-test",
+        base_url=None,
+        model="test",
+        workspace_root=str(tmp_path),
+        database_url="sqlite+aiosqlite://",
+    )
+
+
+def _isolate_home(monkeypatch, tmp_path):
+    """HOME 指向空目录,隔离 user root ~/.agents/skills(不受本机真实 skill 干扰)。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+
+
+def _make_demo_skill(tmp_path):
+    d = tmp_path / ".agents" / "skills" / "demo"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Demo skill.\n---\nstep for $ARGUMENTS", encoding="utf-8"
+    )
+
+
+async def _chat_with_app(app, agent_id, body):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.post(f"/api/v1/agents/{agent_id}/chat", json=body)
+
+
+# skills 段追加到 agent system_prompt 尾部:同一条 system 消息,元数据不进历史
+async def test_chat_appends_skills_section(session_factory, tmp_path, monkeypatch):
+    _isolate_home(monkeypatch, tmp_path)
+    _make_demo_skill(tmp_path)
+    agent = await _make_agent(session_factory, system_prompt="you write")
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    app = create_app(llm=llm, session_factory=session_factory, settings=_skills_settings(tmp_path))
+    await _chat_with_app(app, agent.id, {"messages": [{"role": "user", "content": "hello"}]})
+    sys = llm.seen_messages[0]["content"]
+    assert sys.startswith("you write")
+    assert "<skills>" in sys and "- demo: Demo skill." in sys
+
+
+# /skill:name 在最后一条 user 消息中被展开:命令子串移除,块含替换后的正文
+async def test_chat_expands_skill_command(session_factory, tmp_path, monkeypatch):
+    _isolate_home(monkeypatch, tmp_path)
+    _make_demo_skill(tmp_path)
+    agent = await _make_agent(session_factory)
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    app = create_app(llm=llm, session_factory=session_factory, settings=_skills_settings(tmp_path))
+    await _chat_with_app(
+        app, agent.id, {"messages": [{"role": "user", "content": "/skill:demo fix it"}]}
+    )
+    last_user = [m for m in llm.seen_messages if m["role"] == "user"][-1]
+    assert "/skill:demo" not in last_user["content"]
+    assert 'loaded_skill name="demo"' in last_user["content"]
+    assert "step for fix it" in last_user["content"]
