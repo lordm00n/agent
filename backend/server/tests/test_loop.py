@@ -1,5 +1,6 @@
 """agent loop 核心测试:用 FakeLLM 驱动,不依赖真实 API。"""
 
+import asyncio
 import json
 
 from server.agent.context import ToolCall
@@ -7,6 +8,7 @@ from server.agent.events import DoneEvent, ErrorEvent, TextDeltaEvent, ToolEndEv
 from server.agent.loop import agent_loop
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
 from server.tools.builtin import default_registry
+from server.tools.registry import Tool, ToolRegistry
 
 
 class FakeLLM:
@@ -149,3 +151,123 @@ async def test_llm_error_yields_error_event():
         agent_loop([{"role": "user", "content": "x"}], ExplodingLLM(), default_registry("/tmp"))
     )
     assert isinstance(events[-1], ErrorEvent)
+
+
+# ---- 并发执行(场景 8-12)----
+
+
+def _tracking_registry(specs: dict[str, tuple[str, float]]):
+    """构造记录并发度的测试工具。specs: name → (execution_mode, sleep秒)。
+
+    每个工具执行时 tracker["active"] +1,sleep 后 -1;tracker["max_active"]
+    记录峰值 —— 串行执行时峰值恒为 1,真并发时为 2,以此断言执行方式
+    (不依赖墙钟时间,避免 CI 抖动)。
+    """
+    tracker = {"active": 0, "max_active": 0}
+    reg = ToolRegistry()
+    for name, (mode, delay) in specs.items():
+        async def fn(args, _name=name, _delay=delay):
+            tracker["active"] += 1
+            tracker["max_active"] = max(tracker["max_active"], tracker["active"])
+            await asyncio.sleep(_delay)
+            tracker["active"] -= 1
+            return _name
+
+        reg.register(Tool(
+            name=name,
+            description=name,
+            parameters={"type": "object", "properties": {}, "required": []},
+            fn=fn,
+            execution_mode=mode,
+        ))
+    return reg, tracker
+
+
+def _two_call_turn(name1="t1", name2="t2"):
+    """一轮包含两个工具调用的模型流(index 0/1 各一个)。"""
+    return [
+        ToolCallDelta(index=0, id="c1", name=name1, args_fragment=""),
+        ToolCallDelta(index=1, id="c2", name=name2, args_fragment=""),
+        ToolCallDelta(index=0, id=None, name=None, args_fragment="{}"),
+        ToolCallDelta(index=1, id=None, name=None, args_fragment="{}"),
+        Finish(reason="tool_calls"),
+    ]
+
+
+# 场景 8:全 parallel 批 —— 并发执行(峰值并发度 2);
+# ToolEnd 按完成顺序(c2 快先出),但历史中的 tool 消息仍按批内原始顺序 c1, c2
+async def test_parallel_batch_runs_concurrently():
+    reg, tracker = _tracking_registry({"t1": ("parallel", 0.1), "t2": ("parallel", 0.01)})
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+
+    assert tracker["max_active"] == 2
+    # ToolStart 按批内顺序全部先发出
+    starts = [e for e in events if isinstance(e, ToolStartEvent)]
+    assert [s.id for s in starts] == ["c1", "c2"]
+    # ToolEnd 按完成顺序:t2 更快,先出 c2
+    ends = [e for e in events if isinstance(e, ToolEndEvent)]
+    assert [e.id for e in ends] == ["c2", "c1"]
+    # 历史中的 tool 消息顺序与 tool_calls 一致(部分模型对顺序敏感)
+    final = events[-1].messages
+    tool_msgs = [m for m in final if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2"]
+
+
+# 场景 9:混合批整批降级 —— 批内含任一 sequential 工具时,所有调用串行执行
+async def test_mixed_batch_degrades_to_sequential():
+    reg, tracker = _tracking_registry({"t1": ("parallel", 0.05), "t2": ("sequential", 0.05)})
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+
+    assert tracker["max_active"] == 1
+    # 串行路径下 ToolStart/ToolEnd 严格交替且按批内顺序
+    lifecycle = [e for e in events if isinstance(e, (ToolStartEvent, ToolEndEvent))]
+    assert [type(e) for e in lifecycle] == [ToolStartEvent, ToolEndEvent, ToolStartEvent, ToolEndEvent]
+    assert [e.id for e in lifecycle] == ["c1", "c1", "c2", "c2"]
+
+
+# 场景 10:全局 sequential 开关 —— tool_execution="sequential" 时全 parallel 批也串行
+async def test_global_sequential_mode_forces_serial():
+    reg, tracker = _tracking_registry({"t1": ("parallel", 0.05), "t2": ("parallel", 0.05)})
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, reg, tool_execution="sequential")
+    )
+    assert tracker["max_active"] == 1
+
+
+# 场景 11:并发批错误隔离 —— 一个工具抛异常,其余正常完成;
+# 异常调用回填 error JSON(registry 围栏),循环不中断走到 done
+async def test_parallel_batch_error_isolation():
+    reg, _tracker = _tracking_registry({"t2": ("parallel", 0.01)})
+
+    async def boom(args):
+        raise ValueError("kaboom")
+
+    reg.register(Tool(
+        name="t1",
+        description="always fails",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=boom,
+        execution_mode="parallel",
+    ))
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+
+    assert isinstance(events[-1], DoneEvent)
+    final = events[-1].messages
+    tool_msgs = [m for m in final if m["role"] == "tool"]
+    assert "error" in tool_msgs[0]["content"]  # c1 = t1 失败
+    assert "t2" in tool_msgs[1]["content"]  # c2 = t2 正常
+
+
+# 场景 12:并发批中的未知工具 —— 按 parallel 处理不炸循环,registry 兜底成 error
+async def test_parallel_batch_unknown_tool_returns_error():
+    reg, _tracker = _tracking_registry({"t2": ("parallel", 0.01)})
+    llm = FakeLLM([_two_call_turn(name1="ghost"), [Finish(reason="stop")]])
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+
+    assert isinstance(events[-1], DoneEvent)
+    tool_msgs = [m for m in events[-1].messages if m["role"] == "tool"]
+    assert "unknown tool" in tool_msgs[0]["content"]

@@ -65,4 +65,5 @@ def make_skill_tool(cwd: str, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
             "required": ["name"],
         },
         fn=fn,
+        execution_mode="parallel",  # 只读 skill 文件,不写
     )

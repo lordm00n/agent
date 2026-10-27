@@ -25,6 +25,7 @@ def default_registry(cwd: str) -> ToolRegistry:
             description="Get the current UTC time in ISO 8601 format.",
             parameters={"type": "object", "properties": {}, "required": []},
             fn=_get_current_time,
+            execution_mode="parallel",  # 无状态纯函数
         )
     )
     for make in (make_read_tool, make_bash_tool, make_edit_tool, make_write_tool, make_skill_tool):

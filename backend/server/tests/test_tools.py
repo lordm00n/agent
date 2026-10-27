@@ -90,6 +90,29 @@ async def test_builtin_get_current_time(tmp_path):
     assert "T" in result["result"]
 
 
+# 并发模式默认值:Tool 不显式传 execution_mode 时是 sequential ——
+# 保守默认,新工具忘声明自动走串行安全路径
+def test_execution_mode_defaults_to_sequential():
+    tool = Tool(
+        name="t",
+        description="t",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=lambda args: None,
+    )
+    assert tool.execution_mode == "sequential"
+
+
+# 内置工具的并发声明:只读工具(read/skill/get_current_time)可并发,
+# 有副作用的(write/edit/bash)必须串行;未知工具名查不到返回 None
+def test_builtin_execution_modes(tmp_path):
+    reg = default_registry(str(tmp_path))
+    for name in ("read", "skill", "get_current_time"):
+        assert reg.execution_mode(name) == "parallel", name
+    for name in ("write", "edit", "bash"):
+        assert reg.execution_mode(name) == "sequential", name
+    assert reg.execution_mode("nope") is None
+
+
 # cwd 通过组装入口传给每个文件工具:read 能读到 tmp_path 下的文件
 async def test_default_registry_wires_cwd(tmp_path):
     (tmp_path / "f.txt").write_text("hi\n")

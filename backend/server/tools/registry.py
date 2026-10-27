@@ -3,7 +3,9 @@
 import inspect
 import json
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
+
+ExecutionMode = Literal["parallel", "sequential"]
 
 
 @dataclass
@@ -12,6 +14,9 @@ class Tool:
     description: str
     parameters: dict
     fn: Callable[[dict], Any]
+    # 默认 sequential(保守):新工具忘声明时自动走串行安全路径;
+    # 只有确认与其他调用并发不会产生副作用冲突的工具才标 parallel
+    execution_mode: ExecutionMode = "sequential"
 
 
 _TYPE_CHECKS = {
@@ -32,6 +37,11 @@ class ToolRegistry:
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
+
+    def execution_mode(self, name: str) -> ExecutionMode | None:
+        """工具声明的并发模式;未知工具返回 None(loop 视同 parallel,由 execute 兜底成 error)。"""
+        tool = self._tools.get(name)
+        return tool.execution_mode if tool else None
 
     def schemas(self) -> list[dict]:
         """OpenAI `tools` parameter format."""

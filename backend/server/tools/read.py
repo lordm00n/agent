@@ -36,4 +36,5 @@ def make_read_tool(cwd: str, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
             "required": ["path"],
         },
         fn=fn,
+        execution_mode="parallel",  # 纯读取,无副作用
     )

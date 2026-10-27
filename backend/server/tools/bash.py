@@ -50,4 +50,5 @@ def make_bash_tool(
             "required": ["command"],
         },
         fn=fn,
+        execution_mode="sequential",  # 任意副作用(写文件/改环境/起进程),引擎层必须兜底
     )

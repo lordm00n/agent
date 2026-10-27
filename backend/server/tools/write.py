@@ -29,4 +29,5 @@ def make_write_tool(cwd: str) -> Tool:
             "required": ["path", "content"],
         },
         fn=fn,
+        execution_mode="sequential",  # 写文件有副作用,并发写/读写会竞态(显式声明,默认也是 sequential)
     )

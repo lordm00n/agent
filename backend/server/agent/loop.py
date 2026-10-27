@@ -6,6 +6,7 @@
 yield 给上层(api 层直接转成 SSE 推给客户端)。
 """
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 
@@ -64,6 +65,7 @@ async def agent_loop(
     client,
     registry,
     max_turns: int = 20,
+    tool_execution: str = "parallel",
 ) -> AsyncIterator[AgentEvent]:
     """跑完整的工具调用循环,yield AgentEvent 直到 done/error。
 
@@ -112,24 +114,54 @@ async def agent_loop(
                 yield DoneEvent(messages=messages)
                 return
 
-            # 逐个执行本轮的工具调用(顺序执行,按模型给出的顺序回填)。
-            # 三个失败分支都产出 error JSON 字符串而不是抛异常:
-            #   1. truncated —— 输出被截断,参数不可信,不执行
-            #   2. problem  —— 参数 JSON 解析失败,让模型重发
-            #   3. registry.execute —— 工具内部异常在 registry 层已被兜底
-            # 每个结果立刻回填历史:OpenAI 要求 assistant 的每个 tool_call
-            # 都有对应的 tool 消息,缺一条 API 就拒绝下一轮请求。
             truncated = finish_reason == "length"
-            for id, name, _raw, args, problem in pending:
-                yield ToolStartEvent(id=id, name=name, args=args or {})
+
+            async def _result(name, args, problem):
+                """单个调用的结果 JSON 字符串;三个失败分支都产出 error JSON 而不是抛异常:
+                1. truncated —— 输出被截断,参数不可信,不执行
+                2. problem  —— 参数 JSON 解析失败,让模型重发
+                3. registry.execute —— 工具内部异常在 registry 层已被兜底"""
                 if truncated:
-                    result = json.dumps({"error": TRUNCATED_ERROR})
-                elif problem:
-                    result = json.dumps({"error": problem}, ensure_ascii=False)
-                else:
-                    result = await registry.execute(name, args)
-                yield ToolEndEvent(id=id, result=result)
-                messages.append(tool_result_message(id, result))
+                    return json.dumps({"error": TRUNCATED_ERROR})
+                if problem:
+                    return json.dumps({"error": problem}, ensure_ascii=False)
+                return await registry.execute(name, args)
+
+            # 执行模式分流(抄 pi 的整批降级策略):全局 parallel 且批内
+            # 无任何 sequential 工具时才并发;否则整批串行。
+            # 未知工具名 execution_mode 返回 None,视同 parallel —— 实际不会执行,
+            # registry 直接兜底成 error,无副作用。
+            run_parallel = tool_execution == "parallel" and not any(
+                registry.execution_mode(name) == "sequential" for _, name, *_ in pending
+            )
+
+            if run_parallel:
+                # ToolStart 仍按批内顺序先全部发出(模型视角的“意图”);
+                # ToolEnd 按完成顺序发出;但 tool 消息入历史严格按批内原始顺序
+                # —— OpenAI 要求 assistant 的每个 tool_call 都有对应 tool 消息,
+                # 且部分模型对 tool 消息顺序敏感。
+                for id, name, _raw, args, _problem in pending:
+                    yield ToolStartEvent(id=id, name=name, args=args or {})
+                async def _run(index, id, name, args, problem):
+                    return index, id, await _result(name, args, problem)
+
+                tasks = [
+                    _run(i, id, name, args, problem)
+                    for i, (id, name, _raw, args, problem) in enumerate(pending)
+                ]
+                results: list[str] = [""] * len(tasks)
+                for fut in asyncio.as_completed(tasks):
+                    index, id, result = await fut
+                    results[index] = result
+                    yield ToolEndEvent(id=id, result=result)
+                for (id, *_), result in zip(pending, results):
+                    messages.append(tool_result_message(id, result))
+            else:
+                for id, name, _raw, args, problem in pending:
+                    yield ToolStartEvent(id=id, name=name, args=args or {})
+                    result = await _result(name, args, problem)
+                    yield ToolEndEvent(id=id, result=result)
+                    messages.append(tool_result_message(id, result))
             # 工具结果已入历史,回到循环顶部发起下一轮模型请求 ——
             # 模型看到结果后或继续调工具,或给出最终回答。
 

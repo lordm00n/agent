@@ -39,4 +39,5 @@ def make_edit_tool(cwd: str) -> Tool:
             "required": ["path", "old_text", "new_text"],
         },
         fn=fn,
+        execution_mode="sequential",  # 读-改-写非原子,并发编辑同文件必丢修改
     )
