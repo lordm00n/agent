@@ -1,0 +1,60 @@
+"""sessions/runs 接口 schemas(spec §5)。"""
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, field_validator
+
+
+class CreateRunIn(BaseModel):
+    session_id: str | None = None
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def _content_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("content must not be blank")
+        return v
+
+
+class SessionSummaryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    latest_run_status: str | None = None
+    active_run_id: str | None = None
+
+
+class RunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    session_id: str
+    seq: int
+    prompt: str
+    messages: list | None = None
+    status: str
+    error: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
+
+
+class SessionDetailOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    agent_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    runs: list[RunOut] = []
+
+
+class RunStatusOut(BaseModel):
+    id: str
+    session_id: str
+    status: str

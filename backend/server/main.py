@@ -6,6 +6,7 @@ import uvicorn
 
 from server.api.app import create_app
 from server.db import agents as store
+from server.db import sessions as session_store
 from server.db.base import init_db, make_engine, make_session_factory
 from server.settings import load_settings
 
@@ -20,6 +21,8 @@ def main() -> None:
         factory = make_session_factory(engine)
         async with factory() as session:
             await store.seed_default(session)
+            # A1 边界:上次进程遗留的 running 不续跑,统一清扫为 interrupted
+            await session_store.interrupt_stale_runs(session)
         await engine.dispose()
 
     asyncio.run(init())

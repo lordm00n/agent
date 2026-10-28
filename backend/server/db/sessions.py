@@ -1,0 +1,121 @@
+"""sessions/runs 表存取层(store):唯一碰 SQL 的地方,session 由调用方传入。"""
+
+from datetime import datetime
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from server.db.models import ChatSession, Run
+
+
+async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str):
+    """同事务建 session + 首个 run(seq=1, running)。"""
+    sess = ChatSession(id=ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
+    run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
+    session.add_all([sess, run])
+    await session.commit()
+    return sess, run
+
+
+async def create_run(session: AsyncSession, sess: ChatSession, prompt: str) -> Run:
+    """在已有 session 下建 run,seq 取当前最大值 +1。"""
+    max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
+    run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, prompt=prompt, status="running")
+    session.add(run)
+    await session.commit()
+    return run
+
+
+async def get_owned_session(session: AsyncSession, user_id: str, session_id: str) -> ChatSession | None:
+    sess = await session.get(ChatSession, session_id)
+    return sess if sess is not None and sess.user_id == user_id else None
+
+
+async def get_run(session: AsyncSession, run_id: str) -> Run | None:
+    return await session.get(Run, run_id)
+
+
+async def get_owned_run(session: AsyncSession, user_id: str, run_id: str):
+    """返回 (run, session);不存在或不属于该用户返回 None(路由统一 404)。"""
+    run = await get_run(session, run_id)
+    if run is None:
+        return None
+    sess = await session.get(ChatSession, run.session_id)
+    if sess is None or sess.user_id != user_id:
+        return None
+    return run, sess
+
+
+async def list_runs(session: AsyncSession, session_id: str) -> list[Run]:
+    result = await session.execute(select(Run).where(Run.session_id == session_id).order_by(Run.seq))
+    return list(result.scalars())
+
+
+async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | None = None):
+    """返回 [(session, latest_run, active_run_id)],按 updated_at 倒序。"""
+    stmt = select(ChatSession).where(ChatSession.user_id == user_id)
+    if agent_id:
+        stmt = stmt.where(ChatSession.agent_id == agent_id)
+    result = await session.execute(stmt.order_by(ChatSession.updated_at.desc(), ChatSession.id))
+    rows = []
+    for sess in result.scalars():
+        runs = await list_runs(session, sess.id)
+        latest = runs[-1] if runs else None
+        active_id = latest.id if latest is not None and latest.status == "running" else None
+        rows.append((sess, latest, active_id))
+    return rows
+
+
+async def has_running_run(session: AsyncSession, session_id: str) -> bool:
+    found = await session.scalar(
+        select(Run.id).where(Run.session_id == session_id, Run.status == "running").limit(1)
+    )
+    return found is not None
+
+
+async def completed_messages(session: AsyncSession, session_id: str) -> list:
+    """拼 LLM 上下文:仅 completed 的 run,按 seq 拼接其 messages 增量。"""
+    messages: list = []
+    for run in await list_runs(session, session_id):
+        if run.status == "completed" and run.messages:
+            messages.extend(run.messages)
+    return messages
+
+
+async def finish_run(session: AsyncSession, run_id: str, status: str, messages=None, error=None) -> bool:
+    """终局更新(第一终局者胜):仅 running 可进终局;同事务刷 session.updated_at。
+    进程内终局由 Runner 的 per-run 锁串行化,此处状态检查为第二道防线。"""
+    run = await get_run(session, run_id)
+    if run is None or run.status != "running":
+        return False
+    run.status = status
+    run.messages = messages
+    run.error = error
+    run.finished_at = datetime.now()
+    sess = await session.get(ChatSession, run.session_id)
+    if sess is not None:
+        sess.updated_at = datetime.now()
+    await session.commit()
+    return True
+
+
+async def interrupt_stale_runs(session: AsyncSession) -> int:
+    """启动清扫:遗留 running 全部标 interrupted(A1:进程重启不续跑)。"""
+    result = await session.execute(select(Run).where(Run.status == "running"))
+    stale = list(result.scalars())
+    for run in stale:
+        run.status = "interrupted"
+        run.error = "server restarted"
+        run.finished_at = datetime.now()
+    await session.commit()
+    return len(stale)
+
+
+async def delete_session(session: AsyncSession, user_id: str, session_id: str) -> bool:
+    sess = await get_owned_session(session, user_id, session_id)
+    if sess is None:
+        return False
+    await session.execute(delete(Run).where(Run.session_id == session_id))
+    await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
+    await session.commit()
+    return True
