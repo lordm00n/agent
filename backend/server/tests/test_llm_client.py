@@ -6,7 +6,14 @@ from server.llm.openai_client import Finish, OpenAIClient, TextDelta, ToolCallDe
 from server.settings import Settings
 
 SETTINGS = Settings(
-    api_key="sk-test", base_url=None, model="gpt-4o-mini", workspace_root="/tmp", database_url="sqlite+aiosqlite://"
+    api_key="sk-test",
+    base_url=None,
+    model="gpt-4o-mini",
+    workspace_root="/tmp",
+    database_url="sqlite+aiosqlite://",
+    jwt_secret="test-secret",
+    redis_url="redis://localhost:6379/0",
+    token_ttl_secs=7200,
 )
 
 

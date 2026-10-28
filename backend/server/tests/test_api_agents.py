@@ -4,12 +4,15 @@ import httpx
 import pytest
 
 from server.api.app import create_app
+from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
 async def client(session_factory):
     """起 app + ASGI client;内存库由 conftest 的 session_factory 提供。"""
-    transport = httpx.ASGITransport(app=create_app(session_factory=session_factory))
+    app = create_app(session_factory=session_factory)
+    await auth_bypass(app, session_factory)
+    transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
 

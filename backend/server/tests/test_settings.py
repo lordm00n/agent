@@ -23,6 +23,8 @@ def test_load_settings_reads_env_vars(monkeypatch):
     monkeypatch.setenv("OPENAI_MODEL", "gpt-5-nano")
     monkeypatch.setenv("WORKSPACE_ROOT", "/tmp/ws")
     monkeypatch.setenv("DATABASE_URL", "mysql+asyncmy://u:p@localhost/agent")
+    monkeypatch.setenv("JWT_SECRET", "jwt-test")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
     s = load_settings()
     assert s == Settings(
         api_key="sk-test",
@@ -30,6 +32,9 @@ def test_load_settings_reads_env_vars(monkeypatch):
         model="gpt-5-nano",
         workspace_root="/tmp/ws",
         database_url="mysql+asyncmy://u:p@localhost/agent",
+        jwt_secret="jwt-test",
+        redis_url="redis://localhost:6379/0",
+        token_ttl_secs=7200,
     )
 
 
@@ -39,20 +44,26 @@ def test_load_settings_reads_env_vars(monkeypatch):
 def test_load_settings_defaults(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
+    monkeypatch.setenv("JWT_SECRET", "jwt-test")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
     monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("TOKEN_TTL_SECS", raising=False)
     s = load_settings()
     assert s.base_url is None
     assert s.model == "gpt-4o-mini"
     assert s.workspace_root == os.getcwd()
+    assert s.token_ttl_secs == 7200
 
 
 # 缺必填项必须立刻报错,而不是等到第一次用到时才神秘失败
-@pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "DATABASE_URL"])
+@pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "DATABASE_URL", "JWT_SECRET", "REDIS_URL"])
 def test_load_settings_missing_required_raises(monkeypatch, missing):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
+    monkeypatch.setenv("JWT_SECRET", "jwt-test")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
     monkeypatch.delenv(missing, raising=False)
     try:
         load_settings()

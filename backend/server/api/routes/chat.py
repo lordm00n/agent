@@ -9,14 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.agent.context import system_message
 from server.agent.events import DoneEvent, to_sse
 from server.agent.loop import agent_loop
-from server.api.deps import get_session
+from server.api.deps import get_current_user, get_session
 from server.api.schemas.chat import ChatRequest
 from server.db import agents as store
 from server.skills.expand import expand_skill_commands
 from server.skills.loader import default_roots, load_catalog
 from server.skills.prompt import render_skills_section
 
-router = APIRouter(prefix="/api/v1/agents")
+router = APIRouter(prefix="/api/v1/agents", dependencies=[Depends(get_current_user)])
 
 
 @router.post("/{agent_id}/chat")

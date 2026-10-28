@@ -3,7 +3,8 @@
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from server.api.routes import agents, chat
+from server.api.routes import agents, auth, chat
+from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
@@ -15,8 +16,9 @@ def create_app(
     registry=None,
     settings: Settings | None = None,
     session_factory: async_sessionmaker | None = None,
+    sessions_store=None,
 ) -> FastAPI:
-    """Wire the app; llm/registry/session_factory injectable for tests."""
+    """Wire the app; llm/registry/session_factory/sessions_store injectable for tests."""
     settings = settings or load_settings()
     if session_factory is None:
         session_factory = make_session_factory(make_engine(settings.database_url))
@@ -24,8 +26,11 @@ def create_app(
     app.state.llm = llm or OpenAIClient(settings)
     app.state.registry = registry or default_registry(settings.workspace_root)
     app.state.session_factory = session_factory
+    app.state.settings = settings
+    app.state.sessions = sessions_store or RedisSessionStore.from_url(settings.redis_url)
     # chat 路由此处扫描 skills roots(<workspace_root>/.agents/skills),不重新加载 settings
     app.state.workspace_root = settings.workspace_root
+    app.include_router(auth.router)
     app.include_router(agents.router)
     app.include_router(chat.router)
     return app

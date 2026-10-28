@@ -3,11 +3,11 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.api.deps import get_session
+from server.api.deps import get_current_user, get_session
 from server.api.schemas.agents import AgentCreate, AgentOut, AgentUpdate
 from server.db import agents as store
 
-router = APIRouter(prefix="/api/v1/agents")
+router = APIRouter(prefix="/api/v1/agents", dependencies=[Depends(get_current_user)])
 
 
 @router.post("", status_code=201, response_model=AgentOut)

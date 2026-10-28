@@ -7,6 +7,7 @@ import httpx
 from server.api.app import create_app
 from server.db import agents as store
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+from server.tests.helpers import auth_bypass
 
 
 class FakeLLM:
@@ -24,6 +25,7 @@ class FakeLLM:
 
 async def _chat(session_factory, llm, agent_id, body, settings=None):
     app = create_app(llm=llm, session_factory=session_factory, settings=settings)
+    await auth_bypass(app, session_factory)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.post(f"/api/v1/agents/{agent_id}/chat", json=body)
@@ -136,6 +138,9 @@ def _skills_settings(tmp_path) -> "Settings":
         model="test",
         workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://",
+        jwt_secret="test-secret",
+        redis_url="redis://localhost:6379/0",
+        token_ttl_secs=7200,
     )
 
 
@@ -152,7 +157,8 @@ def _make_demo_skill(tmp_path):
     )
 
 
-async def _chat_with_app(app, agent_id, body):
+async def _chat_with_app(session_factory, app, agent_id, body):
+    await auth_bypass(app, session_factory)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.post(f"/api/v1/agents/{agent_id}/chat", json=body)
@@ -165,7 +171,7 @@ async def test_chat_appends_skills_section(session_factory, tmp_path, monkeypatc
     agent = await _make_agent(session_factory, system_prompt="you write")
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
     app = create_app(llm=llm, session_factory=session_factory, settings=_skills_settings(tmp_path))
-    await _chat_with_app(app, agent.id, {"messages": [{"role": "user", "content": "hello"}]})
+    await _chat_with_app(session_factory, app, agent.id, {"messages": [{"role": "user", "content": "hello"}]})
     sys = llm.seen_messages[0]["content"]
     assert sys.startswith("you write")
     assert "<skills>" in sys and "- demo: Demo skill." in sys
@@ -179,7 +185,7 @@ async def test_chat_expands_skill_command(session_factory, tmp_path, monkeypatch
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
     app = create_app(llm=llm, session_factory=session_factory, settings=_skills_settings(tmp_path))
     await _chat_with_app(
-        app, agent.id, {"messages": [{"role": "user", "content": "/skill:demo fix it"}]}
+        session_factory, app, agent.id, {"messages": [{"role": "user", "content": "/skill:demo fix it"}]}
     )
     last_user = [m for m in llm.seen_messages if m["role"] == "user"][-1]
     assert "/skill:demo" not in last_user["content"]
