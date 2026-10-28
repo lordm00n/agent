@@ -1,5 +1,15 @@
 /* 前端数据模型与后端契约类型(spec §3)。apiMessages 是 done 回传的原始 JSON,原样保存原样发送,前端不解释内部结构。 */
 
+export interface User {
+  id: string
+  username: string
+}
+
+export interface AuthResponse {
+  access_token: string
+  user: User
+}
+
 export interface Agent {
   id: string
   name: string

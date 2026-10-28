@@ -1,0 +1,39 @@
+/*
+routes.ts 单测:URL pathname ↔ 页面映射。每个页面一个路径,
+刷新/直达按路径恢复;未知路径兜底对话页(应用默认页)。
+会话只存内存,刻意不进 URL —— 刷新后会话不存在,带 id 的 URL 是死路。
+*/
+
+import { expect, it } from 'vitest'
+
+import { agentEditPath, parseRoute } from './routes'
+
+// 场景 1:对话页是默认页 —— '/' 与 '/chat' 都映射到它
+it('maps / and /chat to the chat page', () => {
+  expect(parseRoute('/')).toEqual({ page: 'chat' })
+  expect(parseRoute('/chat')).toEqual({ page: 'chat' })
+})
+
+// 场景 2:Agents 三视图各有路径:list / new / :id/edit,刷新可直达恢复
+it('maps agents list, new and edit paths', () => {
+  expect(parseRoute('/agents')).toEqual({ page: 'agents' })
+  expect(parseRoute('/agents/new')).toEqual({ page: 'agent-new' })
+  expect(parseRoute('/agents/agt_1/edit')).toEqual({ page: 'agent-edit', id: 'agt_1' })
+})
+
+// 场景 3:登录页独立路径,与应用内页面区分(未登录时 URL 也应是 /login)
+it('maps /login to the login page', () => {
+  expect(parseRoute('/login')).toEqual({ page: 'login' })
+})
+
+// 场景 4:未知路径与末尾斜杠兜底 —— 都归一到对话页,不白屏
+it('falls back to chat for unknown paths and trailing slashes', () => {
+  expect(parseRoute('/nope')).toEqual({ page: 'chat' })
+  expect(parseRoute('/agents/')).toEqual({ page: 'agents' })
+})
+
+// 场景 5:编辑路径生成与解析往返一致,id 含特殊字符也安全
+it('round-trips agent edit paths', () => {
+  expect(agentEditPath('agt_1')).toBe('/agents/agt_1/edit')
+  expect(parseRoute(agentEditPath('a/b'))).toEqual({ page: 'agent-edit', id: 'a/b' })
+})

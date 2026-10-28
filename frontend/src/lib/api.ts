@@ -4,10 +4,12 @@
 半帧跨 chunk 缓冲不解析。后端无 CORS,开发期走 Vite proxy /api → 127.0.0.1:8000。
 */
 
+import { authedFetch } from './auth'
+
 import type { Agent, SseEvent } from './types'
 
 export async function fetchAgents(): Promise<Agent[]> {
-  const res = await fetch('/api/v1/agents')
+  const res = await authedFetch('/api/v1/agents')
   if (!res.ok) throw new Error(`加载 Agent 列表失败(${res.status})`)
   return res.json()
 }
@@ -53,7 +55,7 @@ export async function streamChat(
   onEvent: (event: SseEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`/api/v1/agents/${agentId}/chat`, {
+  const res = await authedFetch(`/api/v1/agents/${agentId}/chat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ messages }),
@@ -76,7 +78,7 @@ export async function streamChat(
 
 /** POST /api/v1/agents 创建 Agent;name 必填、提示词可空。 */
 export async function createAgent(name: string, systemPrompt: string): Promise<Agent> {
-  const res = await fetch('/api/v1/agents', {
+  const res = await authedFetch('/api/v1/agents', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name, system_prompt: systemPrompt }),
@@ -90,7 +92,7 @@ export async function updateAgent(
   id: string,
   fields: { name?: string; system_prompt?: string },
 ): Promise<Agent> {
-  const res = await fetch(`/api/v1/agents/${id}`, {
+  const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(fields),
@@ -101,6 +103,6 @@ export async function updateAgent(
 
 /** DELETE /api/v1/agents/{id};成功 204 无响应体。 */
 export async function deleteAgent(id: string): Promise<void> {
-  const res = await fetch(`/api/v1/agents/${id}`, { method: 'DELETE' })
+  const res = await authedFetch(`/api/v1/agents/${id}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(await errorMessage(res))
 }

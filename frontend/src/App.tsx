@@ -1,21 +1,91 @@
-import { useState } from 'react'
+/*
+应用壳:鉴权门 + URL 路由。checking(有 token 先调 /auth/me 验真)→ 登录页 | 应用壳;
+页面由路由决定(/chat · /agents · /agents/new · /agents/:id/edit),两页仍常驻挂载、
+非活动页 CSS 隐藏 —— 切页不丢内存态(对话历史、流式中的 SSE 均保留)。
+未登录访问应用路径先记下目标再跳 /login,登录后回跳;401 回调同样落回 /login。
+*/
+
+import { useEffect, useRef, useState } from 'react'
 
 import { GlobalSidebar, type SidebarTab } from '@/components/layout/GlobalSidebar'
 import { AgentsPage } from '@/features/agents/AgentsPage'
 import { ChatPage } from '@/features/chat/ChatPage'
+import { LoginPage } from '@/features/login/LoginPage'
+import { fetchMe, getToken, logout, setUnauthorizedHandler } from '@/lib/auth'
+import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, useRoute } from '@/lib/routes'
+import type { User } from '@/lib/types'
 
-// 最小 Tab 切换:两个页面常驻挂载、非活动页 CSS 隐藏 —— 切 Tab 不丢内存态
-// (对话历史、流式中的 SSE 均保留),代价是隐藏页仍占内存,可接受。
+type AuthState =
+  | { phase: 'checking' }
+  | { phase: 'login' }
+  | { phase: 'app'; user: User }
+
 function App() {
-  const [tab, setTab] = useState<SidebarTab>('chat')
+  const { route, navigate } = useRoute()
+  // 登录后要回跳的应用路径(未登录直达 /agents 时记下,别丢)
+  const returnTo = useRef<string | null>(null)
+
+  // 有 token 先进 checking 验真,无 token 直接登录页(避免先闪登录页再跳壳)
+  const [auth, setAuth] = useState<AuthState>(
+    () => (getToken() ? { phase: 'checking' } : { phase: 'login' }),
+  )
+
+  useEffect(() => {
+    // 任何请求 401(token 过期/被登出)→ 统一回登录页
+    setUnauthorizedHandler(() => setAuth({ phase: 'login' }))
+    if (!getToken()) return
+    fetchMe()
+      .then((user) => setAuth({ phase: 'app', user }))
+      .catch(() => setAuth({ phase: 'login' }))
+    return () => setUnauthorizedHandler(undefined)
+  }, [])
+
+  // URL 与鉴权态对齐:未登录只许 /login;已登录把 / 与未知路径归一到 /chat
+  useEffect(() => {
+    if (auth.phase === 'login' && route.page !== 'login') {
+      returnTo.current = window.location.pathname
+      navigate(LOGIN_PATH, { replace: true })
+    } else if (auth.phase === 'app' && route.page === 'chat' && window.location.pathname !== CHAT_PATH) {
+      navigate(CHAT_PATH, { replace: true })
+    } else if (auth.phase === 'app' && route.page === 'login') {
+      navigate(returnTo.current ?? CHAT_PATH, { replace: true })
+      returnTo.current = null
+    }
+  }, [auth.phase, route.page, navigate])
+
+  if (auth.phase === 'checking') return <div className="h-dvh bg-card" />
+  if (auth.phase === 'login') {
+    return (
+      <LoginPage
+        onAuthed={(user) => {
+          setAuth({ phase: 'app', user })
+          navigate(returnTo.current ?? CHAT_PATH, { replace: true })
+          returnTo.current = null
+        }}
+      />
+    )
+  }
+
+  const isChat = route.page === 'chat'
+  const isAgents = !isChat && route.page !== 'login'
+
   return (
     <div className="flex h-dvh overflow-hidden">
-      <GlobalSidebar activeTab={tab} onTabChange={setTab} />
-      <div className={tab === 'chat' ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <ChatPage tabActive={tab === 'chat'} />
+      <GlobalSidebar
+        activeTab={isAgents ? 'agents' : 'chat'}
+        onTabChange={(tab: SidebarTab) => navigate(tab === 'agents' ? AGENTS_PATH : CHAT_PATH)}
+        user={auth.user}
+        onLogout={() => {
+          void logout()
+          setAuth({ phase: 'login' })
+          navigate(LOGIN_PATH, { replace: true })
+        }}
+      />
+      <div className={isChat ? 'flex min-w-0 flex-1' : 'hidden'}>
+        <ChatPage tabActive={isChat} />
       </div>
-      <div className={tab === 'agents' ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <AgentsPage tabActive={tab === 'agents'} />
+      <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
+        <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />
       </div>
     </div>
   )

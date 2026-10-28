@@ -7,6 +7,9 @@ Logo 行、pill 导航(对话 / Agents / 设置)、版本文案。激活 Tab 白
 import { Bot, MessageSquare, Settings } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
+import type { User } from '@/lib/types'
+
+import { UserRow } from './UserRow'
 
 export type SidebarTab = 'chat' | 'agents' | 'settings'
 
@@ -19,9 +22,13 @@ const NAV: { id: SidebarTab; label: string; icon: typeof Bot }[] = [
 export function GlobalSidebar({
   activeTab,
   onTabChange,
+  user,
+  onLogout,
 }: {
   activeTab: SidebarTab
   onTabChange: (tab: SidebarTab) => void
+  user: User
+  onLogout: () => void
 }) {
   return (
     <aside className="flex h-full w-[240px] shrink-0 flex-col gap-3 bg-background px-4 py-5">
@@ -52,6 +59,7 @@ export function GlobalSidebar({
         )
       })}
       <div className="flex-1" />
+      {user && <UserRow user={user} onLogout={onLogout} />}
       <div className="px-1 pt-2 pb-1 font-mono text-xs text-neutral-400">agt v0.1 · local</div>
     </aside>
   )
