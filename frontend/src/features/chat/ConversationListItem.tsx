@@ -1,0 +1,65 @@
+/*
+会话列表项(设计组件 J8yVvO 的实例化):标题单行截断 + Agent 名徽标 + 相对时间,
+按 updatedAt 倒序由父级排好;选中项 surface-soft 填充(徽标转白底),
+悬停出垃圾桶删除(内存数据不二次确认)。
+*/
+
+import { Trash2 } from 'lucide-react'
+
+import { cn } from '@/lib/utils'
+import { formatRelativeTime } from '@/lib/chat-state'
+import type { Conversation } from '@/lib/types'
+
+export function ConversationListItem({
+  conversation,
+  agentName,
+  active,
+  onSelect,
+  onDelete,
+}: {
+  conversation: Conversation
+  agentName: string
+  active: boolean
+  onSelect: () => void
+  onDelete: () => void
+}) {
+  return (
+    <div
+      className={cn(
+        'group flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2.5',
+        active ? 'bg-muted' : 'hover:bg-muted/60',
+      )}
+      onClick={onSelect}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+            {conversation.title ?? '新对话'}
+          </span>
+          <span
+            className={cn(
+              'shrink-0 rounded-full px-2 py-0.5 text-[11px] text-muted-foreground',
+              active ? 'bg-card' : 'bg-muted',
+            )}
+          >
+            {agentName}
+          </span>
+        </div>
+        <div className="mt-0.5 text-xs text-muted-foreground/70">
+          {formatRelativeTime(conversation.updatedAt)}
+        </div>
+      </div>
+      <button
+        type="button"
+        aria-label="删除对话"
+        className="shrink-0 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-destructive"
+        onClick={(e) => {
+          e.stopPropagation()
+          onDelete()
+        }}
+      >
+        <Trash2 className="size-4" />
+      </button>
+    </div>
+  )
+}

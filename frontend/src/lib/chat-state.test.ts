@@ -1,0 +1,151 @@
+/*
+chat-state.ts 单测:验证 SSE 事件 → 会话状态的应用规则(spec §3 表):
+text_delta 追加/新开 assistant、tool_start 顺序建卡、tool_end 按 id 回填
+(并行乱序不重排)、{"error":...} 结果判定为失败、done 换快照、error/中断收尾,
+以及标题派生与相对时间格式。
+*/
+
+import { expect, it } from 'vitest'
+
+import {
+  applyEvent,
+  createConversation,
+  deriveTitle,
+  formatRelativeTime,
+  interruptConversation,
+  resolveAgentForNew,
+} from './chat-state'
+import type { Conversation } from './types'
+
+const conv = (): Conversation => createConversation('agt_1')
+
+// 场景 1:text_delta 依次追加到同一条 assistant;首条前无打开条目时新建
+it('appends text deltas to one assistant entry', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'text_delta', content: '你' })
+  c = applyEvent(c, { type: 'text_delta', content: '好' })
+  expect(c.entries).toHaveLength(1)
+  expect(c.entries[0]).toMatchObject({ kind: 'assistant', content: '你好' })
+})
+
+// 场景 2:tool_start 后再来的文本必须另起一条 assistant(文本-工具-文本交替)
+it('starts a new assistant entry after a tool_start', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'text_delta', content: '看下文件' })
+  c = applyEvent(c, { type: 'tool_start', id: 't1', name: 'read_file', args: { p: 'x' } })
+  c = applyEvent(c, { type: 'text_delta', content: '结果是' })
+  const kinds = c.entries.map((e) => e.kind)
+  expect(kinds).toEqual(['assistant', 'tool', 'assistant'])
+})
+
+// 场景 3:并行 tool_end 乱序到达 —— 卡片保持 tool_start 顺序,按 id 各自回填不重排
+it('fills tool results by id regardless of arrival order', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'tool_start', id: 'a', name: 'run_a', args: {} })
+  c = applyEvent(c, { type: 'tool_start', id: 'b', name: 'run_b', args: {} })
+  c = applyEvent(c, { type: 'tool_end', id: 'b', result: '"b done"' })
+  c = applyEvent(c, { type: 'tool_end', id: 'a', result: '"a done"' })
+
+  expect(c.entries.map((e) => (e.kind === 'tool' ? e.id : null))).toEqual(['a', 'b'])
+  const [ta, tb] = c.entries as Extract<
+    Conversation['entries'][number],
+    { kind: 'tool' }
+  >[]
+  expect(ta.result).toBe('"a done"')
+  expect(tb.result).toBe('"b done"')
+  expect(ta.status).toBe('success')
+  expect(tb.status).toBe('success')
+})
+
+// 场景 4:工具失败围栏语义 —— 结果是 '{"error": ...}' 的字符串 → 卡片状态 error;非 JSON 结果一律按成功
+it('marks tool error only when result JSON contains an error field', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'tool_start', id: 't', name: 'read_file', args: {} })
+  c = applyEvent(c, { type: 'tool_end', id: 't', result: '{"error": "file not found"}' })
+  expect(c.entries[0]).toMatchObject({ kind: 'tool', status: 'error' })
+
+  let ok = conv()
+  ok = applyEvent(ok, { type: 'tool_start', id: 't', name: 'run', args: {} })
+  ok = applyEvent(ok, { type: 'tool_end', id: 't', result: 'plain text, not json' })
+  expect(ok.entries[0]).toMatchObject({ kind: 'tool', status: 'success' })
+})
+
+// 场景 5:done 换 apiMessages 快照、phase 归 idle、entries 保持已渲染内容
+it('done swaps apiMessages snapshot and returns to idle', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'text_delta', content: '回复' })
+  const messages = [{ role: 'user', content: 'q' }]
+  c = applyEvent(c, { type: 'done', messages })
+  expect(c.apiMessages).toBe(messages)
+  expect(c.phase).toBe('idle')
+  expect(c.entries).toHaveLength(1)
+})
+
+// 场景 6:error 事件 —— phase 转 interrupted、running 卡片置 interrupted、追加错误 notice、已生成内容保留
+it('error event interrupts running tools and appends a notice', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'text_delta', content: '半截' })
+  c = applyEvent(c, { type: 'tool_start', id: 't', name: 'run', args: {} })
+  c = applyEvent(c, { type: 'error', message: '模型超时' })
+
+  expect(c.phase).toBe('interrupted')
+  expect(c.entries[0]).toMatchObject({ kind: 'assistant', content: '半截' })
+  expect(c.entries[1]).toMatchObject({ kind: 'tool', status: 'interrupted' })
+  expect(c.entries[2]).toMatchObject({ kind: 'notice', tone: 'error', content: '模型超时' })
+})
+
+// 场景 7:标题派生 —— 首条用户消息折叠空白;空消息为 null(列表显示「新对话」)
+it('derives title from first user message, null when blank', () => {
+  expect(deriveTitle('  读取  配置文件\n并解释 ')).toBe('读取 配置文件 并解释')
+  expect(deriveTitle('   \n ')).toBeNull()
+})
+
+// 场景 8:resolveAgentForNew —— 选「全部」归默认 Agent(无默认取第一条),选具体 Agent 归该 Agent
+it('resolves agent for new conversation by filter', () => {
+  const agents = [
+    { id: 'a1', name: 'A', system_prompt: '', is_default: false },
+    { id: 'a2', name: 'B', system_prompt: '', is_default: true },
+  ]
+  expect(resolveAgentForNew('all', agents)).toBe('a2')
+  expect(resolveAgentForNew('a1', agents)).toBe('a1')
+  expect(resolveAgentForNew('all', [agents[0]])).toBe('a1')
+})
+
+// 场景 9:相对时间格式 —— 刚刚/N 分钟前/N 小时前/昨天/N 天前/回退日期
+it('formats relative time by distance', () => {
+  const now = new Date('2026-10-28T12:00:00').getTime()
+  const t = (iso: string) => new Date(iso).getTime()
+  expect(formatRelativeTime(t('2026-10-28T11:59:30'), now)).toBe('刚刚')
+  expect(formatRelativeTime(t('2026-10-28T11:45:00'), now)).toBe('15 分钟前')
+  expect(formatRelativeTime(t('2026-10-28T09:00:00'), now)).toBe('3 小时前')
+  expect(formatRelativeTime(t('2026-10-27T09:00:00'), now)).toBe('昨天')
+  expect(formatRelativeTime(t('2026-10-24T12:00:00'), now)).toBe('4 天前')
+  expect(formatRelativeTime(t('2026-09-01T12:00:00'), now)).toBe('2026-09-01')
+})
+
+// 场景 11:用户点「停止」—— 与 error 事件同样收尾(running 卡片置 interrupted、追加 notice),
+// 但 tone 为 stopped;apiMessages 仍停在上一个 done 快照(半截内容不进请求历史)
+it('interruptConversation finishes the abort path with a stopped notice', () => {
+  let c = createConversation('agt_1')
+  c = applyEvent(c, { type: 'text_delta', content: '半截回复' })
+  c = applyEvent(c, { type: 'tool_start', id: 't', name: 'run', args: {} })
+  const stopped = interruptConversation(c, 'stopped', '已停止生成')
+
+  expect(stopped.phase).toBe('interrupted')
+  expect(stopped.entries[1]).toMatchObject({ kind: 'tool', status: 'interrupted' })
+  expect(stopped.entries[2]).toMatchObject({ kind: 'notice', tone: 'stopped', content: '已停止生成' })
+  expect(stopped.apiMessages).toBe(c.apiMessages)
+  expect(stopped.entries[0]).toMatchObject({ kind: 'assistant', content: '半截回复' })
+})
+
+// 场景 10:创建会话的初始状态 —— 空历史、无标题、idle
+it('creates a blank conversation', () => {
+  const c = createConversation('agt_1')
+  expect(c).toMatchObject({
+    agentId: 'agt_1',
+    title: null,
+    apiMessages: [],
+    entries: [],
+    phase: 'idle',
+  })
+})
