@@ -1,4 +1,5 @@
-/* 前端数据模型与后端契约类型(spec §3)。apiMessages 是 done 回传的原始 JSON,原样保存原样发送,前端不解释内部结构。 */
+/* 前端数据模型与后端契约类型(session-persistence spec §5/§8)。历史权威在后端:
+Conversation 只是列表/详情/订阅的本地视图,entries 由 run 历史重建或 SSE 增量构建。 */
 
 export interface User {
   id: string
@@ -32,20 +33,78 @@ export type Entry =
     }
   | { kind: 'notice'; id: string; tone: 'error' | 'stopped'; content: string }
 
+export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+
+/** GET /sessions 的列表摘要;latest_run_status/active_run_id 驱动状态 icon。 */
+export interface SessionSummary {
+  id: string
+  agent_id: string
+  title: string
+  created_at: string
+  updated_at: string
+  latest_run_status: RunStatus | null
+  active_run_id: string | null
+}
+
+/** run 落库的原始消息(OpenAI 形态),仅 completed 有值;前端只读它重建 entries。 */
+export interface ChatMessage {
+  role: string
+  content?: string | null
+  tool_calls?: {
+    id: string
+    type: string
+    function: { name: string; arguments: string }
+  }[]
+  tool_call_id?: string
+}
+
+export interface RunRecord {
+  id: string
+  session_id: string
+  seq: number
+  prompt: string
+  messages: ChatMessage[] | null
+  status: RunStatus
+  error: string | null
+  created_at: string
+  finished_at: string | null
+}
+
+export interface SessionDetail {
+  id: string
+  agent_id: string
+  title: string
+  created_at: string
+  updated_at: string
+  runs: RunRecord[]
+}
+
+export interface RunStatusResult {
+  id: string
+  session_id: string
+  status: RunStatus
+}
+
+/** 本地视图:草稿(isDraft,未落库)与后端 session 共用一形,entries 只服务渲染。 */
 export interface Conversation {
   id: string
   agentId: string
   title: string | null
   createdAt: number
   updatedAt: number
-  apiMessages: unknown[]
   entries: Entry[]
   phase: 'idle' | 'streaming' | 'interrupted'
+  isDraft: boolean
+  loaded: boolean // 详情是否已拉取(草稿恒 true)
+  runStatus: RunStatus | null // 最新 run 的后端状态,列表 icon 以此为准
+  activeRunId: string | null
+  lastSeq: number // 已应用的最大 SSE seq,重放去重用
 }
 
 export type SseEvent =
-  | { type: 'text_delta'; content: string }
-  | { type: 'tool_start'; id: string; name: string; args: Record<string, unknown> }
-  | { type: 'tool_end'; id: string; result: string }
-  | { type: 'done'; messages: unknown[] }
-  | { type: 'error'; message: string }
+  | { type: 'text_delta'; seq: number; content: string }
+  | { type: 'tool_start'; seq: number; id: string; name: string; args: Record<string, unknown> }
+  | { type: 'tool_end'; seq: number; id: string; result: string }
+  | { type: 'done'; seq: number; status: 'completed' }
+  | { type: 'error'; seq: number; message: string }
+  | { type: 'cancelled'; seq: number }

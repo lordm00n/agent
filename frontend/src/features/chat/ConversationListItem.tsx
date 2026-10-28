@@ -1,10 +1,11 @@
 /*
 会话列表项(设计组件 J8yVvO 的实例化):标题单行截断 + Agent 名徽标 + 相对时间,
 按 updatedAt 倒序由父级排好;选中项 surface-soft 填充(徽标转白底),
-悬停出垃圾桶删除(内存数据不二次确认)。
+状态 icon 以后端最新 run 状态为准(running 转圈/failed 红警/cancelled 灰停/interrupted 灰警),
+悬停出垃圾桶删除(后端数据,点击即删)。
 */
 
-import { Trash2 } from 'lucide-react'
+import { CircleAlert, LoaderCircle, OctagonPause, Trash2, TriangleAlert } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/lib/chat-state'
@@ -31,6 +32,18 @@ export function ConversationListItem({
       )}
       onClick={onSelect}
     >
+      {conversation.runStatus === 'running' && (
+        <LoaderCircle className="size-4 shrink-0 animate-spin text-muted-foreground" />
+      )}
+      {conversation.runStatus === 'failed' && (
+        <CircleAlert className="size-4 shrink-0 text-destructive" />
+      )}
+      {conversation.runStatus === 'cancelled' && (
+        <OctagonPause className="size-4 shrink-0 text-muted-foreground" />
+      )}
+      {conversation.runStatus === 'interrupted' && (
+        <TriangleAlert className="size-4 shrink-0 text-muted-foreground" />
+      )}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
           <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">

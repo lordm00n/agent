@@ -1,0 +1,348 @@
+/*
+SessionManager(session-persistence spec §8):对话页唯一状态入口,ChatPage 只拼布局。
+管四件事:后端 session 列表(状态 icon 以后端 run 状态为准)、未落库的本地草稿
+(首发时从响应头 X-Session-Id/X-Run-Id 原地绑定为真实 session)、session 详情缓存
+(打开时拉详情并按 run 历史重建 entries)、运行中 run 的订阅表(按 run_id 存
+AbortController,只断本地订阅不代表取消;停止走 cancel 接口)。
+*/
+
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+import {
+  cancelRun,
+  deleteSession,
+  fetchAgents,
+  fetchSessionDetail,
+  fetchSessions,
+  startRun,
+  subscribeRunEvents,
+} from '@/lib/api'
+import {
+  applyEvent,
+  createConversation,
+  deriveTitle,
+  entriesFromRuns,
+  resolveAgentForNew,
+} from '@/lib/chat-state'
+import type { Agent, Conversation, SessionSummary, SseEvent } from '@/lib/types'
+
+const TERMINAL = new Set(['done', 'error', 'cancelled'])
+const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
+
+export function useSessionManager(tabActive: boolean) {
+  const [agents, setAgents] = useState<Agent[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [agentFilter, setAgentFilter] = useState('all')
+  // 订阅表与 run 登记不进渲染状态:runId → 本地订阅 controller;sessionId → 当前 runId
+  const subs = useRef(new Map<string, AbortController>())
+  const runBySession = useRef(new Map<string, string>())
+  const booted = useRef(false)
+
+  const update = useCallback((id: string, fn: (c: Conversation) => Conversation) => {
+    setConversations((prev) => prev.map((c) => (c.id === id ? fn(c) : c)))
+  }, [])
+
+  /** 拉后端列表并合并:草稿不动,已有 session 保留 entries/phase,只更新摘要字段。 */
+  const refreshList = useCallback(async (): Promise<SessionSummary[]> => {
+    const summaries = await fetchSessions()
+    setConversations((prev) => {
+      const drafts = prev.filter((c) => c.isDraft)
+      const byId = new Map(prev.filter((c) => !c.isDraft).map((c) => [c.id, c]))
+      const merged = summaries.map((s) => {
+        const old = byId.get(s.id)
+        if (!old) {
+          return {
+            id: s.id,
+            agentId: s.agent_id,
+            title: s.title,
+            createdAt: Date.parse(s.created_at),
+            updatedAt: Date.parse(s.updated_at),
+            entries: [],
+            phase: s.latest_run_status === 'running' ? ('streaming' as const) : ('idle' as const),
+            isDraft: false,
+            loaded: false,
+            runStatus: s.latest_run_status,
+            activeRunId: s.active_run_id,
+            lastSeq: 0,
+          }
+        }
+        return {
+          ...old,
+          agentId: s.agent_id,
+          title: s.title,
+          updatedAt: Date.parse(s.updated_at),
+          runStatus: s.latest_run_status,
+          activeRunId: s.active_run_id,
+          // 本地还在流式但后端已终局(终局事件没赶上):按后端状态收尾
+          phase:
+            old.phase === 'streaming' && s.latest_run_status !== 'running'
+              ? s.latest_run_status === 'completed'
+                ? ('idle' as const)
+                : ('interrupted' as const)
+              : old.phase,
+        }
+      })
+      return [...drafts, ...merged]
+    })
+    return summaries
+  }, [])
+
+  /** 拉详情并按 run 历史重建 entries;返回最新 run(供调用方决定是否挂重放订阅)。 */
+  const loadDetail = useCallback(
+    async (sessionId: string) => {
+      let detail
+      try {
+        detail = await fetchSessionDetail(sessionId)
+      } catch {
+        return undefined // 已被删除等:列表刷新会收敛,这里不假装有内容
+      }
+      const latest = detail.runs[detail.runs.length - 1]
+      const running = latest?.status === 'running'
+      update(sessionId, (c) => ({
+        ...c,
+        agentId: detail.agent_id,
+        title: detail.title,
+        entries: entriesFromRuns(detail.runs),
+        loaded: true,
+        runStatus: latest?.status ?? null,
+        activeRunId: running ? latest.id : null,
+        // 要重放当前 run 的事件流时 seq 从头计;否则保留已应用进度
+        lastSeq: running ? 0 : c.lastSeq,
+        phase: running
+          ? 'streaming'
+          : latest?.status === 'completed' || !latest
+            ? 'idle'
+            : 'interrupted',
+      }))
+      return latest ?? null
+    },
+    [update],
+  )
+
+  /** 订阅某个 run 的事件流(重放 + 实时);终局后刷新列表与详情,以 DB 为准。 */
+  const subscribe = useCallback(
+    (sessionId: string, runId: string) => {
+      if (subs.current.has(runId)) return
+      const controller = new AbortController()
+      subs.current.set(runId, controller)
+      void (async () => {
+        try {
+          await subscribeRunEvents(
+            runId,
+            0,
+            (event) => {
+              update(sessionId, (c) => applyEvent(c, event))
+              if (isTerminal(event)) {
+                runBySession.current.delete(sessionId)
+                void refreshList()
+                void loadDetail(sessionId)
+              }
+            },
+            controller.signal,
+          )
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') return
+          void loadDetail(sessionId) // 订阅断了不猜状态,回 DB 对齐
+        } finally {
+          subs.current.delete(runId)
+        }
+      })()
+    },
+    [loadDetail, refreshList, update],
+  )
+
+  /** 打开 session:先按 DB 重建 entries,最新 run 在跑则挂重放订阅续看。 */
+  const openSession = useCallback(
+    async (sessionId: string) => {
+      const latest = await loadDetail(sessionId)
+      if (latest?.status === 'running') {
+        runBySession.current.set(sessionId, latest.id)
+        subscribe(sessionId, latest.id)
+      }
+    },
+    [loadDetail, subscribe],
+  )
+
+  const loadInitial = useCallback(async () => {
+    try {
+      const list = await fetchAgents()
+      setAgents(list)
+      setLoadError(null)
+      const summaries = await refreshList()
+      // 初始落点只定一次:有历史选最近一条并加载详情,无历史建默认 Agent 草稿
+      if (booted.current) return
+      booted.current = true
+      if (summaries.length > 0) {
+        setActiveId(summaries[0].id)
+        void openSession(summaries[0].id)
+      } else {
+        const def = list.find((a) => a.is_default) ?? list[0]
+        if (def) {
+          const draft = createConversation(def.id)
+          setConversations((prev) => [draft, ...prev])
+          setActiveId(draft.id)
+        }
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : '加载失败')
+    }
+  }, [openSession, refreshList])
+
+  useEffect(() => {
+    if (tabActive) {
+      // Tab 激活时拉后端数据,loadInitial 的 setState 均在 await 之后,非同步级联渲染
+      // eslint-disable-next-line react/set-state-in-effect
+      void loadInitial()
+    }
+  }, [tabActive, loadInitial])
+
+  const agentName = useCallback(
+    (id: string) => agents?.find((a) => a.id === id)?.name ?? '未知 Agent',
+    [agents],
+  )
+
+  const selectSession = (id: string) => {
+    setActiveId(id)
+    const conv = conversations.find((c) => c.id === id)
+    if (conv && !conv.isDraft && !conv.loaded) void openSession(id)
+  }
+
+  const newConversation = () => {
+    if (!agents) return
+    const agentId = resolveAgentForNew(agentFilter, agents)
+    if (!agentId) return
+    const draft = createConversation(agentId)
+    setConversations((prev) => [draft, ...prev])
+    setActiveId(draft.id)
+  }
+
+  const send = (text: string) => {
+    const conv = conversations.find((c) => c.id === activeId)
+    if (!conv || conv.phase === 'streaming') return
+    const localId = conv.id
+    let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
+    update(localId, (c) => ({
+      ...c,
+      title: c.title ?? deriveTitle(text),
+      updatedAt: Date.now(),
+      phase: 'streaming',
+      runStatus: 'running',
+      lastSeq: 0, // 新 run 的 seq 从 1 重新计
+      entries: [...c.entries, { kind: 'user', id: crypto.randomUUID(), content: text }],
+    }))
+    void (async () => {
+      try {
+        await startRun(
+          conv.agentId,
+          conv.isDraft ? null : conv.id,
+          text,
+          (event) => {
+            update(boundId, (c) => applyEvent(c, event))
+            if (isTerminal(event)) {
+              runBySession.current.delete(boundId)
+              void refreshList()
+              void loadDetail(boundId)
+            }
+          },
+          {
+            onStart: (sessionId, runId) => {
+              boundId = sessionId
+              runBySession.current.set(sessionId, runId)
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === localId
+                    ? { ...c, id: sessionId, isDraft: false, loaded: true, activeRunId: runId }
+                    : c,
+                ),
+              )
+              setActiveId((cur) => (cur === localId ? sessionId : cur))
+            },
+          },
+        )
+      } catch (err) {
+        // 流开始前的 HTTP 错误(404 agent 已删 / 409 并发):notice 明示,不吞错
+        const message = err instanceof Error ? err.message : '请求失败'
+        update(boundId, (c) => ({
+          ...c,
+          phase: 'interrupted',
+          runStatus: null,
+          entries: [
+            ...c.entries,
+            { kind: 'notice', id: crypto.randomUUID(), tone: 'error' as const, content: message },
+          ],
+        }))
+        void refreshList()
+      }
+    })()
+  }
+
+  const stop = () => {
+    const conv = conversations.find((c) => c.id === activeId)
+    if (!conv) return
+    const runId = conv.activeRunId ?? runBySession.current.get(conv.id)
+    if (!runId) return
+    // 停止走显式 cancel 接口;cancelled 事件会经现有订阅回流收尾,这里不本地伪造终局
+    void cancelRun(runId).catch(() => {
+      void refreshList()
+      if (!conv.isDraft) void loadDetail(conv.id)
+    })
+  }
+
+  const removeConversation = (id: string) => {
+    const target = conversations.find((c) => c.id === id)
+    if (!target) return
+    const runId = target.activeRunId ?? runBySession.current.get(id)
+    if (runId) {
+      subs.current.get(runId)?.abort() // 只断本地订阅;后端 run 由 DELETE 接口取消
+      subs.current.delete(runId)
+      runBySession.current.delete(id)
+    }
+    const idx = conversations.findIndex((c) => c.id === id)
+    const rest = conversations.filter((c) => c.id !== id)
+    setConversations(rest)
+    if (!target.isDraft) {
+      void deleteSession(id)
+        .then(() => refreshList())
+        .catch(() => refreshList())
+    }
+    if (activeId !== id) return
+    if (rest.length > 0) {
+      const next = rest[Math.min(idx, rest.length - 1)]
+      setActiveId(next.id)
+      if (!next.isDraft && !next.loaded) void openSession(next.id)
+    } else {
+      const agentId = agents ? resolveAgentForNew(agentFilter, agents) : null
+      if (agentId) {
+        const draft = createConversation(agentId)
+        setConversations([draft])
+        setActiveId(draft.id)
+      } else {
+        setActiveId(null)
+      }
+    }
+  }
+
+  const active = conversations.find((c) => c.id === activeId) ?? null
+  const visible = conversations
+    .filter((c) => agentFilter === 'all' || c.agentId === agentFilter)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+
+  return {
+    agents,
+    agentsError: loadError,
+    onRetry: loadInitial,
+    agentFilter,
+    onFilterChange: setAgentFilter,
+    conversations: visible,
+    active,
+    activeId,
+    agentName,
+    onSelect: selectSession,
+    onNew: newConversation,
+    onDelete: removeConversation,
+    onSend: send,
+    onStop: stop,
+  }
+}

@@ -1,26 +1,43 @@
 /*
-api.ts 单测:验证 SSE 流式解析契约 —— 按 `\n\n` 切帧、跨 chunk 半帧缓冲、
-data: 行 JSON 解析,以及 HTTP 错误(404 detail)在流开始前抛错。
-后端序列化见 backend/server/agent/events.py 的 to_sse。
+api.ts 单测:验证 SSE 解析契约(按 `\n\n` 切帧、跨 chunk 半帧缓冲、data: 行解析、心跳注释忽略)、
+startRun 读取响应头 X-Session-Id/X-Run-Id 并流式回调、subscribeRunEvents 的 after_seq 订阅,
+以及 sessions 列表/详情/cancel/删除的请求形态。后端序列化见 backend/server/agent/events.py。
 */
 
 import { expect, it, vi } from 'vitest'
 
 import {
+  cancelRun,
   consumeSseChunk,
   createAgent,
   deleteAgent,
+  deleteSession,
+  fetchSessionDetail,
+  fetchSessions,
   parseSseFrame,
-  streamChat,
+  startRun,
+  subscribeRunEvents,
   updateAgent,
 } from './api'
 
-// 场景 1:完整一帧(data: JSON + \n\n)应解析出对应事件
-it('parses a complete frame into an event', () => {
-  const { events, rest } = consumeSseChunk(
-    'data: {"type":"text_delta","content":"你好"}\n\n',
+function sseResponse(body: string, headers: Record<string, string> = {}): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        // 故意切成不完整 chunk,验证跨 chunk 缓冲在真实流里也成立
+        controller.enqueue(new TextEncoder().encode(body.slice(0, 30)))
+        controller.enqueue(new TextEncoder().encode(body.slice(30)))
+        controller.close()
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } },
   )
-  expect(events).toEqual([{ type: 'text_delta', content: '你好' }])
+}
+
+// 场景 1:完整一帧(data: JSON + \n\n)应解析出带 seq 的事件
+it('parses a complete frame into an event', () => {
+  const { events, rest } = consumeSseChunk('data: {"type":"text_delta","seq":1,"content":"你好"}\n\n')
+  expect(events).toEqual([{ type: 'text_delta', seq: 1, content: '你好' }])
   expect(rest).toBe('')
 })
 
@@ -30,89 +47,120 @@ it('buffers half frames across chunks', () => {
   expect(first.events).toEqual([])
   expect(first.rest).toBe('data: {"type":"tool_st')
 
-  const second = consumeSseChunk(
-    first.rest + 'art","id":"t1","name":"read_file","args":{}}\n\n',
-  )
-  expect(second.events).toEqual([
-    { type: 'tool_start', id: 't1', name: 'read_file', args: {} },
-  ])
+  const second = consumeSseChunk(first.rest + 'art","seq":1,"id":"t1","name":"read_file","args":{}}\n\n')
+  expect(second.events).toEqual([{ type: 'tool_start', seq: 1, id: 't1', name: 'read_file', args: {} }])
   expect(second.rest).toBe('')
 })
 
-// 场景 3:一次到达多帧应按顺序全部解析,缓冲保留末尾半帧
-it('parses multiple frames in one chunk and keeps trailing partial', () => {
+// 场景 3:一次到达多帧按顺序全部解析;心跳注释行(: ping)被忽略;缓冲保留末尾半帧
+it('parses multiple frames in one chunk, ignores heartbeat, keeps trailing partial', () => {
   const chunk =
-    'data: {"type":"text_delta","content":"a"}\n\n' +
-    'data: {"type":"text_delta","content":"b"}\n\n' +
+    ': ping\n\n' +
+    'data: {"type":"text_delta","seq":1,"content":"a"}\n\n' +
+    'data: {"type":"text_delta","seq":2,"content":"b"}\n\n' +
     'data: {"type":"do'
   const { events, rest } = consumeSseChunk(chunk)
-  expect(events.map((e) => (e.type === 'text_delta' ? e.content : ''))).toEqual([
-    'a',
-    'b',
-  ])
+  expect(events.map((e) => (e.type === 'text_delta' ? e.content : ''))).toEqual(['a', 'b'])
   expect(rest).toBe('data: {"type":"do')
 })
 
-// 场景 4:单帧解析 —— data: 前缀剥离,非法 JSON 帧跳过不炸(容错:坏帧不应中断整个流)
+// 场景 4:单帧解析 —— data: 前缀剥离;done 已瘦身(只有 seq/status);非法 JSON 与注释行跳过不炸
 it('parseSseFrame strips data: prefix and skips invalid JSON', () => {
-  expect(parseSseFrame('data: {"type":"done","messages":[]}')).toEqual({
+  expect(parseSseFrame('data: {"type":"done","seq":3,"status":"completed"}')).toEqual({
     type: 'done',
-    messages: [],
+    seq: 3,
+    status: 'completed',
   })
   expect(parseSseFrame('data: not-json')).toBeNull()
-  expect(parseSseFrame(': keepalive')).toBeNull()
+  expect(parseSseFrame(': ping')).toBeNull()
 })
 
-// 场景 5:流开始前 HTTP 错误(如 agent 已删,后端 404 {detail})应抛错并带上 detail 文案
-it('streamChat throws with backend detail on HTTP error before stream', async () => {
-  const res = new Response(JSON.stringify({ detail: 'agent not found' }), {
-    status: 404,
-  })
-  const fetchMock = vi.fn().mockResolvedValue(res)
+// 场景 5:startRun 流开始前 HTTP 错误(agent 不存在,404 {detail})应抛错并带上 detail 文案
+it('startRun throws with backend detail on HTTP error before stream', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(
+    new Response(JSON.stringify({ detail: 'agent not found' }), { status: 404 }),
+  )
   vi.stubGlobal('fetch', fetchMock)
 
-  await expect(streamChat('agt_x', [{ role: 'user', content: 'hi' }], () => {})).rejects.toThrow(
-    'agent not found',
-  )
+  await expect(startRun('agt_x', null, 'hi', () => {})).rejects.toThrow('agent not found')
   expect(fetchMock).toHaveBeenCalledWith(
-    '/api/v1/agents/agt_x/chat',
-    expect.objectContaining({ method: 'POST' }),
+    '/api/v1/agents/agt_x/runs',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ content: 'hi' }) }),
   )
   vi.unstubAllGlobals()
 })
 
-// 场景 6:正常 SSE 流应按到达顺序回调 onEvent,done 事件的 messages 原样透传
-it('streamChat dispatches events in order', async () => {
+// 场景 6:startRun 从响应头读回 session/run id(onStart 在流开始时即回调),事件按序透传 onEvent
+it('startRun reports ids from headers and dispatches events in order', async () => {
   const body =
-    'data: {"type":"text_delta","content":"hi"}\n\n' +
-    'data: {"type":"done","messages":[{"role":"user","content":"hi"}]}\n\n'
-  const res = new Response(
-    new ReadableStream<Uint8Array>({
-      start(controller) {
-        // 故意切成不完整 chunk,验证跨 chunk 缓冲在真实流里也成立
-        controller.enqueue(new TextEncoder().encode(body.slice(0, 30)))
-        controller.enqueue(new TextEncoder().encode(body.slice(30)))
-        controller.close()
-      },
-    }),
-    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    'data: {"type":"text_delta","seq":1,"content":"hi"}\n\n' +
+    'data: {"type":"done","seq":2,"status":"completed"}\n\n'
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(sseResponse(body, { 'x-session-id': 's1', 'x-run-id': 'r1' })),
   )
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(res))
 
   const received: string[] = []
-  await streamChat('agt_x', [{ role: 'user', content: 'hi' }], (e) =>
-    received.push(e.type),
-  )
+  let started: { sessionId: string; runId: string } | null = null
+  const ids = await startRun('agt_x', null, 'hi', (e) => received.push(e.type), {
+    onStart: (s, r) => {
+      started = { sessionId: s, runId: r }
+    },
+  })
+  expect(ids).toEqual({ sessionId: 's1', runId: 'r1' })
+  expect(started).toEqual({ sessionId: 's1', runId: 'r1' })
   expect(received).toEqual(['text_delta', 'done'])
   vi.unstubAllGlobals()
 })
 
-// 场景 7:createAgent 应以 {name, system_prompt} POST /api/v1/agents 并返回创建结果
+// 场景 7:subscribeRunEvents 以 after_seq 订阅重放流;cancelRun POST 并返回终局状态
+it('subscribes run events with after_seq and cancels a run', async () => {
+  const fetchMock = vi.fn().mockImplementation(async (path: string) => {
+    if (path.startsWith('/api/v1/runs/r1/events')) {
+      return sseResponse('data: {"type":"cancelled","seq":2}\n\n')
+    }
+    return new Response(JSON.stringify({ id: 'r1', session_id: 's1', status: 'cancelled' }), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const received: string[] = []
+  await subscribeRunEvents('r1', 1, (e) => received.push(e.type))
+  expect(received).toEqual(['cancelled'])
+  expect(fetchMock).toHaveBeenCalledWith(
+    '/api/v1/runs/r1/events?after_seq=1',
+    expect.objectContaining({ method: 'GET' }),
+  )
+  const status = await cancelRun('r1')
+  expect(status).toEqual({ id: 'r1', session_id: 's1', status: 'cancelled' })
+  vi.unstubAllGlobals()
+})
+
+// 场景 8:sessions 列表/详情/删除的请求形态:列表带 agent_id 过滤、详情 GET、删除 DELETE
+it('fetches session list/detail and deletes a session', async () => {
+  const fetchMock = vi.fn().mockImplementation(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 })
+    if (path.includes('/api/v1/sessions/s1')) {
+      return new Response(JSON.stringify({ id: 's1', agent_id: 'a1', title: 't', runs: [] }), { status: 200 })
+    }
+    return new Response(JSON.stringify([{ id: 's1' }]), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  expect(await fetchSessions('a1')).toEqual([{ id: 's1' }])
+  expect(fetchMock).toHaveBeenCalledWith('/api/v1/sessions?agent_id=a1', expect.anything())
+  expect((await fetchSessionDetail('s1')).id).toBe('s1')
+  await deleteSession('s1')
+  expect(fetchMock).toHaveBeenCalledWith(
+    '/api/v1/sessions/s1',
+    expect.objectContaining({ method: 'DELETE' }),
+  )
+  vi.unstubAllGlobals()
+})
+
+// 场景 9:createAgent 应以 {name, system_prompt} POST /api/v1/agents 并返回创建结果
 it('createAgent posts payload and returns the created agent', async () => {
   const created = { id: 'agt_x', name: '翻译官', system_prompt: '你负责翻译', is_default: false }
-  const fetchMock = vi
-    .fn()
-    .mockResolvedValue(new Response(JSON.stringify(created), { status: 201 }))
+  const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(created), { status: 201 }))
   vi.stubGlobal('fetch', fetchMock)
 
   const agent = await createAgent('翻译官', '你负责翻译')
@@ -127,11 +175,10 @@ it('createAgent posts payload and returns the created agent', async () => {
   vi.unstubAllGlobals()
 })
 
-// 场景 8:CRUD 的 HTTP 错误(404 agent 不存在等)信息取后端 {detail},页面直接展示
+// 场景 10:CRUD 的 HTTP 错误(404 agent 不存在等)信息取后端 {detail},页面直接展示
 it('agent CRUD errors surface backend detail', async () => {
   vi.stubGlobal(
     'fetch',
-    // 每次调用返回新 Response:同一个 Response 的 body 只能读一次,复用会拿到空 body
     vi.fn().mockImplementation(async () =>
       new Response(JSON.stringify({ detail: 'agent not found' }), { status: 404 }),
     ),
@@ -141,25 +188,17 @@ it('agent CRUD errors surface backend detail', async () => {
   vi.unstubAllGlobals()
 })
 
-// 场景 9:updateAgent 用 PATCH 且请求体只含传入字段(后端 exclude_unset 语义)
+// 场景 11:updateAgent 用 PATCH 且请求体只含传入字段(后端 exclude_unset 语义)
 it('updateAgent patches only provided fields', async () => {
-  const fetchMock = vi
-    .fn()
-    .mockResolvedValue(
-      new Response(
-        JSON.stringify({ id: 'a', name: 'n', system_prompt: '', is_default: false }),
-        { status: 200 },
-      ),
-    )
+  const fetchMock = vi.fn().mockResolvedValue(
+    new Response(JSON.stringify({ id: 'a', name: 'n', system_prompt: '', is_default: false }), { status: 200 }),
+  )
   vi.stubGlobal('fetch', fetchMock)
 
   await updateAgent('a', { name: '新名' })
   expect(fetchMock).toHaveBeenCalledWith(
     '/api/v1/agents/a',
-    expect.objectContaining({
-      method: 'PATCH',
-      body: JSON.stringify({ name: '新名' }),
-    }),
+    expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ name: '新名' }) }),
   )
   vi.unstubAllGlobals()
 })

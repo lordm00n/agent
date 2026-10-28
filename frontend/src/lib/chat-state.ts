@@ -1,9 +1,18 @@
 /*
-会话状态纯函数(spec §3 的 applyEvent 规则表):组件只渲染,状态转换全在这里,可直接单测。
-双份数据:apiMessages 只认 done 快照(请求历史),entries 只服务渲染,两者只在 done 边界对齐。
+会话状态纯函数(session-persistence spec §5/§8):组件只渲染,状态转换全在这里,可直接单测。
+entries 有两个来源且只在终局对齐:进行中由带 seq 的 SSE 事件增量构建(applyEvent),
+已落库的由 run 历史重建(entriesFromRuns);历史权威在后端,前端不再持有 apiMessages。
 */
 
-import type { Agent, Conversation, Entry, SseEvent, ToolStatus } from './types'
+import type {
+  Agent,
+  Conversation,
+  Entry,
+  RunRecord,
+  RunStatus,
+  SseEvent,
+  ToolStatus,
+} from './types'
 
 let seq = 0
 /** 前端本地 id,不复用后端 id(除 tool entry 必须用后端 tool_call id 回填)。 */
@@ -17,16 +26,21 @@ export function createConversation(agentId: string): Conversation {
     title: null,
     createdAt: now,
     updatedAt: now,
-    apiMessages: [],
     entries: [],
     phase: 'idle',
+    isDraft: true,
+    loaded: true,
+    runStatus: null,
+    activeRunId: null,
+    lastSeq: 0,
   }
 }
 
-/** 首条用户消息折叠空白后作标题;空消息返回 null(列表显示「新对话」)。 */
+/** 标题:折叠空白后按 Unicode 码点截前 10 字(与后端 derive_title 同规则);空消息返回 null。 */
 export function deriveTitle(text: string): string | null {
   const collapsed = text.replace(/\s+/g, ' ').trim()
-  return collapsed || null
+  if (!collapsed) return null
+  return [...collapsed].slice(0, 10).join('')
 }
 
 /** 新建会话归属 Agent:筛选为具体 Agent 用之;「全部」归默认 Agent(无默认取第一条)。 */
@@ -42,14 +56,24 @@ function toolStatusFromResult(result: string): ToolStatus {
     const parsed = JSON.parse(result)
     if (parsed && typeof parsed === 'object' && 'error' in parsed) return 'error'
   } catch {
-    // 非 JSON 结果一律按成功 —— 后端围栏把失败藏在字符串里,见 spec §8 取舍
+    // 非 JSON 结果一律按成功 —— 后端围栏把失败藏在字符串里
   }
   return 'success'
 }
 
-/** SSE 事件 → 新会话对象(不改动入参)。 */
+/** 终局收尾共用:running 卡片置 interrupted 并追加 notice。 */
+function finishEntries(entries: Entry[], tone: 'error' | 'stopped', content: string): Entry[] {
+  const next = entries.map((e) =>
+    e.kind === 'tool' && e.status === 'running' ? { ...e, status: 'interrupted' as const } : e,
+  )
+  next.push({ kind: 'notice', id: nextId(), tone, content })
+  return next
+}
+
+/** SSE 事件 → 新会话对象(不改动入参);seq <= lastSeq 的重放重复事件直接丢弃。 */
 export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
-  const next: Conversation = { ...conv, entries: [...conv.entries] }
+  if (event.seq <= conv.lastSeq) return conv
+  const next: Conversation = { ...conv, entries: [...conv.entries], lastSeq: event.seq }
   const entries = next.entries
   const last = entries[entries.length - 1]
 
@@ -85,39 +109,81 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       break
     }
     case 'done': {
-      next.apiMessages = event.messages
       next.phase = 'idle'
+      next.runStatus = 'completed'
+      next.activeRunId = null
       next.updatedAt = Date.now()
       break
     }
     case 'error': {
       next.phase = 'interrupted'
-      for (const [i, e] of entries.entries()) {
-        if (e.kind === 'tool' && e.status === 'running') {
-          entries[i] = { ...e, status: 'interrupted' }
-        }
-      }
-      entries.push({ kind: 'notice', id: nextId(), tone: 'error', content: event.message })
+      next.runStatus = 'failed'
+      next.activeRunId = null
+      next.entries = finishEntries(entries, 'error', event.message)
+      break
+    }
+    case 'cancelled': {
+      next.phase = 'interrupted'
+      next.runStatus = 'cancelled'
+      next.activeRunId = null
+      next.entries = finishEntries(entries, 'stopped', '已停止生成,此回复未保存到对话历史')
       break
     }
   }
   return next
 }
 
-/** 中断收尾(用户点「停止」或本地异常):与 error 事件同路径,tone 由调用方定;apiMessages 不动。 */
-export function interruptConversation(
-  conv: Conversation,
-  tone: 'error' | 'stopped',
-  content: string,
-): Conversation {
-  const entries = conv.entries.map((e) =>
-    e.kind === 'tool' && e.status === 'running' ? { ...e, status: 'interrupted' as const } : e,
-  )
-  return {
-    ...conv,
-    entries: [...entries, { kind: 'notice', id: nextId(), tone, content }],
-    phase: 'interrupted',
+const RUN_NOTICE: Record<Exclude<RunStatus, 'completed' | 'running'>, { tone: 'error' | 'stopped'; fallback: string }> = {
+  failed: { tone: 'error', fallback: '生成失败' },
+  cancelled: { tone: 'stopped', fallback: '已取消,此回复未保存到对话历史' },
+  interrupted: { tone: 'error', fallback: '已中断(服务重启),此回复未保存到对话历史' },
+}
+
+/** 从落库的 run 历史重建 entries:用户气泡用 prompt 原文;completed 的 messages 跳过首条 user
+ * 还原 assistant 文本与工具卡片;未完成 run 只留 prompt + 状态 notice,不生成半截 assistant。 */
+export function entriesFromRuns(runs: RunRecord[]): Entry[] {
+  const entries: Entry[] = []
+  for (const run of runs) {
+    entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
+    if (run.status === 'completed' && run.messages) {
+      for (const msg of run.messages.slice(1)) {
+        if (msg.role === 'assistant') {
+          if (msg.content) {
+            entries.push({ kind: 'assistant', id: `${run.id}:a${entries.length}`, content: msg.content })
+          }
+          for (const tc of msg.tool_calls ?? []) {
+            let args: Record<string, unknown> = {}
+            try {
+              args = JSON.parse(tc.function.arguments) as Record<string, unknown>
+            } catch {
+              // 参数 JSON 损坏时以空对象建卡,结果仍可看
+            }
+            entries.push({ kind: 'tool', id: tc.id, name: tc.function.name, args, status: 'running' })
+          }
+        } else if (msg.role === 'tool') {
+          const i = entries.findIndex((e) => e.kind === 'tool' && e.id === msg.tool_call_id)
+          if (i !== -1) {
+            const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
+            const result = msg.content ?? ''
+            entries[i] = { ...tool, result, status: toolStatusFromResult(result) }
+          }
+        }
+      }
+      // completed 却没等到结果的卡片不应停在 running(理论上不出现,兜底置 success)
+      for (const [i, e] of entries.entries()) {
+        if (e.kind === 'tool' && e.status === 'running') entries[i] = { ...e, status: 'success' }
+      }
+    } else if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted') {
+      const notice = RUN_NOTICE[run.status]
+      entries.push({
+        kind: 'notice',
+        id: `${run.id}:notice`,
+        tone: notice.tone,
+        content: run.error || notice.fallback,
+      })
+    }
   }
+  return entries
 }
 
 /** 相对时间:刚刚 / N 分钟前 / N 小时前 / 昨天 / N 天前 / 回退日期。 */

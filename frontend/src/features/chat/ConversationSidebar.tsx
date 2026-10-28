@@ -2,7 +2,7 @@
 会话列表栏(「对话」Tab 下的二级栏,无品牌行与全站导航):白底、左上/左下 16px
 圆角(透出底层灰,与 Agent 详情页 mjsSz 同规则,不得与全站侧栏同底色)、右发丝线。
 自上而下:「当前 Agent」标签、筛选 Select(药丸底)、新建按钮、列表(弹性高度)、
-分隔线 + 内存提示。Agent 加载失败时显示错误与重试。
+分隔线 + 持久化提示。Agent 加载失败时显示错误与重试。
 */
 
 import { Plus } from 'lucide-react'
@@ -100,7 +100,7 @@ export function ConversationSidebar({
 
       <Separator />
       <div className="px-4 py-3 text-xs text-muted-foreground">
-        会话保存在内存中,刷新页面后清空
+        会话保存在后端,刷新页面不会丢失
       </div>
     </div>
   )
