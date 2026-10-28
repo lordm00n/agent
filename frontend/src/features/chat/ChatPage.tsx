@@ -8,7 +8,6 @@ Agent 自动建一条空对话(ref 一次性守卫防 StrictMode 双跑);发送�
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot } from 'lucide-react'
 
-import { GlobalSidebar } from '@/components/layout/GlobalSidebar'
 import { Badge } from '@/components/ui/badge'
 import { fetchAgents, streamChat } from '@/lib/api'
 import {
@@ -24,7 +23,7 @@ import { ConversationSidebar } from './ConversationSidebar'
 import { EmptyState } from './EmptyState'
 import { MessageList } from './MessageList'
 
-export function ChatPage() {
+export function ChatPage({ tabActive }: { tabActive: boolean }) {
   const [agents, setAgents] = useState<Agent[] | null>(null)
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
@@ -55,9 +54,11 @@ export function ChatPage() {
   }, [])
 
   useEffect(() => {
-    // eslint-disable-next-line react/set-state-in-effect -- 挂载拉取后端数据,loadAgents 的 setState 均在 await 之后,非同步级联渲染
-    void loadAgents()
-  }, [loadAgents])
+    if (tabActive) {
+      // eslint-disable-next-line react/set-state-in-effect -- Tab 激活时拉后端数据,loadAgents 的 setState 均在 await 之后,非同步级联渲染
+      void loadAgents()
+    }
+  }, [tabActive, loadAgents])
 
   const agentName = useCallback(
     (id: string) => agents?.find((a) => a.id === id)?.name ?? '未知 Agent',
@@ -149,15 +150,14 @@ export function ChatPage() {
 
   const active = conversations.find((c) => c.id === activeId) ?? null
   const visible = conversations
-    .filter((c) => c.agentId === 'all' || c.agentId === agentFilter)
+    .filter((c) => agentFilter === 'all' || c.agentId === agentFilter)
     .sort((a, b) => b.updatedAt - a.updatedAt)
 
   const statusText =
     active === null ? '' : active.phase === 'streaming' ? '正在生成' : active.phase === 'interrupted' ? '已中断' : '就绪'
 
   return (
-    <div className="flex h-dvh overflow-hidden">
-      <GlobalSidebar activeTab="chat" />
+    <>
       <ConversationSidebar
         agents={agents}
         agentsError={agentsError}
@@ -204,6 +204,6 @@ export function ChatPage() {
           onStop={stop}
         />
       </main>
-    </div>
+    </>
   )
 }

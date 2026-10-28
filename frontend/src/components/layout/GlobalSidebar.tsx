@@ -1,7 +1,7 @@
 /*
 全站侧边栏(设计稿源节点 nwEi6,与 Agents 各页同构):surface-soft 底、
 Logo 行、pill 导航(对话 / Agents / 设置)、版本文案。激活 Tab 白底 pill,
-其余灰字;本轮只实现对话页,Agents / 设置保留视觉与激活态语义不做跳转。
+其余灰字;对话/Agents 两个 Tab 可切换,设置页暂未实现 —— 保留视觉与激活态语义不做跳转。
 */
 
 import { Bot, MessageSquare, Settings } from 'lucide-react'
@@ -16,7 +16,13 @@ const NAV: { id: SidebarTab; label: string; icon: typeof Bot }[] = [
   { id: 'settings', label: '设置', icon: Settings },
 ]
 
-export function GlobalSidebar({ activeTab }: { activeTab: SidebarTab }) {
+export function GlobalSidebar({
+  activeTab,
+  onTabChange,
+}: {
+  activeTab: SidebarTab
+  onTabChange: (tab: SidebarTab) => void
+}) {
   return (
     <aside className="flex h-full w-[240px] shrink-0 flex-col gap-3 bg-background px-4 py-5">
       <div className="flex items-center gap-2 px-1 pt-1 pb-2">
@@ -25,20 +31,24 @@ export function GlobalSidebar({ activeTab }: { activeTab: SidebarTab }) {
       </div>
       {NAV.map(({ id, label, icon: Icon }) => {
         const active = id === activeTab
+        const enabled = id !== 'settings'
         return (
-          <div
+          <button
             key={id}
+            type="button"
+            disabled={!enabled}
             aria-current={active ? 'page' : undefined}
+            title={enabled ? undefined : '暂未实现'}
+            onClick={() => onTabChange(id)}
             className={cn(
-              'flex items-center gap-2.5 rounded-full px-3 py-2.5 text-sm',
-              active
-                ? 'bg-card font-semibold text-foreground'
-                : 'text-muted-foreground',
+              'flex w-full items-center gap-2.5 rounded-full px-3 py-2.5 text-sm',
+              active ? 'bg-card font-semibold text-foreground' : 'text-muted-foreground',
+              enabled && 'transition-colors hover:text-foreground',
             )}
           >
             <Icon className="size-[18px]" />
             {label}
-          </div>
+          </button>
         )
       })}
       <div className="flex-1" />

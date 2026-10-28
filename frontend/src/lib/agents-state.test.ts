@@ -1,0 +1,45 @@
+/*
+agents-state.ts 单测:列表搜索过滤与表单校验(信任边界)。
+校验上限对齐设计稿 helper 文案:名称必填 ≤50,提示词 ≤2000。
+*/
+
+import { expect, it } from 'vitest'
+
+import { filterAgents, validateAgentForm } from './agents-state'
+import type { Agent } from './types'
+
+const agents: Agent[] = [
+  { id: 'agt_transl03', name: '翻译官', system_prompt: '你负责翻译', is_default: false },
+  { id: 'agt_default_01', name: '通用助手', system_prompt: '通用', is_default: true },
+]
+
+// 场景 1:空查询(含纯空白)不做过滤,原样返回全部
+it('filterAgents returns all for blank query', () => {
+  expect(filterAgents(agents, '')).toEqual(agents)
+  expect(filterAgents(agents, '   ')).toEqual(agents)
+})
+
+// 场景 2:按名称或 ID 子串命中,大小写不敏感
+it('filterAgents matches name or id case-insensitively', () => {
+  expect(filterAgents(agents, '翻译')).toEqual([agents[0]])
+  expect(filterAgents(agents, 'AGT_DEFAULT')).toEqual([agents[1]])
+  expect(filterAgents(agents, '通用')).toEqual([agents[1]])
+  expect(filterAgents(agents, '不存在')).toEqual([])
+})
+
+// 场景 3:名称必填 —— 空与纯空白都拒绝(后端 min_length=1 的前端对应)
+it('validateAgentForm rejects blank names', () => {
+  expect(validateAgentForm('', '').name).toBe('名称必填')
+  expect(validateAgentForm('  ', '').name).toBe('名称必填')
+})
+
+// 场景 4:长度上限 —— 名称 50、提示词 2000,超限给出与 helper 文案一致的错误
+it('validateAgentForm enforces length limits', () => {
+  expect(validateAgentForm('a'.repeat(51), '').name).toBe('最多 50 个字符')
+  expect(validateAgentForm('a', 'b'.repeat(2001)).prompt).toBe('最多 2000 个字符')
+})
+
+// 场景 5:合法表单返回空对象(无错误)
+it('validateAgentForm passes valid input', () => {
+  expect(validateAgentForm('翻译官', '你负责翻译')).toEqual({})
+})

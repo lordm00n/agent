@@ -1,0 +1,186 @@
+/*
+新建/编辑 Agent 共用表单(设计稿 gW1kj / w7SfV):名称 + 系统提示词 + 操作区;
+编辑模式多出 ID 徽标与删除区,删除走确认弹窗(YA7Ci)防误删。
+校验错误就地替换 helper 文案;保存/删除失败显示后端 detail。
+*/
+
+import { useState } from 'react'
+import { ArrowLeft } from 'lucide-react'
+import { Dialog as DialogPrimitive } from 'radix-ui'
+
+import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
+import { createAgent, deleteAgent, updateAgent } from '@/lib/api'
+import { validateAgentForm } from '@/lib/agents-state'
+import type { Agent } from '@/lib/types'
+
+export function AgentFormPage({
+  agent,
+  onBack,
+}: {
+  agent?: Agent // 传入 = 编辑模式;缺省 = 新建
+  onBack: (changed: boolean) => void
+}) {
+  const editing = agent !== undefined
+  const [name, setName] = useState(agent?.name ?? '')
+  const [prompt, setPrompt] = useState(agent?.system_prompt ?? '')
+  const [errors, setErrors] = useState<{ name?: string; prompt?: string }>({})
+  const [saving, setSaving] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+
+  const save = async () => {
+    const errs = validateAgentForm(name, prompt)
+    setErrors(errs)
+    if (errs.name || errs.prompt) return
+    setSaving(true)
+    setSubmitError(null)
+    try {
+      if (editing) await updateAgent(agent.id, { name: name.trim(), system_prompt: prompt })
+      else await createAgent(name.trim(), prompt)
+      onBack(true)
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const remove = async () => {
+    if (!agent) return
+    setDeleting(true)
+    try {
+      await deleteAgent(agent.id)
+      onBack(true)
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '删除失败')
+      setConfirmOpen(false)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  return (
+    <div className="flex max-w-3xl flex-col gap-7 pb-24">
+      <button
+        type="button"
+        className="flex w-fit items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground"
+        onClick={() => onBack(false)}
+      >
+        <ArrowLeft className="size-4" />
+        Agents
+      </button>
+
+      <div>
+        <h1 className="font-heading text-3xl font-medium">
+          {editing ? agent.name : '新建 Agent'}
+        </h1>
+        <p className="mt-1 text-base text-muted-foreground">
+          {editing ? '修改名称或系统提示词，保存后立即生效' : '配置名称与系统提示词，创建你的智能体'}
+        </p>
+      </div>
+
+      {editing && (
+        <div>
+          <span className="rounded-full bg-muted px-3 py-1.5 font-mono text-[13px] text-neutral-400">
+            ID: {agent.id}
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-7">
+        <div className="flex flex-col gap-2">
+          <label htmlFor="agent-name" className="text-sm font-medium">
+            名称
+          </label>
+          <input
+            id="agent-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="给 Agent 起个名字"
+            className="h-10 w-full rounded-full border bg-card px-4 text-base outline-none placeholder:text-neutral-400 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+          />
+          <span className={errors.name ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
+            {errors.name ?? (editing ? '最多 50 个字符' : '必填 · 至少 1 个字符')}
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <label htmlFor="agent-prompt" className="text-sm font-medium">
+            系统提示词
+          </label>
+          <Textarea
+            id="agent-prompt"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="定义这个 Agent 的角色与行为准则，例如：你是一个资深工程师，专注发现代码缺陷与安全隐患…"
+            className="field-sizing-fixed h-40 rounded-xl p-4 text-sm"
+          />
+          <span className={errors.prompt ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
+            {errors.prompt ?? (editing ? '最多 2000 个字符' : '可选 · 留空则使用默认行为')}
+          </span>
+        </div>
+
+        {submitError && <p className="text-sm text-destructive">{submitError}</p>}
+
+        <div className="flex justify-end gap-3">
+          <Button
+            variant="outline"
+            size="lg"
+            className="rounded-full"
+            disabled={saving}
+            onClick={() => onBack(false)}
+          >
+            取消
+          </Button>
+          <Button size="lg" className="rounded-full" disabled={saving} onClick={() => void save()}>
+            {saving ? '保存中…' : editing ? '保存' : '创建'}
+          </Button>
+        </div>
+
+        {editing && (
+          <div className="mt-7 flex items-center justify-between border-t border-neutral-300 pt-4">
+            <div>
+              <p className="text-sm font-medium">删除此 Agent</p>
+              <p className="text-xs text-muted-foreground">删除后数据不可恢复，请慎重操作</p>
+            </div>
+            <Button variant="destructive" size="lg" className="rounded-full" onClick={() => setConfirmOpen(true)}>
+              删除
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* 删除确认弹窗(设计稿 YA7Ci):radix Dialog 自带焦点管理与 ESC/遮罩关闭 */}
+      <DialogPrimitive.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="fixed inset-0 bg-black/40" />
+          <DialogPrimitive.Content className="fixed top-1/2 left-1/2 w-[440px] max-w-[90vw] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-card p-6">
+            <DialogPrimitive.Title className="font-heading text-lg font-medium">
+              删除「{agent?.name}」？
+            </DialogPrimitive.Title>
+            <DialogPrimitive.Description className="mt-4 text-sm leading-relaxed text-muted-foreground">
+              删除后无法恢复，该 Agent 的配置将被永久移除。
+            </DialogPrimitive.Description>
+            <div className="mt-4 flex justify-end gap-3">
+              <DialogPrimitive.Close asChild>
+                <Button variant="outline" className="rounded-full" disabled={deleting}>
+                  取消
+                </Button>
+              </DialogPrimitive.Close>
+              <Button
+                variant="destructive"
+                className="rounded-full"
+                disabled={deleting}
+                onClick={() => void remove()}
+              >
+                {deleting ? '删除中…' : '删除'}
+              </Button>
+            </div>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
+    </div>
+  )
+}
