@@ -46,7 +46,7 @@ export interface SessionSummary {
   active_run_id: string | null
 }
 
-/** run 落库的原始消息(OpenAI 形态),仅 completed 有值;前端只读它重建 entries。 */
+/** run 已落库的原始消息(OpenAI 形态),全部状态都带;前端只读它重建 entries。 */
 export interface ChatMessage {
   role: string
   content?: string | null

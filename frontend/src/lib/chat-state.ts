@@ -126,7 +126,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       next.phase = 'interrupted'
       next.runStatus = 'cancelled'
       next.activeRunId = null
-      next.entries = finishEntries(entries, 'stopped', '已停止生成,此回复未保存到对话历史')
+      next.entries = finishEntries(entries, 'stopped', '已停止生成')
       break
     }
   }
@@ -135,17 +135,18 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
 
 const RUN_NOTICE: Record<Exclude<RunStatus, 'completed' | 'running'>, { tone: 'error' | 'stopped'; fallback: string }> = {
   failed: { tone: 'error', fallback: '生成失败' },
-  cancelled: { tone: 'stopped', fallback: '已取消,此回复未保存到对话历史' },
-  interrupted: { tone: 'error', fallback: '已中断(服务重启),此回复未保存到对话历史' },
+  cancelled: { tone: 'stopped', fallback: '已取消' },
+  interrupted: { tone: 'error', fallback: '已中断(服务重启)' },
 }
 
-/** 从落库的 run 历史重建 entries:用户气泡用 prompt 原文;completed 的 messages 跳过首条 user
- * 还原 assistant 文本与工具卡片;未完成 run 只留 prompt + 状态 notice,不生成半截 assistant。 */
+/** 从落库的 run 历史重建 entries:用户气泡用 prompt 原文;已落库的 messages 跳过首条 user
+ * 还原 assistant 文本与工具卡片(未完成 run 同样渲染);未完成 run 末尾再跟状态 notice。
+ * running 的 run 只画 prompt —— 其内容由 SSE 重放重建,避免与详情重复。 */
 export function entriesFromRuns(runs: RunRecord[]): Entry[] {
   const entries: Entry[] = []
   for (const run of runs) {
     entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
-    if (run.status === 'completed' && run.messages) {
+    if (run.status !== 'running' && run.messages) {
       for (const msg of run.messages.slice(1)) {
         if (msg.role === 'assistant') {
           if (msg.content) {
@@ -169,11 +170,13 @@ export function entriesFromRuns(runs: RunRecord[]): Entry[] {
           }
         }
       }
-      // completed 却没等到结果的卡片不应停在 running(理论上不出现,兜底置 success)
+      // 没等到结果的卡片不应停在 running:completed 兜底 success,未完成置 interrupted
+      const settled = run.status === 'completed' ? 'success' : 'interrupted'
       for (const [i, e] of entries.entries()) {
-        if (e.kind === 'tool' && e.status === 'running') entries[i] = { ...e, status: 'success' }
+        if (e.kind === 'tool' && e.status === 'running') entries[i] = { ...e, status: settled }
       }
-    } else if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted') {
+    }
+    if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted') {
       const notice = RUN_NOTICE[run.status]
       entries.push({
         kind: 'notice',

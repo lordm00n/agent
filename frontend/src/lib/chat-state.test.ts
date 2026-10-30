@@ -117,7 +117,7 @@ it('cancelled event finishes with a stopped notice', () => {
 })
 
 // 场景 9:从 run 历史重建 entries —— completed 用 prompt 渲染用户气泡、messages 还原文本与工具卡片;
-// 未完成 run 只留 prompt + 状态 notice,不生成半截 assistant
+// 未完成 run 同样渲染已落库的消息(跳过首条 user),末尾再跟状态 notice
 it('rebuilds entries from run history', () => {
   const runs: RunRecord[] = [
     {
@@ -132,14 +132,37 @@ it('rebuilds entries from run history', () => {
     },
     {
       id: 'r2', session_id: 's1', seq: 2, prompt: '再查', status: 'failed', error: 'boom',
-      created_at: '', finished_at: '', messages: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', content: '再查' },
+        { role: 'assistant', content: '先查一下' },
+      ],
     },
   ]
   const entries = entriesFromRuns(runs)
-  expect(entries.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant', 'user', 'notice'])
+  expect(entries.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant', 'user', 'assistant', 'notice'])
   expect(entries[1]).toMatchObject({ kind: 'tool', name: 'get_current_time', status: 'success', result: '"2026-10-28"' })
   expect(entries[2]).toMatchObject({ kind: 'assistant', content: '现在是 2026-10-28' })
-  expect(entries[4]).toMatchObject({ kind: 'notice', tone: 'error', content: 'boom' })
+  expect(entries[4]).toMatchObject({ kind: 'assistant', content: '先查一下' })
+  expect(entries[5]).toMatchObject({ kind: 'notice', tone: 'error', content: 'boom' })
+})
+
+// 场景 9b:已取消 run 中没有结果的工具卡片置 interrupted(不是 success),其后跟 stopped 提示
+it('rebuilds cancelled run with interrupted tool card and notice', () => {
+  const runs: RunRecord[] = [
+    {
+      id: 'r1', session_id: 's1', seq: 1, prompt: '查', status: 'cancelled', error: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', content: '查' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+      ],
+    },
+  ]
+  const entries = entriesFromRuns(runs)
+  expect(entries.map((e) => e.kind)).toEqual(['user', 'tool', 'notice'])
+  expect(entries[1]).toMatchObject({ kind: 'tool', name: 'read_file', status: 'interrupted' })
+  expect(entries[2]).toMatchObject({ kind: 'notice', tone: 'stopped' })
 })
 
 // 场景 10:标题派生 —— 折叠空白后按 Unicode 码点截前 10 字(与后端同规则,emoji 不劈半);空消息为 null
