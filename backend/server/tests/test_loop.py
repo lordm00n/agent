@@ -282,7 +282,7 @@ async def test_on_message_order_assistant_before_tools_and_results_in_call_order
     reg, _tracker = _tracking_registry({"t1": ("parallel", 0.05), "t2": ("parallel", 0.01)})
     persisted = []
 
-    async def on_message(message):
+    async def on_message(message, usage_tokens=None):
         persisted.append(message)
 
     llm = FakeLLM([_two_call_turn(), [TextDelta("done"), Finish(reason="stop")]])
@@ -298,7 +298,7 @@ async def test_on_message_order_assistant_before_tools_and_results_in_call_order
 async def test_on_message_failure_on_assistant_stops_before_tools():
     reg, tracker = _tracking_registry({"t1": ("parallel", 0.01), "t2": ("parallel", 0.01)})
 
-    async def failing(message):
+    async def failing(message, usage_tokens=None):
         raise RuntimeError("db down")
 
     llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
@@ -314,7 +314,7 @@ async def test_on_message_failure_mid_tool_batch_stops_loop():
     reg, _tracker = _tracking_registry({"t1": ("parallel", 0.01), "t2": ("parallel", 0.01)})
     persisted = []
 
-    async def fail_on_second_tool(message):
+    async def fail_on_second_tool(message, usage_tokens=None):
         if message["role"] == "tool" and message["tool_call_id"] == "c2":
             raise RuntimeError("db down")
         persisted.append(message)
@@ -326,3 +326,53 @@ async def test_on_message_failure_mid_tool_batch_stops_loop():
     assert isinstance(events[-1], ErrorEvent)
     assert [m["role"] for m in persisted] == ["assistant", "tool"]
     assert len(llm.requests) == 1
+
+
+# ---- before_request / usage(场景 16-18)----
+
+
+# 场景 16:before_request 在每次模型请求前执行且可就地改写上下文;工具轮次之间也会再次执行
+async def test_before_request_runs_before_each_model_call():
+    seen = []
+
+    async def before_request(messages):
+        seen.append([m["role"] for m in messages])
+
+    llm = FakeLLM([_tool_call_events(), [TextDelta("done"), Finish(reason="stop")]])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), before_request=before_request)
+    )
+    assert isinstance(events[-1], DoneEvent)
+    assert seen == [["user"], ["user", "assistant", "tool"]]
+    assert len(llm.requests) == 2
+
+
+# 场景 17:before_request 失败(压缩失败)—— 不再请求模型,产出含原因的 error 事件
+async def test_before_request_failure_stops_before_model_call():
+    async def failing(messages):
+        raise RuntimeError("compaction failed: boom")
+
+    llm = FakeLLM([[TextDelta("x"), Finish(reason="stop")]])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), before_request=failing)
+    )
+    assert isinstance(events[-1], ErrorEvent) and "compaction failed: boom" in events[-1].message
+    assert llm.requests == []
+
+
+# 场景 18:Finish 的 total_tokens 随 assistant 定稿传给 on_message;tool 消息恒为 None
+async def test_on_message_receives_usage_tokens():
+    seen = []
+
+    async def on_message(message, usage_tokens=None):
+        seen.append((message["role"], usage_tokens))
+
+    llm = FakeLLM([
+        _tool_call_events()[:-1] + [Finish(reason="tool_calls", total_tokens=50)],
+        [TextDelta("done"), Finish(reason="stop", total_tokens=60)],
+    ])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), on_message=on_message)
+    )
+    assert isinstance(events[-1], DoneEvent)
+    assert seen == [("assistant", 50), ("tool", None), ("assistant", 60)]

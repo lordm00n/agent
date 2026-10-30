@@ -6,7 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
-from server.db.models import ChatSession, Message, Run
+from server.db.models import ChatSession, Compaction, Message, Run
 
 
 async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, user_content: str):
@@ -114,6 +114,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
     sess = await get_owned_session(session, user_id, session_id)
     if sess is None:
         return False
+    await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
     await session.execute(delete(Message).where(Message.session_id == session_id))
     await session.execute(delete(Run).where(Run.session_id == session_id))
     await session.execute(delete(ChatSession).where(ChatSession.id == session_id))

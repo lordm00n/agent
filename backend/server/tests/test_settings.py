@@ -4,7 +4,14 @@ import os
 
 import pytest
 
-from server.settings import Settings, load_settings
+from server.settings import CompactionProfile, Settings, load_settings
+
+
+def _required_env(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
+    monkeypatch.setenv("JWT_SECRET", "jwt-test")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
 
 
 # 测试必须与本地 backend/.env 隔离:load_dotenv 会把 .env 的值注入
@@ -55,6 +62,42 @@ def test_load_settings_defaults(monkeypatch):
     assert s.model == "gpt-4o-mini"
     assert s.workspace_root == os.getcwd()
     assert s.token_ttl_secs == 7200
+
+
+# 模型档案:模型级 reserve 覆盖默认值,keep 未覆盖时用 defaults
+def test_load_settings_compaction_profile_merges_defaults(monkeypatch, tmp_path):
+    _required_env(monkeypatch)
+    profile = tmp_path / "profiles.toml"
+    profile.write_text(
+        '[defaults]\nreserve_tokens = 100\nkeep_recent_tokens = 200\n'
+        '[models."test-model"]\ncontext_window = 1000\nreserve_tokens = 30\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.setenv("MODEL_PROFILES_PATH", str(profile))
+    assert load_settings().compaction_profile == CompactionProfile(1000, 30, 200)
+
+
+# 未知模型不在档案中:不猜窗口,profile 为 None(压缩关闭),其余配置照常加载
+def test_load_settings_unknown_model_has_no_profile(monkeypatch, tmp_path):
+    _required_env(monkeypatch)
+    profile = tmp_path / "profiles.toml"
+    profile.write_text('[models."other"]\ncontext_window = 1000\n', encoding="utf-8")
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.setenv("MODEL_PROFILES_PATH", str(profile))
+    assert load_settings().compaction_profile is None
+
+
+# 档案文件缺失或 TOML 非法:profile 为 None,服务不因压缩配置启动失败
+def test_load_settings_bad_profile_file_has_no_profile(monkeypatch, tmp_path):
+    _required_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("MODEL_PROFILES_PATH", str(tmp_path / "missing.toml"))
+    assert load_settings().compaction_profile is None
+    bad = tmp_path / "bad.toml"
+    bad.write_text("not = [valid", encoding="utf-8")
+    monkeypatch.setenv("MODEL_PROFILES_PATH", str(bad))
+    assert load_settings().compaction_profile is None
 
 
 # 缺必填项必须立刻报错,而不是等到第一次用到时才神秘失败

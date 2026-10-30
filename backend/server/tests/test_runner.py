@@ -10,7 +10,9 @@ from server.db import agents as agent_store
 from server.db import messages as msg_store
 from server.db import sessions as store
 from server.db import users as user_store
+from server.db import compactions as comp_store
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+from server.settings import CompactionProfile
 from server.tools.builtin import default_registry
 from server.tools.registry import Tool, ToolRegistry
 
@@ -43,19 +45,41 @@ class GatedLLM:
         yield Finish(reason="stop")
 
 
+class CompactionLLM(FakeLLM):
+    """区分摘要调用与正常请求的假模型:摘要命中 summarization system prompt。"""
+
+    def __init__(self, turns, summaries, summary_finish="stop"):
+        super().__init__(turns)
+        self._summaries = list(summaries)
+        self._summary_finish = summary_finish
+        self.summary_requests = []
+
+    async def stream(self, messages, tools):
+        first = messages[0].get("content") if messages else None
+        if isinstance(first, str) and "context summarization" in first:
+            self.summary_requests.append(list(messages))
+            yield TextDelta(self._summaries.pop(0) if self._summaries else "")
+            yield Finish(reason=self._summary_finish)
+            return
+        self.requests.append(list(messages))
+        for event in self._turns.pop(0):
+            yield event
+
+
 @pytest.fixture(autouse=True)
 def _isolate_home(monkeypatch, tmp_path):
     """HOME 指向空目录:隔离 user root ~/.agents/skills,不受本机真实 skill 干扰。"""
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
 
 
-async def _setup(session_factory, llm, tmp_path, system_prompt="", registry=None):
+async def _setup(session_factory, llm, tmp_path, system_prompt="", registry=None, compaction_profile=None):
     async with session_factory() as s:
         user = await user_store.create_user(s, "runner-user", hash_password("password123"))
         agent = await agent_store.create_agent(s, name="bot", system_prompt=system_prompt)
     manager = RunManager(
         session_factory=session_factory, llm=llm,
-        registry=registry or default_registry("/tmp"), workspace_root=str(tmp_path),
+        registry=registry if registry is not None else default_registry("/tmp"), workspace_root=str(tmp_path),
+        model="test-model", compaction_profile=compaction_profile,
     )
     return user, agent, manager
 
@@ -214,7 +238,7 @@ async def test_failed_run_persisted_messages_in_context(session_factory, tmp_pat
 
 # 消息落库失败 → run 立即 failed 且指明 persistence;此前已落库的 user 保留,其后不再产生消息
 async def test_persistence_failure_fails_run(session_factory, tmp_path, monkeypatch):
-    async def failing_append(session, session_id, run_id, message):
+    async def failing_append(session, session_id, run_id, message, usage_tokens=None):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(msg_store, "append_message", failing_append)
@@ -270,3 +294,109 @@ async def test_cancelled_run_tool_placeholder_in_next_context(session_factory, t
     async with session_factory() as s:
         rows = await msg_store.list_session_messages(s, session_id)
     assert [r.role for r in rows if r.run_id == run1] == ["user", "assistant"]
+
+
+_TINY_PROFILE = CompactionProfile(context_window=50, reserve_tokens=40, keep_recent_tokens=6)
+
+
+async def _run_and_wait(manager, session_factory, user, agent, session_id, content):
+    session_id, run_id = await manager.start_run(
+        user_id=user.id, agent_id=agent.id, session_id=session_id, content=content
+    )
+    events = await _collect(manager.subscribe(run_id, 0))
+    await _wait_status(session_factory, run_id)
+    return session_id, run_id, events
+
+
+# 跨 run 长历史触发压缩:模型只收到摘要+保留片段,原始消息全量保留;再压一次只增量新段且 boundary 单调递增
+async def test_compaction_across_runs_and_incremental_second_time(session_factory, tmp_path):
+    llm = CompactionLLM(
+        turns=[
+            [TextDelta("b" * 12), Finish(reason="stop")],
+            [TextDelta("d" * 12), Finish(reason="stop")],
+            [TextDelta("f" * 12), Finish(reason="stop")],
+            [TextDelta("h" * 12), Finish(reason="stop")],
+        ],
+        summaries=["SUMMARY-1", "SUMMARY-2"],
+    )
+    user, agent, manager = await _setup(
+        session_factory, llm, tmp_path, registry=ToolRegistry(), compaction_profile=_TINY_PROFILE
+    )
+    session_id, _r1, _ = await _run_and_wait(manager, session_factory, user, agent, None, "a" * 12)
+    session_id, _r2, _ = await _run_and_wait(manager, session_factory, user, agent, session_id, "c" * 12)
+    session_id, _r3, events3 = await _run_and_wait(manager, session_factory, user, agent, session_id, "e" * 12)
+
+    assert [type(e).__name__ for _seq, e in events3] == [
+        "CompactionStartEvent", "CompactionEndEvent", "TextDeltaEvent", "DoneEvent",
+    ]
+    third = llm.requests[2]
+    assert "SUMMARY-1" in third[0]["content"] and "不要把它当作新的用户请求" in third[0]["content"]
+    assert [m["content"] for m in third[1:]] == ["c" * 12, "d" * 12, "e" * 12]
+    first_summary_prompt = llm.summary_requests[0][1]["content"]
+    assert "a" * 12 in first_summary_prompt and "c" * 12 not in first_summary_prompt
+
+    session_id, _r4, _ = await _run_and_wait(manager, session_factory, user, agent, session_id, "g" * 12)
+    second_summary_prompt = llm.summary_requests[1][1]["content"]
+    assert "<previous-summary>" in second_summary_prompt and "SUMMARY-1" in second_summary_prompt
+    assert "c" * 12 in second_summary_prompt and "a" * 12 not in second_summary_prompt
+    fourth = llm.requests[3]
+    assert "SUMMARY-2" in fourth[0]["content"]
+    assert [m["content"] for m in fourth[1:]] == ["e" * 12, "f" * 12, "g" * 12]
+
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, session_id)
+        first = await comp_store.latest_compaction(s, session_id)
+    assert len(rows) == 8 and [r.seq for r in rows] == list(range(1, 9))
+    assert first.boundary_seq == 4
+
+
+# 单 run 内工具结果膨胀:第二轮请求前触发压缩,保留段中 tool call 与结果成对不拆
+async def test_compaction_inside_single_run_keeps_tool_pair(session_factory, tmp_path):
+    registry = ToolRegistry()
+    registry.register(Tool(
+        name="big", description="big result",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=lambda args: "x" * 200, execution_mode="parallel",
+    ))
+    llm = CompactionLLM(
+        turns=[
+            [ToolCallDelta(index=0, id="c1", name="big", args_fragment="{}"), Finish(reason="tool_calls")],
+            [TextDelta("done"), Finish(reason="stop")],
+        ],
+        summaries=["SUMMARY"],
+    )
+    profile = CompactionProfile(context_window=100, reserve_tokens=20, keep_recent_tokens=10)
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, registry=registry, compaction_profile=profile)
+    session_id, run_id, _events = await _run_and_wait(manager, session_factory, user, agent, None, "q")
+    second = llm.requests[1]
+    assert "SUMMARY" in second[0]["content"]
+    assert [m["role"] for m in second[1:]] == ["assistant", "tool"]
+    assert second[1]["tool_calls"][0]["id"] == "c1" and second[2]["tool_call_id"] == "c1"
+    async with session_factory() as s:
+        latest = await comp_store.latest_compaction(s, session_id)
+    assert latest.boundary_seq == 1
+
+
+# 摘要被 length 截断:run 标 failed 且含 compaction failed,不写检查点,原始消息不变
+async def test_compaction_summary_length_fails_run_without_checkpoint(session_factory, tmp_path):
+    llm = CompactionLLM(
+        turns=[
+            [TextDelta("b" * 12), Finish(reason="stop")],
+            [TextDelta("d" * 12), Finish(reason="stop")],
+        ],
+        summaries=["partial"], summary_finish="length",
+    )
+    user, agent, manager = await _setup(
+        session_factory, llm, tmp_path, registry=ToolRegistry(), compaction_profile=_TINY_PROFILE
+    )
+    session_id, _r1, _ = await _run_and_wait(manager, session_factory, user, agent, None, "a" * 12)
+    session_id, _r2, _ = await _run_and_wait(manager, session_factory, user, agent, session_id, "c" * 12)
+    session_id, run3 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="e" * 12)
+    events = await _collect(manager.subscribe(run3, 0))
+    assert type(events[-1][1]).__name__ == "ErrorEvent"
+    run = await _wait_status(session_factory, run3, "failed")
+    assert "compaction failed" in (run.error or "")
+    async with session_factory() as s:
+        assert await comp_store.latest_compaction(s, session_id) is None
+        rows = await msg_store.list_session_messages(s, session_id)
+    assert len(rows) == 5  # 第三轮 user 已落库,其后不再产生消息

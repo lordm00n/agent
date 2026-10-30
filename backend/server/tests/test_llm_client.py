@@ -28,9 +28,9 @@ class FakeStream:
             yield c
 
 
-def _chunk(delta, finish_reason=None):
+def _chunk(delta, finish_reason=None, usage=None):
     """构造一个 chat.completions 流式 chunk(choices 只取一个)。"""
-    return NS(choices=[NS(delta=delta, finish_reason=finish_reason)])
+    return NS(choices=[NS(delta=delta, finish_reason=finish_reason)], usage=usage)
 
 
 def _text_chunk(content, finish_reason=None):
@@ -85,6 +85,33 @@ async def test_tool_call_deltas_pass_through(monkeypatch):
     assert events[-1] == Finish(reason="tool_calls")
 
 
+# usage 分片(通常是 choices 为空的最后一片)透传为 Finish.total_tokens,供压缩做锚点
+async def test_usage_chunk_becomes_finish_total_tokens(monkeypatch):
+    client = OpenAIClient(SETTINGS)
+    chunks = [_text_chunk("hi"), _text_chunk(None, "stop"), NS(choices=[], usage=NS(total_tokens=42))]
+    monkeypatch.setattr(client._client.chat.completions, "create", _fake_create(chunks))
+    events = [e async for e in client.stream([{"role": "user", "content": "hi"}], [])]
+    assert events == [TextDelta(content="hi"), Finish(reason="stop", total_tokens=42)]
+
+
+# 厂商不回 usage 时 Finish.total_tokens 为 None,上层自然降级估算,不报错(既有断言以默认值覆盖)
+# create 在产出任何事件前拒绝 include_usage:以不带该参数重试一次,请求不打挂
+async def test_create_rejects_include_usage_retries_without_it(monkeypatch):
+    client = OpenAIClient(SETTINGS)
+    calls = []
+
+    async def create(**kw):
+        calls.append(kw)
+        if "stream_options" in kw:
+            raise RuntimeError("stream_options unsupported")
+        return FakeStream([_text_chunk(None, "stop")])
+
+    monkeypatch.setattr(client._client.chat.completions, "create", create)
+    events = [e async for e in client.stream([{"role": "user", "content": "hi"}], [])]
+    assert events == [Finish(reason="stop")]
+    assert len(calls) == 2 and "stream_options" not in calls[1]
+
+
 # create 收到的参数:messages 与 tools 原样传入,stream 恒为 True
 async def test_create_receives_messages_and_tools(monkeypatch):
     client = OpenAIClient(SETTINGS)
@@ -101,3 +128,4 @@ async def test_create_receives_messages_and_tools(monkeypatch):
     assert captured["messages"] == [{"role": "user", "content": "hi"}]
     assert captured["tools"] == tools
     assert captured["stream"] is True
+    assert captured["stream_options"] == {"include_usage": True}

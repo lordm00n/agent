@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.db.models import Message
 
 
-def _to_row(message: dict, session_id: str, run_id: str, seq: int) -> Message:
+def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens: int | None = None) -> Message:
     role = message.get("role")
     content = message.get("content")
     tool_calls = message.get("tool_calls")
@@ -24,11 +24,16 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int) -> Message:
         ok = isinstance(content, str) and bool(content) and isinstance(tool_call_id, str) and bool(tool_call_id) and tool_calls is None
     else:
         ok = False
+    if usage_tokens is not None and (
+        role != "assistant" or not isinstance(usage_tokens, int) or isinstance(usage_tokens, bool) or usage_tokens <= 0
+    ):
+        raise ValueError(f"usage_tokens only allowed on assistant messages: {usage_tokens!r}")
     if not ok:
         raise ValueError(f"invalid message shape for role {role!r}: {message!r}")
     return Message(
         id=Message.new_id(), session_id=session_id, run_id=run_id, seq=seq,
         role=role, content=content, tool_calls=tool_calls, tool_call_id=tool_call_id,
+        usage_tokens=usage_tokens,
     )
 
 
@@ -44,18 +49,18 @@ def message_to_dict(row: Message) -> dict:
     return message
 
 
-async def stage_message(session: AsyncSession, session_id: str, run_id: str, message: dict) -> Message:
+async def stage_message(session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None) -> Message:
     """在调用方事务内追加一行(只 flush 不 commit),供建 run 时与 run 行同事务落库。"""
     max_seq = await session.scalar(select(func.max(Message.seq)).where(Message.session_id == session_id))
-    row = _to_row(message, session_id, run_id, (max_seq or 0) + 1)
+    row = _to_row(message, session_id, run_id, (max_seq or 0) + 1, usage_tokens=usage_tokens)
     session.add(row)
     await session.flush()
     return row
 
 
-async def append_message(session: AsyncSession, session_id: str, run_id: str, message: dict) -> Message:
+async def append_message(session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None) -> Message:
     """逐条落库:独立事务,commit 成功才返回 —— 返回即正式历史。"""
-    row = await stage_message(session, session_id, run_id, message)
+    row = await stage_message(session, session_id, run_id, message, usage_tokens=usage_tokens)
     await session.commit()
     return row
 

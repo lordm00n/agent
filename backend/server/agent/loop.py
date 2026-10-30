@@ -67,6 +67,7 @@ async def agent_loop(
     max_turns: int = 20,
     tool_execution: str = "parallel",
     on_message=None,
+    before_request=None,
 ) -> AsyncIterator[AgentEvent]:
     """跑完整的工具调用循环,yield AgentEvent 直到 done/error。
 
@@ -78,9 +79,13 @@ async def agent_loop(
         # 一个 turn = 一次模型流式响应。for 上限是 max_turns 保险丝:
         # 模型若无限要求调工具,循环也能终止。
         for _ in range(max_turns):
+            # 每轮请求前先给压缩留入口:回调可就地改写 messages,失败经底部 except 收敛为 error
+            if before_request is not None:
+                await before_request(messages)
             text_parts: list[str] = []  # 本轮的文本增量累积(拼完整回答用)
             calls: dict[int, dict] = {}  # 本轮工具调用,index → {id, name, fragments}
             finish_reason = None
+            finish_total_tokens = None
 
             # 消费一条完整的模型流。registry.schemas() 把工具定义
             # 转成 OpenAI tools 参数;事件已在 llm 层翻译成统一类型。
@@ -96,8 +101,9 @@ async def agent_loop(
                         slot["id"] = id or slot["id"]
                         slot["name"] = name or slot["name"]
                         slot["fragments"].append(frag)
-                    case Finish(reason=reason):
+                    case Finish(reason=reason, total_tokens=total_tokens):
                         finish_reason = reason
+                        finish_total_tokens = total_tokens
 
             # 流结束:先拼出完整回答文本,再把本轮(连同工具调用)写入历史。
             # 注意 OpenAI 协议要求 arguments 是 JSON 字符串,assistant_message 负责编码;
@@ -112,7 +118,7 @@ async def agent_loop(
             messages.append(assistant_msg)
             # assistant 先落库、后推进:落库失败时工具还没执行,不留半吊子状态
             if on_message is not None:
-                await on_message(assistant_msg)
+                await on_message(assistant_msg, usage_tokens=finish_total_tokens)
 
             # 没有工具调用 = 模型认为任务完成,发 done 并结束。
             if not pending:
@@ -164,7 +170,7 @@ async def agent_loop(
                     result_msg = tool_result_message(id, result)
                     messages.append(result_msg)
                     if on_message is not None:
-                        await on_message(result_msg)
+                        await on_message(result_msg, usage_tokens=None)
             else:
                 for id, name, _raw, args, problem in pending:
                     yield ToolStartEvent(id=id, name=name, args=args or {})
@@ -173,7 +179,7 @@ async def agent_loop(
                     result_msg = tool_result_message(id, result)
                     messages.append(result_msg)
                     if on_message is not None:
-                        await on_message(result_msg)
+                        await on_message(result_msg, usage_tokens=None)
             # 工具结果已入历史,回到循环顶部发起下一轮模型请求 ——
             # 模型看到结果后或继续调工具,或给出最终回答。
 

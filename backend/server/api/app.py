@@ -33,6 +33,8 @@ def create_app(
         llm=app.state.llm,
         registry=app.state.registry,
         workspace_root=settings.workspace_root,
+        model=settings.model,
+        compaction_profile=settings.compaction_profile,
     )
     app.state.settings = settings
     app.state.sessions = sessions_store or RedisSessionStore.from_url(settings.redis_url)

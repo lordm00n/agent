@@ -1,12 +1,26 @@
 """Configuration from environment variables / .env."""
 
+import logging
 import os
+import tomllib
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TOKEN_TTL_SECS = 7200
+
+
+@dataclass(frozen=True)
+class CompactionProfile:
+    """单个模型的上下文压缩档案:窗口上限与预留/保留量。"""
+
+    context_window: int
+    reserve_tokens: int
+    keep_recent_tokens: int
 
 
 @dataclass(frozen=True)
@@ -19,6 +33,37 @@ class Settings:
     jwt_secret: str
     redis_url: str
     token_ttl_secs: int
+    compaction_profile: CompactionProfile | None = None
+
+
+def _positive_int(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _load_compaction_profile(model: str) -> CompactionProfile | None:
+    """从 TOML 档案按模型名查压缩档案;缺失/非法/未知模型返回 None(关闭压缩)。"""
+    default_path = Path(__file__).resolve().parent.parent / "model_profiles.toml"
+    path = Path(os.environ.get("MODEL_PROFILES_PATH") or default_path)
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+        defaults = data.get("defaults") or {}
+        entry = (data.get("models") or {}).get(model)
+        if not isinstance(entry, dict):
+            raise ValueError(f"model {model!r} not in profiles")
+        profile = CompactionProfile(
+            context_window=_positive_int(entry.get("context_window")),
+            reserve_tokens=_positive_int(entry.get("reserve_tokens", defaults.get("reserve_tokens"))),
+            keep_recent_tokens=_positive_int(entry.get("keep_recent_tokens", defaults.get("keep_recent_tokens"))),
+        )
+        if None in (profile.context_window, profile.reserve_tokens, profile.keep_recent_tokens):
+            raise ValueError("profile values must be positive integers")
+        if profile.reserve_tokens >= profile.context_window:
+            raise ValueError("reserve_tokens must be smaller than context_window")
+        return profile
+    except Exception as e:
+        logger.warning("compaction disabled: cannot load profile for model %r from %s: %s", model, path, e)
+        return None
 
 
 def load_settings() -> Settings:
@@ -36,13 +81,15 @@ def load_settings() -> Settings:
     redis_url = os.environ.get("REDIS_URL")
     if not redis_url:
         raise ValueError("REDIS_URL is not set (put it in backend/.env)")
+    model = os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL
     return Settings(
         api_key=api_key,
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
-        model=os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL,
+        model=model,
         workspace_root=os.environ.get("WORKSPACE_ROOT") or os.getcwd(),
         database_url=database_url,
         jwt_secret=jwt_secret,
         redis_url=redis_url,
         token_ttl_secs=int(os.environ.get("TOKEN_TTL_SECS") or DEFAULT_TOKEN_TTL_SECS),
+        compaction_profile=_load_compaction_profile(model),
     )

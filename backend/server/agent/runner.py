@@ -6,17 +6,28 @@ Runner 管「活着的 run」:每个活跃 run 一份 RunState(后台 task + 带
 """
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
+from server.agent import compaction as comp
 from server.agent.context import repair_run_messages, system_message
-from server.agent.events import AgentEvent, CancelledEvent, DoneEvent, ErrorEvent
+from server.agent.events import (
+    AgentEvent,
+    CancelledEvent,
+    CompactionEndEvent,
+    CompactionStartEvent,
+    DoneEvent,
+    ErrorEvent,
+)
 from server.agent.loop import agent_loop
 from server.db import agents as agent_store
+from server.db import compactions as comp_store
 from server.db import messages as msg_store
 from server.db import sessions as store
+from server.llm.openai_client import Finish, TextDelta
 from server.skills.expand import expand_skill_commands
 from server.skills.loader import default_roots, load_catalog
 from server.skills.prompt import render_skills_section
@@ -48,16 +59,22 @@ class RunState:
     task: asyncio.Task | None = None
     finished: bool = False
     final_status: str | None = None
+    seqs: list = field(default_factory=list)  # 与 loop 的 messages 平行:真实消息的 DB seq,system/摘要/占位为 None
+    boundary_seq: int = 0
+    summary: str | None = None
+    compaction_created_at: object = None
 
 
 class RunManager:
     """进程内单例(挂 app.state);多 worker 部署即失效,spec 已明确单进程假设。"""
 
-    def __init__(self, session_factory, llm, registry, workspace_root: str):
+    def __init__(self, session_factory, llm, registry, workspace_root: str, model: str = "gpt-4o-mini", compaction_profile=None):
         self._factory = session_factory
         self._llm = llm
         self._registry = registry
         self._workspace_root = workspace_root
+        self._model = model
+        self._compaction_profile = compaction_profile
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._lock = asyncio.Lock()
@@ -79,16 +96,18 @@ class RunManager:
                         raise RunNotFound("session not found")
                     if session_id in self._active_by_session or await store.has_running_run(s, session_id):
                         raise RunConflict("session already has a running run")
-                    history = await self._history_messages(s, session_id)
+                    history, history_seqs, latest = await self._history_view(s, session_id)
                     run = await store.create_run(s, sess, prompt=content, user_content=expanded)
                     out_session_id = sess.id
                 else:
-                    history = []
+                    history, history_seqs, latest = [], [], None
                     sess, run = await store.create_session_and_run(
                         s, user_id=user_id, agent_id=agent_id,
                         title=derive_title(content), prompt=content, user_content=expanded,
                     )
                     out_session_id = sess.id
+                rows = await msg_store.list_session_messages(s, out_session_id)
+                current_seq = rows[-1].seq  # 刚落库的首条 user 消息
 
             system = system_prompt
             skills_section = render_skills_section(catalog)
@@ -96,37 +115,127 @@ class RunManager:
                 system = f"{system}\n\n{skills_section}" if system else skills_section
             prefix = [system_message(system)] if system else []
             messages = prefix + history + [{"role": "user", "content": expanded}]
+            seqs = [None] * len(prefix) + history_seqs + [current_seq]
 
             state = RunState(run_id=run.id, session_id=out_session_id, user_id=user_id)
+            if latest is not None:
+                state.boundary_seq = latest.boundary_seq
+                state.summary = latest.summary
+                state.compaction_created_at = latest.created_at
             self._runs[run.id] = state
             self._active_by_session[out_session_id] = run.id
-            state.task = asyncio.create_task(self._execute(state, messages))
+            state.task = asyncio.create_task(self._execute(state, messages, seqs))
             return out_session_id, run.id
 
-    async def _history_messages(self, s, session_id: str) -> list:
-        """拼历史视图:全部已落库消息按 run 分组修补;损坏的 run 整体跳过并记日志。"""
+    async def _history_view(self, s, session_id: str):
+        """拼历史视图:最新检查点之后的已落库消息按 run 分组修补。
+
+        返回 (messages, seqs, latest_compaction);摘要以一条 user 消息置于最前,
+        修补占位与摘要的 seq 为 None,真实消息带各自 DB seq 供压缩对齐。
+        """
+        rows = await msg_store.list_session_messages(s, session_id)
         runs = await store.list_runs(s, session_id)
-        grouped = msg_store.messages_by_run(await msg_store.list_session_messages(s, session_id))
+        latest = await comp_store.latest_compaction(s, session_id)
+        boundary = 0
+        if latest is not None:
+            if latest.boundary_seq > (rows[-1].seq if rows else 0):
+                logger.warning("ignore compaction %s: boundary beyond history in session %s", latest.id, session_id)
+                latest = None
+            else:
+                boundary = latest.boundary_seq
         history: list = []
+        seqs: list = []
         for run in runs:
-            run_messages = grouped.get(run.id)
-            if not run_messages:
+            run_rows = [r for r in rows if r.run_id == run.id and r.seq > boundary]
+            if not run_rows:
                 continue
-            repaired = repair_run_messages(run_messages, run.status)
+            dicts = [msg_store.message_to_dict(r) for r in run_rows]
+            repaired = repair_run_messages(dicts, run.status)
             if repaired is None:
                 logger.warning("skip damaged run %s in session %s context", run.id, session_id)
                 continue
+            seq_by_obj = {id(d): r.seq for d, r in zip(dicts, run_rows)}
             history.extend(repaired)
-        return history
+            seqs.extend(seq_by_obj.get(id(m)) for m in repaired)
+        if latest is not None:
+            history = [comp.summary_message(latest.summary)] + history
+            seqs = [None] + seqs
+        return history, seqs, latest
 
-    async def _persist_message(self, state: RunState, message: dict) -> None:
-        """loop 的 on_message 回调:逐条独立事务落库;失败包装成 persistence 错误上抛。"""
+    async def _persist_message(self, state: RunState, message: dict, usage_tokens=None) -> None:
+        """loop 的 on_message 回调:逐条独立事务落库并回填 seq;失败包装成 persistence 错误上抛。"""
         try:
             async with self._factory() as s:
-                await msg_store.append_message(s, state.session_id, state.run_id, message)
+                row = await msg_store.append_message(
+                    s, state.session_id, state.run_id, message, usage_tokens=usage_tokens
+                )
+            state.seqs.append(row.seq)
         except Exception as e:
             logger.exception("message persistence failed for run %s", state.run_id)
             raise RuntimeError(f"message persistence failed: {e}") from e
+
+    async def _before_request(self, state: RunState, messages: list) -> None:
+        """loop 的 before_request 回调:超阈值时摘要旧段、写检查点、就地改写上下文。"""
+        profile = self._compaction_profile
+        if profile is None:
+            return
+        prefix_len = 1 if messages and messages[0].get("role") == "system" else 0
+        retained_start = prefix_len + (1 if state.summary is not None else 0)
+        async with self._factory() as s:
+            rows = await msg_store.list_session_messages(s, state.session_id)
+        usage_by_seq = {r.seq: (r.usage_tokens, r.created_at) for r in rows if r.usage_tokens}
+        tools_tokens = comp.estimate_text(json.dumps(self._registry.schemas(), ensure_ascii=False))
+        tokens = comp.estimate_context_tokens(
+            messages, state.seqs, usage_by_seq,
+            compaction_created_at=state.compaction_created_at, extra_tokens=tools_tokens,
+        )
+        if tokens <= profile.context_window - profile.reserve_tokens:
+            return
+        candidate = comp.choose_boundary(
+            messages[retained_start:], state.seqs[retained_start:],
+            profile.keep_recent_tokens, state.boundary_seq,
+        )
+        if candidate is None:
+            return
+        await self._publish(state, CompactionStartEvent())
+        try:
+            segment = [
+                msg_store.message_to_dict(r) for r in rows if state.boundary_seq < r.seq <= candidate
+            ]
+            summary = await self._generate_summary(state.summary, segment)
+            async with self._factory() as s:
+                row = await comp_store.append_compaction(
+                    s, state.session_id, boundary_seq=candidate, summary=summary,
+                    tokens_before=tokens, model=self._model,
+                )
+        except Exception as e:
+            logger.exception("compaction failed for run %s", state.run_id)
+            raise RuntimeError(f"compaction failed: {e}") from e
+        retained_messages = messages[retained_start:]
+        retained_seqs = state.seqs[retained_start:]
+        cut = next(i for i, seq in enumerate(retained_seqs) if seq is not None and seq > candidate)
+        messages[:] = messages[:prefix_len] + [comp.summary_message(summary)] + retained_messages[cut:]
+        state.seqs[:] = state.seqs[:prefix_len] + [None] + retained_seqs[cut:]
+        state.boundary_seq = candidate
+        state.summary = summary
+        state.compaction_created_at = row.created_at
+        await self._publish(state, CompactionEndEvent())
+
+    async def _generate_summary(self, previous_summary, segment: list) -> str:
+        """直调当前模型生成摘要(不走 agent_loop,避免递归触发 before_request)。"""
+        parts: list[str] = []
+        finish_reason = None
+        async for event in self._llm.stream(comp.build_summary_messages(previous_summary, segment), []):
+            if isinstance(event, TextDelta):
+                parts.append(event.content)
+            elif isinstance(event, Finish):
+                finish_reason = event.reason
+        if finish_reason == "length":
+            raise ValueError("summary generation hit the token cap and is incomplete")
+        summary = "".join(parts).strip()
+        if not summary:
+            raise ValueError("summary generation returned empty text")
+        return summary
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[tuple[int, AgentEvent]]:
         """按游标订阅:先重放 buffer 中 seq > after_seq,再转实时;已终局且不在册则合成终局事件。"""
@@ -173,12 +282,14 @@ class RunManager:
     async def cancel_and_wait(self, user_id: str, run_id: str) -> str:
         return await self.cancel(user_id, run_id)
 
-    async def _execute(self, state: RunState, messages: list) -> None:
+    async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
         """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
+        state.seqs = list(seqs)
         try:
             async for event in agent_loop(
                 messages, self._llm, self._registry,
-                on_message=lambda message: self._persist_message(state, message),
+                on_message=lambda message, usage_tokens=None: self._persist_message(state, message, usage_tokens),
+                before_request=lambda msgs: self._before_request(state, msgs),
             ):
                 if isinstance(event, DoneEvent):
                     await self._finish_and_publish(state, "completed", event)

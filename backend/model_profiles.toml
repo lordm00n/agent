@@ -1,0 +1,9 @@
+# 模型档案:压缩按当前模型名查表;context_window 必填,
+# reserve_tokens / keep_recent_tokens 未写时用 [defaults]。
+[defaults]
+reserve_tokens = 16384
+keep_recent_tokens = 20000
+
+[models."nvidia/nemotron-3-ultra-550b-a55b:free"]
+context_window = 1000000
+

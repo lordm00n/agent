@@ -2,6 +2,8 @@
 
 from server.agent.events import (
     CancelledEvent,
+    CompactionEndEvent,
+    CompactionStartEvent,
     DoneEvent,
     ErrorEvent,
     TextDeltaEvent,
@@ -41,6 +43,12 @@ def test_done_to_sse_is_slim():
 def test_error_to_sse():
     line = to_sse(ErrorEvent(message="max turns exceeded"), 4)
     assert '"type": "error"' in line and '"max turns exceeded"' in line
+
+
+# compaction 事件:压缩开始/结束的临时提示,带 seq 走重放但不落库
+def test_compaction_events_to_sse():
+    assert to_sse(CompactionStartEvent(), 2) == 'data: {"type": "compaction_start", "seq": 2}\n\n'
+    assert to_sse(CompactionEndEvent(), 3) == 'data: {"type": "compaction_end", "seq": 3}\n\n'
 
 
 # cancelled 事件:用户显式取消的终局,与 error 区分

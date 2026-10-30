@@ -23,6 +23,16 @@ class ToolEndEvent:
 
 
 @dataclass
+class CompactionStartEvent:
+    pass
+
+
+@dataclass
+class CompactionEndEvent:
+    pass
+
+
+@dataclass
 class DoneEvent:
     pass
 
@@ -37,12 +47,17 @@ class CancelledEvent:
     pass
 
 
-AgentEvent = TextDeltaEvent | ToolStartEvent | ToolEndEvent | DoneEvent | ErrorEvent | CancelledEvent
+AgentEvent = (
+    TextDeltaEvent | ToolStartEvent | ToolEndEvent | CompactionStartEvent
+    | CompactionEndEvent | DoneEvent | ErrorEvent | CancelledEvent
+)
 
 _TYPE_NAMES = {
     TextDeltaEvent: "text_delta",
     ToolStartEvent: "tool_start",
     ToolEndEvent: "tool_end",
+    CompactionStartEvent: "compaction_start",
+    CompactionEndEvent: "compaction_end",
     DoneEvent: "done",
     ErrorEvent: "error",
     CancelledEvent: "cancelled",

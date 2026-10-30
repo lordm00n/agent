@@ -45,6 +45,19 @@ async def test_append_assigns_global_seq_and_round_trips(session):
     assert len(grouped[run1.id]) == 3 and len(grouped[run2.id]) == 1
 
 
+# usage_tokens 只随 assistant 落库(Provider 真实总量),且不进发给 LLM 的 message dict
+async def test_append_stores_usage_tokens_for_assistant_only(session):
+    sess, run = await session_store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", user_content="q"
+    )
+    await msg_store.append_message(session, sess.id, run.id, {"role": "assistant", "content": "a"}, usage_tokens=123)
+    rows = await msg_store.list_session_messages(session, sess.id)
+    assert rows[-1].usage_tokens == 123
+    assert msg_store.message_to_dict(rows[-1]) == {"role": "assistant", "content": "a"}
+    with pytest.raises(ValueError):
+        await msg_store.append_message(session, sess.id, run.id, {"role": "user", "content": "x"}, usage_tokens=1)
+
+
 # role 不变量:字段缺失/多余直接 ValueError,不落库(role 形态稳定,不做宽容转换)
 async def test_append_rejects_invalid_role_shapes(session):
     sess, run = await session_store.create_session_and_run(

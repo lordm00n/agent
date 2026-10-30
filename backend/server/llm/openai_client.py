@@ -24,6 +24,7 @@ class ToolCallDelta:
 @dataclass
 class Finish:
     reason: str
+    total_tokens: int | None = None
 
 
 StreamEvent = TextDelta | ToolCallDelta | Finish
@@ -36,13 +37,22 @@ class OpenAIClient:
 
     async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
-        response = await self._client.chat.completions.create(
-            model=self._settings.model,
-            messages=messages,
-            tools=tools or None,
-            stream=True,
-        )
+        kwargs = dict(model=self._settings.model, messages=messages, tools=tools or None, stream=True)
+        try:
+            response = await self._client.chat.completions.create(
+                **kwargs, stream_options={"include_usage": True}
+            )
+        except Exception:
+            # 个别兼容厂商在产出事件前拒绝 include_usage:去掉该参数重试一次
+            response = await self._client.chat.completions.create(**kwargs)
+        finish_reason = None
+        total_tokens = None
         async for chunk in response:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                total = usage.get("total_tokens") if isinstance(usage, dict) else getattr(usage, "total_tokens", None)
+                if isinstance(total, int):
+                    total_tokens = total
             for choice in chunk.choices or []:
                 delta = choice.delta
                 if delta and delta.content:
@@ -55,4 +65,7 @@ class OpenAIClient:
                         args_fragment=(tc.function.arguments if tc.function else None) or "",
                     )
                 if choice.finish_reason:
-                    yield Finish(reason=choice.finish_reason)
+                    finish_reason = choice.finish_reason
+        # Finish 延到流结束才发:usage 常在 finish 之后的独立分片里到达
+        if finish_reason is not None:
+            yield Finish(reason=finish_reason, total_tokens=total_tokens)
