@@ -84,6 +84,9 @@ export function MessageList({ conversation }: { conversation: Conversation }) {
         {conversation.entries.map((entry) => (
           <EntryView key={entry.id} entry={entry} />
         ))}
+        {conversation.compacting && (
+          <div className="flex items-center justify-center text-xs text-muted-foreground">正在压缩上下文…</div>
+        )}
       </div>
     </div>
   )

@@ -66,6 +66,7 @@ export function useSessionManager(tabActive: boolean) {
             runStatus: s.latest_run_status,
             activeRunId: s.active_run_id,
             lastSeq: 0,
+            compacting: false,
           }
         }
         return {

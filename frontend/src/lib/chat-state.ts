@@ -33,6 +33,7 @@ export function createConversation(agentId: string): Conversation {
     runStatus: null,
     activeRunId: null,
     lastSeq: 0,
+    compacting: false,
   }
 }
 
@@ -108,7 +109,16 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       }
       break
     }
+    case 'compaction_start': {
+      next.compacting = true
+      break
+    }
+    case 'compaction_end': {
+      next.compacting = false
+      break
+    }
     case 'done': {
+      next.compacting = false
       next.phase = 'idle'
       next.runStatus = 'completed'
       next.activeRunId = null
@@ -116,6 +126,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       break
     }
     case 'error': {
+      next.compacting = false
       next.phase = 'interrupted'
       next.runStatus = 'failed'
       next.activeRunId = null
@@ -123,6 +134,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       break
     }
     case 'cancelled': {
+      next.compacting = false
       next.phase = 'interrupted'
       next.runStatus = 'cancelled'
       next.activeRunId = null

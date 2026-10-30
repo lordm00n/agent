@@ -99,12 +99,15 @@ export interface Conversation {
   runStatus: RunStatus | null // 最新 run 的后端状态,列表 icon 以此为准
   activeRunId: string | null
   lastSeq: number // 已应用的最大 SSE seq,重放去重用
+  compacting: boolean // 正在压缩上下文(临时提示,不进 entries/历史)
 }
 
 export type SseEvent =
   | { type: 'text_delta'; seq: number; content: string }
   | { type: 'tool_start'; seq: number; id: string; name: string; args: Record<string, unknown> }
   | { type: 'tool_end'; seq: number; id: string; result: string }
+  | { type: 'compaction_start'; seq: number }
+  | { type: 'compaction_end'; seq: number }
   | { type: 'done'; seq: number; status: 'completed' }
   | { type: 'error'; seq: number; message: string }
   | { type: 'cancelled'; seq: number }

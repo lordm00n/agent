@@ -165,6 +165,21 @@ it('rebuilds cancelled run with interrupted tool card and notice', () => {
   expect(entries[2]).toMatchObject({ kind: 'notice', tone: 'stopped' })
 })
 
+// 场景 9c:compaction 临时提示 —— start 置 compacting,end 与任一终局清除;不产生 entry,重放重复事件不重复置位
+it('tracks compaction start/end as a transient flag', () => {
+  let c = conv()
+  expect(c.compacting).toBe(false)
+  c = applyEvent(c, { type: 'compaction_start', seq: 1 })
+  expect(c.compacting).toBe(true)
+  expect(c.entries).toHaveLength(0)
+  expect(applyEvent(c, { type: 'compaction_start', seq: 1 })).toBe(c)
+  c = applyEvent(c, { type: 'compaction_end', seq: 2 })
+  expect(c.compacting).toBe(false)
+  c = applyEvent(c, { type: 'compaction_start', seq: 3 })
+  c = applyEvent(c, { type: 'done', seq: 4, status: 'completed' })
+  expect(c.compacting).toBe(false)
+})
+
 // 场景 10:标题派生 —— 折叠空白后按 Unicode 码点截前 10 字(与后端同规则,emoji 不劈半);空消息为 null
 it('derives title truncated to 10 code points, null when blank', () => {
   expect(deriveTitle('  读取  配置文件\n并解释更多 ')).toBe('读取 配置文件 并解')
