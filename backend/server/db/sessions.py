@@ -5,23 +5,31 @@ from datetime import datetime
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import ChatSession, Run
+from server.db import messages as msg_store
+from server.db.models import ChatSession, Message, Run
 
 
-async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str):
-    """同事务建 session + 首个 run(seq=1, running)。"""
+async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, user_content: str):
+    """同事务建 session + 首个 run(seq=1, running) + 首条 user 消息。
+
+    prompt 存用户原文(展示/标题),user_content 是展开 skill 后实际发 LLM 的文本。
+    """
     sess = ChatSession(id=ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
     run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
     session.add_all([sess, run])
+    await session.flush()
+    await msg_store.stage_message(session, sess.id, run.id, {"role": "user", "content": user_content})
     await session.commit()
     return sess, run
 
 
-async def create_run(session: AsyncSession, sess: ChatSession, prompt: str) -> Run:
-    """在已有 session 下建 run,seq 取当前最大值 +1。"""
+async def create_run(session: AsyncSession, sess: ChatSession, prompt: str, user_content: str) -> Run:
+    """在已有 session 下建 run(run seq 取最大值 +1),同事务写首条 user 消息。"""
     max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
     run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, prompt=prompt, status="running")
     session.add(run)
+    await session.flush()
+    await msg_store.stage_message(session, sess.id, run.id, {"role": "user", "content": user_content})
     await session.commit()
     return run
 
@@ -73,23 +81,14 @@ async def has_running_run(session: AsyncSession, session_id: str) -> bool:
     return found is not None
 
 
-async def completed_messages(session: AsyncSession, session_id: str) -> list:
-    """拼 LLM 上下文:仅 completed 的 run,按 seq 拼接其 messages 增量。"""
-    messages: list = []
-    for run in await list_runs(session, session_id):
-        if run.status == "completed" and run.messages:
-            messages.extend(run.messages)
-    return messages
-
-
-async def finish_run(session: AsyncSession, run_id: str, status: str, messages=None, error=None) -> bool:
+async def finish_run(session: AsyncSession, run_id: str, status: str, error=None) -> bool:
     """终局更新(第一终局者胜):仅 running 可进终局;同事务刷 session.updated_at。
+    只翻状态 —— 消息已逐条落在 messages 表,这里不再写内容。
     进程内终局由 Runner 的 per-run 锁串行化,此处状态检查为第二道防线。"""
     run = await get_run(session, run_id)
     if run is None or run.status != "running":
         return False
     run.status = status
-    run.messages = messages
     run.error = error
     run.finished_at = datetime.now()
     sess = await session.get(ChatSession, run.session_id)
@@ -115,6 +114,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
     sess = await get_owned_session(session, user_id, session_id)
     if sess is None:
         return False
+    await session.execute(delete(Message).where(Message.session_id == session_id))
     await session.execute(delete(Run).where(Run.session_id == session_id))
     await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
     await session.commit()

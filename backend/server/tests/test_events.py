@@ -30,9 +30,9 @@ def test_tool_end_to_sse():
     assert '"type": "tool_end"' in line and '"seq": 2' in line
 
 
-# done 事件已瘦身:只带 seq/status,不再外泄全量 messages(仅 Runner 落库用)
+# done 事件已瘦身:只带 seq/status(DoneEvent 本身不再携带全量 messages)
 def test_done_to_sse_is_slim():
-    line = to_sse(DoneEvent(messages=[{"role": "user", "content": "hi"}]), 5)
+    line = to_sse(DoneEvent(), 5)
     assert '"type": "done"' in line and '"status": "completed"' in line
     assert '"messages"' not in line and '"role"' not in line
 

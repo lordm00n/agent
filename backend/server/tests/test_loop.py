@@ -46,12 +46,11 @@ async def test_plain_text_round_trips():
     llm = FakeLLM([[TextDelta("你好"), Finish(reason="stop")]])
     messages = [{"role": "user", "content": "hi"}]
     events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
-    assert events == [
-        TextDeltaEvent(content="你好"),
-        DoneEvent(messages=[
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "你好"},
-        ]),
+    # DoneEvent 不再回传全量历史;历史就地累积在入参 messages 里
+    assert events == [TextDeltaEvent(content="你好"), DoneEvent()]
+    assert messages == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "你好"},
     ]
 
 
@@ -81,8 +80,8 @@ async def test_tool_call_round():
     assert second_request[2]["role"] == "tool"
     assert second_request[2]["tool_call_id"] == "call_1"
 
-    # done 的最终历史共 4 条
-    assert len(events[-1].messages) == 4
+    # 最终历史共 4 条(就地累积在入参 messages 里)
+    assert len(messages) == 4
 
 
 # 场景 3:多个工具调用并行 —— 事件按模型给出的顺序回填
@@ -95,11 +94,12 @@ async def test_multiple_tool_calls():
         ],
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
+    messages = [{"role": "user", "content": "x"}]
+    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
     starts = [e for e in events if isinstance(e, ToolStartEvent)]
     assert [s.id for s in starts] == ["c1", "c2"]
     # 两个 tool result 都进了历史,末尾是第二轮的最终 assistant 回复
-    final = events[-1].messages
+    final = messages
     assert [m["role"] for m in final] == ["user", "assistant", "tool", "tool", "assistant"]
 
 
@@ -199,7 +199,8 @@ def _two_call_turn(name1="t1", name2="t2"):
 async def test_parallel_batch_runs_concurrently():
     reg, tracker = _tracking_registry({"t1": ("parallel", 0.1), "t2": ("parallel", 0.01)})
     llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+    messages = [{"role": "user", "content": "x"}]
+    events = await _collect(agent_loop(messages, llm, reg))
 
     assert tracker["max_active"] == 2
     # ToolStart 按批内顺序全部先发出
@@ -209,8 +210,7 @@ async def test_parallel_batch_runs_concurrently():
     ends = [e for e in events if isinstance(e, ToolEndEvent)]
     assert [e.id for e in ends] == ["c2", "c1"]
     # 历史中的 tool 消息顺序与 tool_calls 一致(部分模型对顺序敏感)
-    final = events[-1].messages
-    tool_msgs = [m for m in final if m["role"] == "tool"]
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2"]
 
 
@@ -253,11 +253,11 @@ async def test_parallel_batch_error_isolation():
         execution_mode="parallel",
     ))
     llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+    messages = [{"role": "user", "content": "x"}]
+    events = await _collect(agent_loop(messages, llm, reg))
 
     assert isinstance(events[-1], DoneEvent)
-    final = events[-1].messages
-    tool_msgs = [m for m in final if m["role"] == "tool"]
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
     assert "error" in tool_msgs[0]["content"]  # c1 = t1 失败
     assert "t2" in tool_msgs[1]["content"]  # c2 = t2 正常
 
@@ -266,8 +266,63 @@ async def test_parallel_batch_error_isolation():
 async def test_parallel_batch_unknown_tool_returns_error():
     reg, _tracker = _tracking_registry({"t2": ("parallel", 0.01)})
     llm = FakeLLM([_two_call_turn(name1="ghost"), [Finish(reason="stop")]])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, reg))
+    messages = [{"role": "user", "content": "x"}]
+    events = await _collect(agent_loop(messages, llm, reg))
 
     assert isinstance(events[-1], DoneEvent)
-    tool_msgs = [m for m in events[-1].messages if m["role"] == "tool"]
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
     assert "unknown tool" in tool_msgs[0]["content"]
+
+
+# ---- on_message 逐条落库回调(场景 13-15)----
+
+
+# 场景 13:assistant 定稿先于工具执行上报;tool 结果整批结束后按原始调用顺序上报(完成顺序相反也不变)
+async def test_on_message_order_assistant_before_tools_and_results_in_call_order():
+    reg, _tracker = _tracking_registry({"t1": ("parallel", 0.05), "t2": ("parallel", 0.01)})
+    persisted = []
+
+    async def on_message(message):
+        persisted.append(message)
+
+    llm = FakeLLM([_two_call_turn(), [TextDelta("done"), Finish(reason="stop")]])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, reg, on_message=on_message)
+    )
+    assert isinstance(events[-1], DoneEvent)
+    assert [m["role"] for m in persisted] == ["assistant", "tool", "tool", "assistant"]
+    assert [m["tool_call_id"] for m in persisted if m["role"] == "tool"] == ["c1", "c2"]
+
+
+# 场景 14:assistant 落库失败 —— 立即停:工具不执行、模型不再被调用,产出 error 事件
+async def test_on_message_failure_on_assistant_stops_before_tools():
+    reg, tracker = _tracking_registry({"t1": ("parallel", 0.01), "t2": ("parallel", 0.01)})
+
+    async def failing(message):
+        raise RuntimeError("db down")
+
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, reg, on_message=failing)
+    )
+    assert isinstance(events[-1], ErrorEvent) and "db down" in events[-1].message
+    assert tracker["max_active"] == 0 and len(llm.requests) == 1
+
+
+# 场景 15:tool 结果落库中途失败 —— 已上报的保留,循环立即停,不再发起下一轮模型请求
+async def test_on_message_failure_mid_tool_batch_stops_loop():
+    reg, _tracker = _tracking_registry({"t1": ("parallel", 0.01), "t2": ("parallel", 0.01)})
+    persisted = []
+
+    async def fail_on_second_tool(message):
+        if message["role"] == "tool" and message["tool_call_id"] == "c2":
+            raise RuntimeError("db down")
+        persisted.append(message)
+
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    events = await _collect(
+        agent_loop([{"role": "user", "content": "x"}], llm, reg, on_message=fail_on_second_tool)
+    )
+    assert isinstance(events[-1], ErrorEvent)
+    assert [m["role"] for m in persisted] == ["assistant", "tool"]
+    assert len(llm.requests) == 1

@@ -24,7 +24,7 @@ class ToolEndEvent:
 
 @dataclass
 class DoneEvent:
-    messages: list
+    pass
 
 
 @dataclass
@@ -52,7 +52,7 @@ _TYPE_NAMES = {
 def to_sse(event: AgentEvent, seq: int) -> str:
     """Serialize an event with its run-local seq to one SSE `data:` line.
 
-    done 对外瘦身:只带 status,不外泄全量 messages(仅 Runner 落库用)。
+    done 对外瘦身:只带 status;消息已逐条落库,事件不再携带历史。
     """
     type_name = _TYPE_NAMES[type(event)]
     if isinstance(event, TextDeltaEvent):

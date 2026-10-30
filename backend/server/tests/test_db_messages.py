@@ -1,0 +1,65 @@
+"""db/messages.py store 测试:逐条消息的 seq 分配、role 不变量、分组读取。"""
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from server.db import messages as msg_store
+from server.db import sessions as session_store
+from server.db.base import init_db
+
+
+@pytest.fixture
+async def session():
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    await init_db(engine)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as s:
+        yield s
+    await engine.dispose()
+
+
+# seq 在会话内全局递增(跨 run 不重置),且三种 role 的 dict 能原样往返
+async def test_append_assigns_global_seq_and_round_trips(session):
+    sess, run1 = await session_store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t", prompt="q1", user_content="q1 expanded"
+    )
+    await msg_store.append_message(session, sess.id, run1.id, {
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+    })
+    await msg_store.append_message(session, sess.id, run1.id, {"role": "tool", "tool_call_id": "c1", "content": "res"})
+    run2 = await session_store.create_run(session, sess, prompt="q2", user_content="q2")
+
+    rows = await msg_store.list_session_messages(session, sess.id)
+    assert [r.seq for r in rows] == [1, 2, 3, 4]
+    assert [r.run_id for r in rows] == [run1.id, run1.id, run1.id, run2.id]
+    assert [msg_store.message_to_dict(r) for r in rows] == [
+        {"role": "user", "content": "q1 expanded"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "res"},
+        {"role": "user", "content": "q2"},
+    ]
+    grouped = msg_store.messages_by_run(rows)
+    assert list(grouped) == [run1.id, run2.id]
+    assert len(grouped[run1.id]) == 3 and len(grouped[run2.id]) == 1
+
+
+# role 不变量:字段缺失/多余直接 ValueError,不落库(role 形态稳定,不做宽容转换)
+async def test_append_rejects_invalid_role_shapes(session):
+    sess, run = await session_store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", user_content="q"
+    )
+    bad = [
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "x", "tool_call_id": "c1"},
+        {"role": "tool", "content": "x"},
+        {"role": "tool", "tool_call_id": "c1", "content": ""},
+        {"role": "assistant", "content": "x", "tool_call_id": "c1"},
+        {"role": "system", "content": "x"},
+    ]
+    for message in bad:
+        with pytest.raises(ValueError):
+            await msg_store.append_message(session, sess.id, run.id, message)
+    rows = await msg_store.list_session_messages(session, sess.id)
+    assert len(rows) == 1  # 只有建 run 时同事务写的那条 user

@@ -175,6 +175,23 @@ async def test_list_detail_and_ownership(session_factory, tmp_path):
         assert (await client.delete(f"/api/v1/sessions/{session_id}")).status_code == 404
 
 
+# 未完成 run 的详情也带已落库消息:LLM 流失败的 run 只剩首条 user(半截文本未定稿不落库),状态与 error 照常
+async def test_failed_run_detail_includes_persisted_messages(session_factory, tmp_path):
+    class FailLLM:
+        async def stream(self, messages, tools):
+            raise RuntimeError("boom")
+            yield  # pragma: no cover - 使函数成为 async generator
+
+    app, _user, agent = await _app(session_factory, FailLLM(), tmp_path)
+    async with _client(app) as client:
+        resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "q"})
+        session_id = resp.headers["x-session-id"]
+        detail = (await client.get(f"/api/v1/sessions/{session_id}")).json()
+    run = detail["runs"][0]
+    assert run["status"] == "failed" and "boom" in run["error"]
+    assert run["messages"] == [{"role": "user", "content": "q"}]
+
+
 # 已终局 run 重订阅:只收到一个合成终局事件;after_seq 为负 → 422;cancel 已完成 run 幂等返回 completed
 async def test_events_synthetic_terminal(session_factory, tmp_path):
     app, _user, agent = await _app(session_factory, FakeLLM([[TextDelta("hi"), Finish(reason="stop")]]), tmp_path)

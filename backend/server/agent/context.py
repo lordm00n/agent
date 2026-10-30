@@ -36,3 +36,48 @@ def assistant_message(content: str | None, tool_calls: list[ToolCall]) -> dict:
 
 def tool_result_message(tool_call_id: str, content: str) -> dict:
     return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+
+
+def _placeholder_result(tool_call_id: str, status: str) -> dict:
+    """未完成 run 缺失的工具结果占位:带显式 status,不伪装成业务数据。"""
+    content = json.dumps(
+        {"status": status, "error": f"run {status} before a tool result was recorded"},
+        ensure_ascii=False,
+    )
+    return tool_result_message(tool_call_id, content)
+
+
+def repair_run_messages(messages: list, status: str) -> list | None:
+    """把一个 run 的已落库消息修成可发给 LLM 的协议完整序列;损坏返回 None。
+
+    带 tool_calls 的 assistant 后面应紧跟它的全部 tool 结果:completed 缺结果
+    或出现孤儿/重复 tool 结果都算损坏(整体跳过);未完成 run 的缺失结果按
+    原始调用顺序逐个补状态占位(占位只活在本次组装的视图里,不落库)。
+    """
+    repaired: list = []
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if msg.get("role") == "tool":
+            return None  # 不在任何 assistant 调用批内 —— 孤儿结果
+        repaired.append(msg)
+        i += 1
+        tool_calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
+        if not tool_calls:
+            continue
+        call_ids = [tc.get("id") for tc in tool_calls]
+        if any(not isinstance(c, str) or not c for c in call_ids) or len(set(call_ids)) != len(call_ids):
+            return None
+        results: dict[str, dict] = {}
+        while i < len(messages) and messages[i].get("role") == "tool":
+            result = messages[i]
+            call_id = result.get("tool_call_id")
+            if call_id not in call_ids or call_id in results:
+                return None
+            results[call_id] = result
+            i += 1
+        if status == "completed" and len(results) != len(call_ids):
+            return None
+        for call_id in call_ids:
+            repaired.append(results.get(call_id) or _placeholder_result(call_id, status))
+    return repaired

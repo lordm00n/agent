@@ -66,11 +66,13 @@ async def agent_loop(
     registry,
     max_turns: int = 20,
     tool_execution: str = "parallel",
+    on_message=None,
 ) -> AsyncIterator[AgentEvent]:
     """跑完整的工具调用循环,yield AgentEvent 直到 done/error。
 
-    messages 会被就地修改并随 DoneEvent 返回,客户端下次请求
-    原样传回即可延续会话(服务端无状态)。
+    messages 就地累积即完整历史。每条消息定稿(assistant 流结束、tool 批
+    整批结束)后先 await on_message 上报,成功才继续推进 —— 上报失败经
+    底部 except Exception 收敛为 error 事件,工具不会被执行、模型不再被调用。
     """
     try:
         # 一个 turn = 一次模型流式响应。for 上限是 max_turns 保险丝:
@@ -104,14 +106,17 @@ async def agent_loop(
             pending = [
                 (id, name, raw, *_parse_args(raw)) for id, name, raw in _assemble(calls)
             ]
-            messages.append(
-                assistant_message(content, [ToolCall(id, name, args or {}) for id, name, _raw, args, _p in pending])
+            assistant_msg = assistant_message(
+                content, [ToolCall(id, name, args or {}) for id, name, _raw, args, _p in pending]
             )
+            messages.append(assistant_msg)
+            # assistant 先落库、后推进:落库失败时工具还没执行,不留半吊子状态
+            if on_message is not None:
+                await on_message(assistant_msg)
 
             # 没有工具调用 = 模型认为任务完成,发 done 并结束。
-            # done 携带完整历史,客户端下次请求原样传回。
             if not pending:
-                yield DoneEvent(messages=messages)
+                yield DoneEvent()
                 return
 
             truncated = finish_reason == "length"
@@ -154,14 +159,21 @@ async def agent_loop(
                     index, id, result = await fut
                     results[index] = result
                     yield ToolEndEvent(id=id, result=result)
+                # tool 消息定稿点是整批结束:按批内原始顺序逐条入历史并上报
                 for (id, *_), result in zip(pending, results):
-                    messages.append(tool_result_message(id, result))
+                    result_msg = tool_result_message(id, result)
+                    messages.append(result_msg)
+                    if on_message is not None:
+                        await on_message(result_msg)
             else:
                 for id, name, _raw, args, problem in pending:
                     yield ToolStartEvent(id=id, name=name, args=args or {})
                     result = await _result(name, args, problem)
                     yield ToolEndEvent(id=id, result=result)
-                    messages.append(tool_result_message(id, result))
+                    result_msg = tool_result_message(id, result)
+                    messages.append(result_msg)
+                    if on_message is not None:
+                        await on_message(result_msg)
             # 工具结果已入历史,回到循环顶部发起下一轮模型请求 ——
             # 模型看到结果后或继续调工具,或给出最终回答。
 

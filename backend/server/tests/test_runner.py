@@ -7,10 +7,12 @@ import pytest
 from server.agent.runner import RunConflict, RunManager, RunNotFound, derive_title
 from server.auth.password import hash_password
 from server.db import agents as agent_store
+from server.db import messages as msg_store
 from server.db import sessions as store
 from server.db import users as user_store
-from server.llm.openai_client import Finish, TextDelta
+from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
 from server.tools.builtin import default_registry
+from server.tools.registry import Tool, ToolRegistry
 
 
 class FakeLLM:
@@ -47,13 +49,13 @@ def _isolate_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
 
 
-async def _setup(session_factory, llm, tmp_path, system_prompt=""):
+async def _setup(session_factory, llm, tmp_path, system_prompt="", registry=None):
     async with session_factory() as s:
         user = await user_store.create_user(s, "runner-user", hash_password("password123"))
         agent = await agent_store.create_agent(s, name="bot", system_prompt=system_prompt)
     manager = RunManager(
         session_factory=session_factory, llm=llm,
-        registry=default_registry("/tmp"), workspace_root=str(tmp_path),
+        registry=registry or default_registry("/tmp"), workspace_root=str(tmp_path),
     )
     return user, agent, manager
 
@@ -89,7 +91,10 @@ async def test_start_run_completes_and_persists(session_factory, tmp_path):
     assert [seq for seq, _ in events] == [1, 2]
     assert events[0][1].content == "hi" and type(events[1][1]).__name__ == "DoneEvent"
     run = await _wait_status(session_factory, run_id)
-    assert run.messages == [
+    # 消息逐条落在 messages 表(runs 不再存消息),seq 会话内递增
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, session_id)
+    assert [msg_store.message_to_dict(r) for r in rows] == [
         {"role": "user", "content": "hello world foo"},
         {"role": "assistant", "content": "hi"},
     ]
@@ -146,7 +151,10 @@ async def test_cancel_running_run(session_factory, tmp_path):
     status = await manager.cancel(user_id=user.id, run_id=run_id)
     assert status == "cancelled"
     run = await _wait_status(session_factory, run_id, "cancelled")
-    assert run.messages is None
+    # 已落库的首条 user 消息保留;未输出完的文本不落库
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, run.session_id)
+    assert [msg_store.message_to_dict(r) for r in rows] == [{"role": "user", "content": "q"}]
     events = await _collect(manager.subscribe(run_id, after_seq=1))
     assert len(events) == 1 and type(events[0][1]).__name__ == "CancelledEvent"
     await agen.aclose()
@@ -174,8 +182,8 @@ async def test_start_run_not_found(session_factory, tmp_path):
         await manager.start_run(user_id="other-user", agent_id=agent.id, session_id=session_id, content="q2")
 
 
-# LLM 异常 → run 落 failed 且不进后续上下文(messages 为空)
-async def test_failed_run_not_in_context(session_factory, tmp_path):
+# LLM 异常 → run 落 failed;已落库的 user 消息仍进后续上下文(未定稿的 assistant 文本不进)
+async def test_failed_run_persisted_messages_in_context(session_factory, tmp_path):
     class FailOnce:
         def __init__(self):
             self.requests = []
@@ -195,7 +203,70 @@ async def test_failed_run_not_in_context(session_factory, tmp_path):
     events = await _collect(manager.subscribe(run1, 0))
     assert type(events[-1][1]).__name__ == "ErrorEvent"
     run = await _wait_status(session_factory, run1, "failed")
-    assert run.messages is None and "boom" in (run.error or "")
+    assert "boom" in (run.error or "")
     _, run2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2")
     await _collect(manager.subscribe(run2, 0))
-    assert llm.requests[1] == [{"role": "user", "content": "q2"}]
+    assert llm.requests[1] == [
+        {"role": "user", "content": "q1"},
+        {"role": "user", "content": "q2"},
+    ]
+
+
+# 消息落库失败 → run 立即 failed 且指明 persistence;此前已落库的 user 保留,其后不再产生消息
+async def test_persistence_failure_fails_run(session_factory, tmp_path, monkeypatch):
+    async def failing_append(session, session_id, run_id, message):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(msg_store, "append_message", failing_append)
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    events = await _collect(manager.subscribe(run_id, 0))
+    assert type(events[-1][1]).__name__ == "ErrorEvent"
+    run = await _wait_status(session_factory, run_id, "failed")
+    assert "persistence" in (run.error or "") and "db down" in (run.error or "")
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, session_id)
+    assert [msg_store.message_to_dict(r) for r in rows] == [{"role": "user", "content": "q"}]
+    assert len(llm.requests) == 1
+
+
+# 取消在工具执行中发生:assistant 已落库、tool 结果未落库;下个 run 上下文中缺失结果被 cancelled 占位补齐(占位不落库)
+async def test_cancelled_run_tool_placeholder_in_next_context(session_factory, tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_tool(args):
+        started.set()
+        await release.wait()
+        return "late"
+
+    registry = ToolRegistry()
+    registry.register(Tool(
+        name="gated_tool", description="waits",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=gated_tool, execution_mode="parallel",
+    ))
+    llm = FakeLLM([
+        [ToolCallDelta(index=0, id="c1", name="gated_tool", args_fragment="{}"), Finish(reason="tool_calls")],
+        [TextDelta("after"), Finish(reason="stop")],
+    ])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, registry=registry)
+    session_id, run1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1")
+    agen = manager.subscribe(run1, 0)
+    await anext(agen)  # tool_start
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert await manager.cancel(user_id=user.id, run_id=run1) == "cancelled"
+    release.set()
+    await agen.aclose()
+    _, run2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2")
+    await _collect(manager.subscribe(run2, 0))
+    await _wait_status(session_factory, run2)
+    second = llm.requests[1]
+    assert [m["role"] for m in second] == ["user", "assistant", "tool", "user"]
+    assert second[1]["tool_calls"][0]["function"]["name"] == "gated_tool"
+    assert '"status": "cancelled"' in second[2]["content"]
+    # 占位只在上下文里:DB 中该 run 只有 user + assistant 两条
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, session_id)
+    assert [r.role for r in rows if r.run_id == run1] == ["user", "assistant"]

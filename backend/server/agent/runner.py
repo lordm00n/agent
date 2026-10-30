@@ -6,18 +6,22 @@ Runner 管「活着的 run」:每个活跃 run 一份 RunState(后台 task + 带
 """
 
 import asyncio
+import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
-from server.agent.context import system_message
+from server.agent.context import repair_run_messages, system_message
 from server.agent.events import AgentEvent, CancelledEvent, DoneEvent, ErrorEvent
 from server.agent.loop import agent_loop
 from server.db import agents as agent_store
+from server.db import messages as msg_store
 from server.db import sessions as store
 from server.skills.expand import expand_skill_commands
 from server.skills.loader import default_roots, load_catalog
 from server.skills.prompt import render_skills_section
+
+logger = logging.getLogger(__name__)
 
 
 class RunNotFound(Exception):
@@ -59,7 +63,10 @@ class RunManager:
         self._lock = asyncio.Lock()
 
     async def start_run(self, user_id: str, agent_id: str, session_id: str | None, content: str):
-        """校验归属/串行 → 建行(running) → 拼上下文 → 后台 task 启动。返回 (session_id, run_id)。"""
+        """校验归属/串行 → 建 run + 首条 user 消息 → 拼上下文 → 后台 task 启动。返回 (session_id, run_id)。"""
+        # skills 每 run 重扫;展开结果是首条 user 消息的落库内容,必须先于建行事务算好
+        catalog = load_catalog(*default_roots(self._workspace_root))
+        expanded = expand_skill_commands(content, catalog)
         async with self._lock:
             async with self._factory() as s:
                 agent = await agent_store.get_agent(s, agent_id)
@@ -72,32 +79,54 @@ class RunManager:
                         raise RunNotFound("session not found")
                     if session_id in self._active_by_session or await store.has_running_run(s, session_id):
                         raise RunConflict("session already has a running run")
-                    history = await store.completed_messages(s, session_id)
-                    run = await store.create_run(s, sess, prompt=content)
+                    history = await self._history_messages(s, session_id)
+                    run = await store.create_run(s, sess, prompt=content, user_content=expanded)
                     out_session_id = sess.id
                 else:
                     history = []
                     sess, run = await store.create_session_and_run(
                         s, user_id=user_id, agent_id=agent_id,
-                        title=derive_title(content), prompt=content,
+                        title=derive_title(content), prompt=content, user_content=expanded,
                     )
                     out_session_id = sess.id
 
-            # skills 是易碎品:每 run 重扫,不落库(与旧 chat 路由同语义)
-            catalog = load_catalog(*default_roots(self._workspace_root))
             system = system_prompt
             skills_section = render_skills_section(catalog)
             if skills_section:
                 system = f"{system}\n\n{skills_section}" if system else skills_section
             prefix = [system_message(system)] if system else []
-            messages = prefix + history + [{"role": "user", "content": expand_skill_commands(content, catalog)}]
-            base_len = len(prefix) + len(history)
+            messages = prefix + history + [{"role": "user", "content": expanded}]
 
             state = RunState(run_id=run.id, session_id=out_session_id, user_id=user_id)
             self._runs[run.id] = state
             self._active_by_session[out_session_id] = run.id
-            state.task = asyncio.create_task(self._execute(state, messages, base_len))
+            state.task = asyncio.create_task(self._execute(state, messages))
             return out_session_id, run.id
+
+    async def _history_messages(self, s, session_id: str) -> list:
+        """拼历史视图:全部已落库消息按 run 分组修补;损坏的 run 整体跳过并记日志。"""
+        runs = await store.list_runs(s, session_id)
+        grouped = msg_store.messages_by_run(await msg_store.list_session_messages(s, session_id))
+        history: list = []
+        for run in runs:
+            run_messages = grouped.get(run.id)
+            if not run_messages:
+                continue
+            repaired = repair_run_messages(run_messages, run.status)
+            if repaired is None:
+                logger.warning("skip damaged run %s in session %s context", run.id, session_id)
+                continue
+            history.extend(repaired)
+        return history
+
+    async def _persist_message(self, state: RunState, message: dict) -> None:
+        """loop 的 on_message 回调:逐条独立事务落库;失败包装成 persistence 错误上抛。"""
+        try:
+            async with self._factory() as s:
+                await msg_store.append_message(s, state.session_id, state.run_id, message)
+        except Exception as e:
+            logger.exception("message persistence failed for run %s", state.run_id)
+            raise RuntimeError(f"message persistence failed: {e}") from e
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[tuple[int, AgentEvent]]:
         """按游标订阅:先重放 buffer 中 seq > after_seq,再转实时;已终局且不在册则合成终局事件。"""
@@ -144,13 +173,15 @@ class RunManager:
     async def cancel_and_wait(self, user_id: str, run_id: str) -> str:
         return await self.cancel(user_id, run_id)
 
-    async def _execute(self, state: RunState, messages: list, base_len: int) -> None:
-        """后台 task 主体:消费 agent_loop,编号入缓冲;终局先行落库再广播。"""
+    async def _execute(self, state: RunState, messages: list) -> None:
+        """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
         try:
-            async for event in agent_loop(messages, self._llm, self._registry):
+            async for event in agent_loop(
+                messages, self._llm, self._registry,
+                on_message=lambda message: self._persist_message(state, message),
+            ):
                 if isinstance(event, DoneEvent):
-                    # 增量 = 全量剥掉 system 前缀与既有历史,只留本轮 user+assistant/tool 链
-                    await self._finish_and_publish(state, "completed", event, messages=event.messages[base_len:])
+                    await self._finish_and_publish(state, "completed", event)
                     return
                 if isinstance(event, ErrorEvent):
                     await self._finish_and_publish(state, "failed", event, error=event.message)
@@ -170,13 +201,13 @@ class RunManager:
             state.buffer.append((len(state.buffer) + 1, event))
             state.condition.notify_all()
 
-    async def _finish_and_publish(self, state: RunState, status: str, event: AgentEvent, messages=None, error=None) -> None:
-        """终局:per-run 锁串行化 + store 条件更新,第一终局者胜;落后从注册表移除。"""
+    async def _finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
+        """终局:per-run 锁串行化 + store 条件更新(仅状态),第一终局者胜;落后从注册表移除。"""
         async with state.finish_lock:
             if state.finished:
                 return
             async with self._factory() as s:
-                won = await store.finish_run(s, state.run_id, status, messages=messages, error=error)
+                won = await store.finish_run(s, state.run_id, status, error=error)
                 if not won:
                     run = await store.get_run(s, state.run_id)
                     if run is not None:
@@ -193,7 +224,7 @@ class RunManager:
     def _synthetic(run) -> AgentEvent:
         """已终局 run 的合成终局事件(重订阅时用,seq 由调用方给 after_seq+1)。"""
         if run.status == "completed":
-            return DoneEvent(messages=run.messages or [])
+            return DoneEvent()
         if run.status == "cancelled":
             return CancelledEvent()
         return ErrorEvent(message=run.error or run.status)

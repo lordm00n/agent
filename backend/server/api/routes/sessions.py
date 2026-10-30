@@ -20,6 +20,7 @@ from server.api.schemas.sessions import (
     SessionDetailOut,
     SessionSummaryOut,
 )
+from server.db import messages as msg_store
 from server.db import sessions as store
 from server.db.models import User
 
@@ -109,10 +110,19 @@ async def get_session_detail(
     if sess is None:
         raise HTTPException(status_code=404, detail="session not found")
     runs = await store.list_runs(session, session_id)
+    # 消息在 messages 表:按 run 分组组装回 runs[].messages(全部状态都带已落库消息)
+    grouped = msg_store.messages_by_run(await msg_store.list_session_messages(session, session_id))
     return SessionDetailOut(
         id=sess.id, agent_id=sess.agent_id, title=sess.title,
         created_at=sess.created_at, updated_at=sess.updated_at,
-        runs=[RunOut.model_validate(r) for r in runs],
+        runs=[
+            RunOut(
+                id=r.id, session_id=r.session_id, seq=r.seq, prompt=r.prompt,
+                messages=grouped.get(r.id, []), status=r.status, error=r.error,
+                created_at=r.created_at, finished_at=r.finished_at,
+            )
+            for r in runs
+        ],
     )
 
 
