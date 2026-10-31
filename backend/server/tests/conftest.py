@@ -9,12 +9,24 @@ from server.db.base import init_db
 
 # create_app 会加载 settings;测试没有真实 key/数据库/Redis,给假的。
 # DATABASE_URL 的值不会被用到(session_factory 由下方 fixture 显式注入)。
+# 同时禁用 dotenv 并清掉沙箱/七牛变量:开发机 backend/.env 里填了真实
+# OPEN_SANDBOX_*/QINIU_* 时,不得泄漏进测试(否则 run 会去连真实沙箱)。
+_SANDBOX_QINIU_KEYS = (
+    "OPEN_SANDBOX_DOMAIN", "OPEN_SANDBOX_API_KEY", "SANDBOX_IMAGE", "SANDBOX_HOST_ROOT",
+    "SANDBOX_WORKSPACE_ROOT", "SANDBOX_IDLE_TIMEOUT_SECONDS", "QINIU_ACCESS_KEY",
+    "QINIU_SECRET_KEY", "QINIU_BUCKET", "QINIU_PREFIX", "QINIU_DOWNLOAD_DOMAIN",
+)
+
+
 @pytest.fixture(autouse=True)
 def _fake_env(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    for key in _SANDBOX_QINIU_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
 
 
 # SQLite 内存库:每个测试一个全新数据库,建表后以 factory 形式交给 app

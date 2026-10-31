@@ -9,9 +9,11 @@ dependencies = [
     "bcrypt<4.1",
     "fastapi[standard]>=0.162.0",
     "openai>=3.37.0",
+    "opensandbox>=1.2.0",
     "passlib[bcrypt]>=1.7.4",
     "pyjwt>=2.15.1",
     "python-dotenv>=1.2.4",
+    "qiniu>=7.18.0",
     "redis>=5",
     "sqlalchemy[asyncio]>=2.0",
 ]

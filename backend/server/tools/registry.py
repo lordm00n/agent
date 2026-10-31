@@ -1,30 +1,12 @@
-"""Tool registry: schemas for the API, execution with error containment."""
+"""ToolRegistry:薄适配层 —— 按上下文生成 LLM schemas,execute() 委托
+ToolDispatcher 后序列化为既有 {result}/{error} JSON 字符串(spec §3)。
+agent/loop.py 的接口与消息落库契约不变。"""
 
-import inspect
 import json
-from dataclasses import dataclass
-from typing import Any, Callable, Literal
 
-ExecutionMode = Literal["parallel", "sequential"]
+from .dispatcher import ExecutionContext, ExecutionMode, Tool, ToolDispatcher
 
-
-@dataclass
-class Tool:
-    name: str
-    description: str
-    parameters: dict
-    fn: Callable[[dict], Any]
-    # 默认 sequential(保守):新工具忘声明时自动走串行安全路径;
-    # 只有确认与其他调用并发不会产生副作用冲突的工具才标 parallel
-    execution_mode: ExecutionMode = "sequential"
-
-
-_TYPE_CHECKS = {
-    "string": lambda v: isinstance(v, str),
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-    "boolean": lambda v: isinstance(v, bool),
-}
+__all__ = ["Tool", "ToolRegistry", "ExecutionContext", "ExecutionMode"]
 
 
 def _error(message: str) -> str:
@@ -32,57 +14,31 @@ def _error(message: str) -> str:
 
 
 class ToolRegistry:
-    def __init__(self) -> None:
-        self._tools: dict[str, Tool] = {}
+    def __init__(self, dispatcher: ToolDispatcher | None = None):
+        self._dispatcher = dispatcher or ToolDispatcher()
+
+    @property
+    def dispatcher(self) -> ToolDispatcher:
+        return self._dispatcher
+
+    @property
+    def _tools(self):  # 兼容既有测试对注册表的 introspection
+        return self._dispatcher.tools
 
     def register(self, tool: Tool) -> None:
-        self._tools[tool.name] = tool
+        self._dispatcher.register(tool)
 
     def execution_mode(self, name: str) -> ExecutionMode | None:
         """工具声明的并发模式;未知工具返回 None(loop 视同 parallel,由 execute 兜底成 error)。"""
-        tool = self._tools.get(name)
-        return tool.execution_mode if tool else None
+        return self._dispatcher.execution_mode(name)
 
     def schemas(self) -> list[dict]:
         """OpenAI `tools` parameter format."""
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                },
-            }
-            for t in self._tools.values()
-        ]
+        return self._dispatcher.schemas()
 
     async def execute(self, name: str, args: dict) -> str:
-        """Run a tool; every failure becomes an error JSON string for the model."""
-        tool = self._tools.get(name)
-        if tool is None:
-            return _error(f"unknown tool: {name}")
-        problem = _validate(args, tool.parameters)
-        if problem:
-            return _error(problem)
-        try:
-            result = tool.fn(args)
-            if inspect.isawaitable(result):
-                result = await result
-            return json.dumps({"result": result}, ensure_ascii=False)
-        except Exception as e:
-            return _error(f"tool {name} failed: {e}")
-
-
-def _validate(args: dict, schema: dict) -> str | None:
-    """Check required keys and basic types; return problem text or None."""
-    props = schema.get("properties", {})
-    for key in schema.get("required", []):
-        if key not in args:
-            return f"missing required argument: {key}"
-    for key, value in args.items():
-        expected = props.get(key, {}).get("type")
-        check = _TYPE_CHECKS.get(expected)
-        if check and not check(value):
-            return f"argument {key} must be of type {expected}"
-    return None
+        """Run a tool via dispatcher; every failure becomes an error JSON string for the model."""
+        outcome = await self._dispatcher.dispatch(name, args)
+        if not outcome.ok:
+            return _error(outcome.error or f"tool {name} failed")
+        return json.dumps({"result": outcome.value}, ensure_ascii=False)

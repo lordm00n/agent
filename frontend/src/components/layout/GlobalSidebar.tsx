@@ -4,18 +4,19 @@ Logo 行、pill 导航(对话 / Agents / 设置)、版本文案。激活 Tab 白
 其余灰字;对话/Agents 两个 Tab 可切换,设置页暂未实现 —— 保留视觉与激活态语义不做跳转。
 */
 
-import { Bot, MessageSquare, Settings } from 'lucide-react'
+import { Bot, MessageSquare, Settings, Sparkles } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 import type { User } from '@/lib/types'
 
 import { UserRow } from './UserRow'
 
-export type SidebarTab = 'chat' | 'agents' | 'settings'
+export type SidebarTab = 'chat' | 'agents' | 'skills' | 'settings'
 
 const NAV: { id: SidebarTab; label: string; icon: typeof Bot }[] = [
   { id: 'chat', label: '对话', icon: MessageSquare },
   { id: 'agents', label: 'Agents', icon: Bot },
+  { id: 'skills', label: 'Skills', icon: Sparkles },
   { id: 'settings', label: '设置', icon: Settings },
 ]
 

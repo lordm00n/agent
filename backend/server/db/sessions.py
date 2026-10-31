@@ -6,15 +6,17 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
+from server.db import sandboxes as sandbox_store
 from server.db.models import ChatSession, Compaction, Message, Run
 
 
-async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, user_content: str):
+async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, user_content: str, session_id: str | None = None):
     """同事务建 session + 首个 run(seq=1, running) + 首条 user 消息。
 
     prompt 存用户原文(展示/标题),user_content 是展开 skill 后实际发 LLM 的文本。
+    session_id 可由调用方预生成(run 前要先按它 ensure 沙箱,见 runner)。
     """
-    sess = ChatSession(id=ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
+    sess = ChatSession(id=session_id or ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
     run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
     session.add_all([sess, run])
     await session.flush()
@@ -114,6 +116,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
     sess = await get_owned_session(session, user_id, session_id)
     if sess is None:
         return False
+    await sandbox_store.delete_session_records(session, session_id)
     await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
     await session.execute(delete(Message).where(Message.session_id == session_id))
     await session.execute(delete(Run).where(Run.session_id == session_id))

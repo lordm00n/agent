@@ -1,14 +1,19 @@
-"""Built-in tools."""
+"""Built-in tools 组装:per-run 把工具绑到该 session 的 SandboxWorkspace。"""
 
 from datetime import datetime, timezone
+from pathlib import Path
+
+from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
+from server.skills.loader import SkillCatalog
 
 from .bash import make_bash_tool
+from .dispatcher import ExecutionContext, ToolDispatcher
 from .edit import make_edit_tool
 from .read import make_read_tool
 from .registry import Tool, ToolRegistry
 from .write import make_write_tool
 
-# skills 是独立领域包(逻辑住自己的包,见 backend-logic-placement),这里只做注册
+# skills 是独立领域包,这里只做注册
 from ..skills.tool import make_skill_tool
 
 
@@ -16,18 +21,28 @@ def _get_current_time(args: dict) -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def default_registry(cwd: str) -> ToolRegistry:
-    """Register all built-in tools, file tools bound to cwd."""
-    reg = ToolRegistry()
+def build_registry(workspace: SandboxWorkspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
+    """组装一个 run 的 registry:get_current_time 宿主无状态,其余绑 workspace。"""
+    dispatcher = ToolDispatcher(context or ExecutionContext(workspace=workspace))
+    reg = ToolRegistry(dispatcher)
     reg.register(
         Tool(
             name="get_current_time",
             description="Get the current UTC time in ISO 8601 format.",
             parameters={"type": "object", "properties": {}, "required": []},
             fn=_get_current_time,
-            execution_mode="parallel",  # 无状态纯函数
+            execution_mode="parallel",
         )
     )
-    for make in (make_read_tool, make_bash_tool, make_edit_tool, make_write_tool, make_skill_tool):
-        reg.register(make(cwd))
+    reg.register(make_read_tool(workspace))
+    reg.register(make_bash_tool(workspace))
+    reg.register(make_edit_tool(workspace))
+    reg.register(make_write_tool(workspace))
+    reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
     return reg
+
+
+def default_registry(cwd: str, catalog: SkillCatalog | None = None) -> ToolRegistry:
+    """兼容入口:cwd 视为本地模拟沙箱的挂载目录(测试用);生产走 build_registry + 真实沙箱。"""
+    workspace = SandboxWorkspace(LocalWorkspaceBackend(Path(cwd)), root="/workspace")
+    return build_registry(workspace, catalog)

@@ -7,8 +7,19 @@ import json
 
 import pytest
 
-from server.skills.loader import load_catalog
+from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
+from server.skills.loader import Skill, SkillCatalog, scan_workspace_catalog
 from server.skills.prompt import render_skills_section
+
+
+def _ws(tmp_path) -> SandboxWorkspace:
+    return SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
+
+
+def _skills_root(tmp_path):
+    root = tmp_path / ".agents" / "skills"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def _make_skill(root, name, description, body="do the thing", filename="SKILL.md"):
@@ -20,86 +31,83 @@ def _make_skill(root, name, description, body="do the thing", filename="SKILL.md
     return d
 
 
-def _load(user_root, project_root):
-    """两个 roots 扫描,返回 name → Skill 映射。"""
-    catalog = load_catalog(user_root=user_root, project_root=project_root)
+async def _load(tmp_path):
+    """扫描沙箱 /workspace/.agents/skills,返回 name → Skill 映射。"""
+    catalog = await scan_workspace_catalog(_ws(tmp_path))
     return {s.name: s for s in catalog.skills}
 
 
 # ---------- loader ----------
 
 # 含 SKILL.md 的目录即 skill,frontmatter 的 name/description 被解析出来
-def test_loader_finds_skill_with_frontmatter(tmp_path):
-    _make_skill(tmp_path, "github-work", "Work GitHub issues.", "rule one")
-    skills = _load(tmp_path, tmp_path)
+async def test_loader_finds_skill_with_frontmatter(tmp_path):
+    _make_skill(_skills_root(tmp_path), "github-work", "Work GitHub issues.", "rule one")
+    skills = await _load(tmp_path)
     assert "github-work" in skills
     assert skills["github-work"].description == "Work GitHub issues."
     assert skills["github-work"].body == "rule one"
 
 
 # 缺 description 的 skill 不加载:没有路由信息,进了 prompt 也没法被模型选中
-def test_loader_skips_skill_without_description(tmp_path):
-    d = tmp_path / "no-desc"
+async def test_loader_skips_skill_without_description(tmp_path):
+    d = _skills_root(tmp_path) / "no-desc"
     d.mkdir()
     (d / "SKILL.md").write_text("---\nname: no-desc\n---\nbody")
-    assert _load(tmp_path, tmp_path) == {}
+    assert await _load(tmp_path) == {}
 
 
 # name 不合法(连续连字符)不加载:防斜杠命令 / tool 参数里出现歧义名字
-def test_loader_rejects_invalid_name(tmp_path):
-    _make_skill(tmp_path, "bad--name", "desc")
-    assert _load(tmp_path, tmp_path) == {}
+async def test_loader_rejects_invalid_name(tmp_path):
+    _make_skill(_skills_root(tmp_path), "bad--name", "desc")
+    assert await _load(tmp_path) == {}
 
 
 # frontmatter 无 name 时回退目录名(Agent Skills spec 的可移植约定)
-def test_loader_name_falls_back_to_dir(tmp_path):
-    _make_skill(tmp_path, "my-skill", "desc")
-    (tmp_path / "my-skill" / "SKILL.md").write_text(
+async def test_loader_name_falls_back_to_dir(tmp_path):
+    root = _skills_root(tmp_path)
+    _make_skill(root, "my-skill", "desc")
+    (root / "my-skill" / "SKILL.md").write_text(
         "---\ndescription: desc\n---\nbody", encoding="utf-8"
     )
-    assert "my-skill" in _load(tmp_path, tmp_path)
+    assert "my-skill" in await _load(tmp_path)
 
 
 # 无 SKILL.md 的目录要递归深入,直到找到 SKILL.md 为止(支持按类分目录存放)
-def test_loader_recurses_into_plain_dirs(tmp_path):
-    _make_skill(tmp_path / "coding", "deep-skill", "desc")
-    assert "deep-skill" in _load(tmp_path, tmp_path)
+async def test_loader_recurses_into_plain_dirs(tmp_path):
+    _make_skill(_skills_root(tmp_path) / "coding", "deep-skill", "desc")
+    assert "deep-skill" in await _load(tmp_path)
 
 
 # 含 SKILL.md 的目录不再深入:子目录里的 SKILL.md 属于外层 skill 的资源,不是独立 skill
-def test_loader_does_not_recurse_into_skill_dir(tmp_path):
-    d = _make_skill(tmp_path, "outer", "desc")
+async def test_loader_does_not_recurse_into_skill_dir(tmp_path):
+    d = _make_skill(_skills_root(tmp_path), "outer", "desc")
     _make_skill(d, "inner", "desc")
-    skills = _load(tmp_path, tmp_path)
+    skills = await _load(tmp_path)
     assert "outer" in skills
     assert "inner" not in skills
 
 
-# 同名 skill:后扫描的 project root 不覆盖先扫描的 user root(先到先得)
-def test_loader_first_name_wins(tmp_path):
-    user = tmp_path / "user"
-    proj = tmp_path / "proj"
-    user.mkdir(); proj.mkdir()
-    _make_skill(user, "dup", "from user")
-    _make_skill(proj, "dup", "from project")
-    skills = _load(user, proj)
+# 同名 skill:路径排序先扫描到的获胜(先到先得)
+async def test_loader_first_name_wins(tmp_path):
+    root = _skills_root(tmp_path)
+    _make_skill(root / "a", "dup", "from a")
+    _make_skill(root / "b", "dup", "from b")
+    skills = await _load(tmp_path)
     assert len(skills) == 1
-    assert skills["dup"].description == "from user"
+    assert skills["dup"].description == "from a"
 
 
-# roots 不存在时返回空目录,不报错(全新机器上两个目录都没有是常态)
-def test_loader_missing_roots_return_empty(tmp_path):
-    assert load_catalog(
-        user_root=tmp_path / "nope", project_root=tmp_path / "nope2"
-    ).skills == []
+# skills 目录不存在时返回空目录,不报错(全新沙箱是常态)
+async def test_loader_missing_roots_return_empty(tmp_path):
+    assert (await scan_workspace_catalog(_ws(tmp_path))).skills == []
 
 
 # ---------- prompt ----------
 
 # <skills> 段只含 name + description 元数据:正文按需加载(progressive disclosure)
-def test_prompt_section_has_metadata_only(tmp_path):
-    _make_skill(tmp_path, "github-work", "Work GitHub issues.", "SECRET BODY")
-    catalog = load_catalog(user_root=tmp_path, project_root=tmp_path)
+async def test_prompt_section_has_metadata_only(tmp_path):
+    _make_skill(_skills_root(tmp_path), "github-work", "Work GitHub issues.", "SECRET BODY")
+    catalog = await scan_workspace_catalog(_ws(tmp_path))
     section = render_skills_section(catalog)
     assert "github-work" in section
     assert "Work GitHub issues." in section
@@ -108,8 +116,8 @@ def test_prompt_section_has_metadata_only(tmp_path):
 
 
 # 无 skills 时零注入:不产生空段污染 prompt
-def test_prompt_empty_catalog_renders_nothing(tmp_path):
-    catalog = load_catalog(user_root=tmp_path, project_root=tmp_path)
+async def test_prompt_empty_catalog_renders_nothing(tmp_path):
+    catalog = await scan_workspace_catalog(_ws(tmp_path))
     assert render_skills_section(catalog) == ""
 
 
@@ -143,8 +151,7 @@ from server.skills.expand import expand_skill_commands
 
 
 def _catalog_with(tmp_path, name="demo", body="step for $ARGUMENTS"):
-    _make_skill(tmp_path, name, "demo skill", body)
-    return load_catalog(user_root=tmp_path, project_root=tmp_path)
+    return SkillCatalog(skills=[Skill(name=name, description="demo skill", body=body, root=f"/workspace/.agents/skills/{name}")])
 
 
 # 命令在消息开头:命令子串移除,args 替换 $ARGUMENTS,块追加尾部
@@ -184,9 +191,7 @@ def test_expand_bare_command(tmp_path):
 
 # 不同行两个命令:两个块按出现顺序追加
 def test_expand_multiple_commands_on_separate_lines(tmp_path):
-    _make_skill(tmp_path, "one", "d1", "body one")
-    _make_skill(tmp_path, "two", "d2", "body two")
-    catalog = load_catalog(user_root=tmp_path, project_root=tmp_path)
+    catalog = SkillCatalog(skills=[Skill(name="one", description="d1", body="body one", root="/workspace/.agents/skills/one"), Skill(name="two", description="d2", body="body two", root="/workspace/.agents/skills/two")])
     out = expand_skill_commands("/skill:one a\n/skill:two b", catalog)
     assert out.index('<loaded_skill name="one"') < out.index('<loaded_skill name="two"')
     assert "body one" in out and "body two" in out
@@ -226,29 +231,28 @@ def test_expand_idempotent_on_expanded_text(tmp_path):
 from server.skills.tool import make_skill_tool
 
 
-def _tool(cwd):
-    return make_skill_tool(cwd)
+async def _tool(tmp_path):
+    catalog = await scan_workspace_catalog(_ws(tmp_path))
+    return make_skill_tool(_ws(tmp_path), catalog)
 
 
 def _skill_root(tmp_path):
-    """tool 经 default_roots 找 <cwd>/.agents/skills,skill 要造在这里。"""
-    root = tmp_path / ".agents" / "skills"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    """tool 消费本 run catalog 快照,skill 造在沙箱 .agents/skills 下。"""
+    return _skills_root(tmp_path)
 
 
 # 工具读 SKILL.md:$ARGUMENTS 按 args 替换(与 expand 同一契约的另一入口)
 async def test_tool_reads_body_with_args(tmp_path):
     _make_skill(_skill_root(tmp_path), "demo", "demo skill", "step for $ARGUMENTS")
-    result = await _tool(str(tmp_path)).fn({"name": "demo", "args": "issue #1"})
+    result = await (await _tool(tmp_path)).fn({"name": "demo", "args": "issue #1"})
     assert result["content"] == "step for issue #1"
-    assert result["skill_root"] == str(tmp_path / ".agents" / "skills" / "demo")
+    assert result["skill_root"] == "/workspace/.agents/skills/demo"
 
 
 # 工具无占位符传 args:尾部附加 User request(四象限③在 tool 入口)
 async def test_tool_appends_args_without_placeholder(tmp_path):
     _make_skill(_skill_root(tmp_path), "demo", "demo skill", "plain body")
-    result = await _tool(str(tmp_path)).fn({"name": "demo", "args": "x"})
+    result = await (await _tool(tmp_path)).fn({"name": "demo", "args": "x"})
     assert result["content"] == "plain body\n\nUser request: x"
 
 
@@ -257,7 +261,7 @@ async def test_tool_reads_resource(tmp_path):
     root = _skill_root(tmp_path)
     _make_skill(root, "demo", "demo skill", "see refs")
     (root / "demo" / "refs.txt").write_text("reference text", encoding="utf-8")
-    result = await _tool(str(tmp_path)).fn({"name": "demo", "resource": "refs.txt"})
+    result = await (await _tool(tmp_path)).fn({"name": "demo", "resource": "refs.txt"})
     assert result["content"] == "reference text"
 
 
@@ -267,7 +271,7 @@ async def test_tool_rejects_resource_escape(tmp_path):
     _make_skill(root, "demo", "demo skill")
     (root / "secret.txt").write_text("secret", encoding="utf-8")
     with pytest.raises(ValueError, match="outside"):
-        await _tool(str(tmp_path)).fn({"name": "demo", "resource": "../secret.txt"})
+        await (await _tool(tmp_path)).fn({"name": "demo", "resource": "../secret.txt"})
 
 
 # resource 超 max_lines:截断并置 truncated=true(模型看到标志后可分段续读)
@@ -275,7 +279,7 @@ async def test_tool_truncates_long_resource(tmp_path):
     root = _skill_root(tmp_path)
     _make_skill(root, "demo", "demo skill")
     (root / "demo" / "long.txt").write_text("\n".join(f"line{i}" for i in range(3000)), encoding="utf-8")
-    result = await _tool(str(tmp_path)).fn({"name": "demo", "resource": "long.txt"})
+    result = await (await _tool(tmp_path)).fn({"name": "demo", "resource": "long.txt"})
     assert result["truncated"] is True
     assert result["content"].endswith("line1999")
 
@@ -284,7 +288,7 @@ async def test_tool_truncates_long_resource(tmp_path):
 async def test_tool_unknown_name_raises(tmp_path):
     _skill_root(tmp_path)
     with pytest.raises(ValueError, match="not found"):
-        await _tool(str(tmp_path)).fn({"name": "ghost"})
+        await (await _tool(tmp_path)).fn({"name": "ghost"})
 
 
 # 注册集成:default_registry 含 skill 工具,失败路径走 error JSON 不炸循环

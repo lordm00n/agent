@@ -4,12 +4,20 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from server.agent.runner import RunManager
-from server.api.routes import agents, auth, sessions
+from server.api.routes import agents, auth, sessions, skills
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
+from server.storage.qiniu import QiniuObjectStorage
 from server.tools.builtin import default_registry
+
+
+def _default_storage(settings: Settings):
+    """七牛 AK/SK 齐全才建存储;缺失返回 None,skills 接口明确报未配置(spec §6)。"""
+    if settings.qiniu_access_key and settings.qiniu_secret_key:
+        return QiniuObjectStorage(settings.qiniu_access_key, settings.qiniu_secret_key, settings.qiniu_bucket, settings.qiniu_prefix, settings.qiniu_download_domain)
+    return None
 
 
 def create_app(
@@ -18,29 +26,35 @@ def create_app(
     settings: Settings | None = None,
     session_factory: async_sessionmaker | None = None,
     sessions_store=None,
+    sandbox_manager=None,
+    storage=None,
 ) -> FastAPI:
-    """Wire the app; llm/registry/session_factory/sessions_store injectable for tests."""
+    """Wire the app; llm/registry/session_factory/sessions_store/sandbox_manager/storage injectable for tests."""
     settings = settings or load_settings()
     if session_factory is None:
         session_factory = make_session_factory(make_engine(settings.database_url))
     app = FastAPI(title="agent")
     app.state.llm = llm or OpenAIClient(settings)
-    app.state.registry = registry or default_registry(settings.workspace_root)
+    app.state.registry = registry
     app.state.session_factory = session_factory
-    # RunManager 管「活着的 run」:后台 task + 事件缓冲;DB 管终局后的 run
+    app.state.storage = storage if storage is not None else _default_storage(settings)
+    app.state.settings = settings
+    # RunManager 管活着的 run:每 run 现建绑沙箱的 registry(注入 registry 时固定用它)
     app.state.run_manager = RunManager(
         session_factory=session_factory,
         llm=app.state.llm,
-        registry=app.state.registry,
+        registry=registry,
         workspace_root=settings.workspace_root,
         model=settings.model,
         compaction_profile=settings.compaction_profile,
+        sandbox_manager=sandbox_manager,
+        storage=app.state.storage,
+        settings=settings,
     )
-    app.state.settings = settings
     app.state.sessions = sessions_store or RedisSessionStore.from_url(settings.redis_url)
-    # chat 路由此处扫描 skills roots(<workspace_root>/.agents/skills),不重新加载 settings
     app.state.workspace_root = settings.workspace_root
     app.include_router(auth.router)
     app.include_router(agents.router)
     app.include_router(sessions.router)
+    app.include_router(skills.router)
     return app

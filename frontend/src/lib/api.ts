@@ -11,6 +11,12 @@ import type {
   RunStatusResult,
   SessionDetail,
   SessionSummary,
+  SkillBindingInput,
+  SkillDetail,
+  SkillDraft,
+  SkillFiles,
+  SkillSummary,
+  SkillVersion,
   SseEvent,
 } from './types'
 
@@ -139,12 +145,21 @@ export async function deleteSession(id: string): Promise<void> {
   if (!res.ok) throw new Error(await errorMessage(res))
 }
 
-/** POST /api/v1/agents 创建 Agent;name 必填、提示词可空。 */
-export async function createAgent(name: string, systemPrompt: string): Promise<Agent> {
+/** POST /api/v1/agents 创建 Agent;skills 有绑定才带(随保存一并提交)。 */
+export async function createAgent(
+  name: string,
+  systemPrompt: string,
+  skills: SkillBindingInput[] = [],
+): Promise<Agent> {
+  const payload: { name: string; system_prompt: string; skills?: SkillBindingInput[] } = {
+    name,
+    system_prompt: systemPrompt,
+  }
+  if (skills.length) payload.skills = skills
   const res = await authedFetch('/api/v1/agents', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name, system_prompt: systemPrompt }),
+    body: JSON.stringify(payload),
   })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
@@ -153,13 +168,82 @@ export async function createAgent(name: string, systemPrompt: string): Promise<A
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; system_prompt?: string },
+  fields: { name?: string; system_prompt?: string; skills?: SkillBindingInput[] },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(fields),
   })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** GET /api/v1/skills:中央库列表(含最新版本与绑定数)。 */
+export async function fetchSkills(): Promise<SkillSummary[]> {
+  const res = await authedFetch('/api/v1/skills')
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** GET /api/v1/skills/{id}:详情聚合(版本历史、绑定 Agents、草稿摘要)。 */
+export async function fetchSkill(id: string): Promise<SkillDetail> {
+  const res = await authedFetch(`/api/v1/skills/${id}`)
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** GET /api/v1/skills/{id}/files:指定版本或草稿的文件与文本内容。 */
+export async function fetchSkillFiles(
+  id: string,
+  opts?: { versionId?: string; draft?: boolean },
+): Promise<SkillFiles> {
+  const params = new URLSearchParams()
+  if (opts?.draft) params.set('draft', 'true')
+  if (opts?.versionId) params.set('version_id', opts.versionId)
+  const qs = params.toString()
+  const res = await authedFetch(`/api/v1/skills/${id}/files${qs ? `?${qs}` : ''}`)
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** POST /api/v1/skills/uploads:multipart ZIP 导入,任一 skill 校验失败整批 400。 */
+export async function uploadSkillZip(
+  file: File,
+): Promise<{ skill: SkillSummary; version: SkillVersion; created: boolean }[]> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await authedFetch('/api/v1/skills/uploads', { method: 'POST', body: form })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** POST /api/v1/skills/{id}/draft:建草稿(物化最新版本文件,已有草稿幂等返回)。 */
+export async function createSkillDraft(id: string): Promise<SkillDraft> {
+  const res = await authedFetch(`/api/v1/skills/${id}/draft`, { method: 'POST' })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** PUT 草稿文件:revision 乐观锁,不符后端返回 409(detail 直接展示)。 */
+export async function saveSkillDraftFile(
+  id: string,
+  path: string,
+  content: string,
+  revision: number,
+): Promise<SkillDraft> {
+  const res = await authedFetch(`/api/v1/skills/${id}/draft/files/${path}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content, revision }),
+  })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** POST /api/v1/skills/{id}/publish:发布草稿为下一版本;无变更返回 409。 */
+export async function publishSkill(id: string): Promise<SkillVersion> {
+  const res = await authedFetch(`/api/v1/skills/${id}/publish`, { method: 'POST' })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
 }

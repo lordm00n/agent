@@ -1,6 +1,6 @@
-"""bash tool: shell command execution with timeout and output cap."""
+"""bash tool:沙箱内命令执行,超时与输出截断契约保持既有。"""
 
-import asyncio
+from server.sandbox.workspace import SandboxWorkspace
 
 from .registry import Tool
 
@@ -8,35 +8,19 @@ DEFAULT_TIMEOUT = 30
 DEFAULT_MAX_OUTPUT = 64 * 1024
 
 
-def make_bash_tool(
-    cwd: str,
-    timeout: float = DEFAULT_TIMEOUT,
-    max_output: int = DEFAULT_MAX_OUTPUT,
-) -> Tool:
+def make_bash_tool(workspace: SandboxWorkspace, timeout: float = DEFAULT_TIMEOUT, max_output: int = DEFAULT_MAX_OUTPUT) -> Tool:
     async def fn(args: dict) -> dict:
         cmd_timeout = args.get("timeout_seconds", timeout)
-        proc = await asyncio.create_subprocess_shell(
-            args["command"],
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), cmd_timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            out, _ = await proc.communicate()
-            out = out + f"\n[command timed out after {cmd_timeout}s and was killed]".encode()
-        output = out.decode("utf-8", errors="replace")
+        exit_code, output = await workspace.run(args["command"], cmd_timeout)
         truncated = len(output) > max_output
         if truncated:
             output = output[:max_output] + "\n[output truncated]"
-        return {"exit_code": proc.returncode, "output": output, "truncated": truncated}
+        return {"exit_code": exit_code, "output": output, "truncated": truncated}
 
     return Tool(
         name="bash",
         description=(
-            "Run a shell command in the workspace root and return "
+            "Run a shell command inside the sandbox workspace (/workspace) and return "
             "{exit_code, output} with stdout+stderr merged. "
             f"Kills the process after timeout_seconds (default {DEFAULT_TIMEOUT}s). "
             f"Output beyond {DEFAULT_MAX_OUTPUT // 1024}KB is truncated."
@@ -50,5 +34,5 @@ def make_bash_tool(
             "required": ["command"],
         },
         fn=fn,
-        execution_mode="sequential",  # 任意副作用(写文件/改环境/起进程),引擎层必须兜底
+        execution_mode="sequential",  # 任意副作用
     )

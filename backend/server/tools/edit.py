@@ -1,14 +1,14 @@
-"""edit tool: exact string replacement; old_text must be unique in the file."""
+"""edit tool:精确字符串替换;old_text 必须在文件内唯一。"""
 
-from .utils.path import resolve
+from server.sandbox.workspace import SandboxWorkspace
+
 from .registry import Tool
 
 
-def make_edit_tool(cwd: str) -> Tool:
+def make_edit_tool(workspace: SandboxWorkspace) -> Tool:
     async def fn(args: dict) -> dict:
-        path = resolve(cwd, args["path"])
-        with open(path, encoding="utf-8") as f:
-            content = f.read()
+        path = workspace.resolve(args["path"])
+        content = await workspace.read_text(path)
         old = args["old_text"]
         count = content.count(old)
         if count == 0:
@@ -18,26 +18,25 @@ def make_edit_tool(cwd: str) -> Tool:
                 f"old_text appears {count} times in {path}; "
                 "include more surrounding lines to make it unique"
             )
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content.replace(old, args["new_text"], 1))
+        await workspace.write_text(path, content.replace(old, args["new_text"], 1))
         return {"path": path, "applied": True}
 
     return Tool(
         name="edit",
         description=(
-            "Replace exact text in a file. old_text must appear exactly once — "
-            "if it matches multiple places, include more surrounding lines. "
-            "Read the file first to copy exact text."
+            "Replace exact text in a file inside the sandbox workspace (/workspace). "
+            "old_text must appear exactly once — if it matches multiple places, "
+            "include more surrounding lines. Read the file first to copy exact text."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path, relative to the workspace root or absolute"},
+                "path": {"type": "string", "description": "File path relative to /workspace, or absolute inside /workspace"},
                 "old_text": {"type": "string", "description": "Exact text to replace (must be unique in the file)"},
                 "new_text": {"type": "string", "description": "Replacement text"},
             },
             "required": ["path", "old_text", "new_text"],
         },
         fn=fn,
-        execution_mode="sequential",  # 读-改-写非原子,并发编辑同文件必丢修改
+        execution_mode="sequential",  # 读-改-写非原子
     )

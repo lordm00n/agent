@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from server.db.base import Base
@@ -94,6 +94,121 @@ class Compaction(Base):
     @staticmethod
     def new_id() -> str:
         return str(uuid.uuid4())
+
+
+class Skill(Base):
+    """Skill 中央库元数据;文件本体在对象存储,已发布版本见 SkillVersion。"""
+
+    __tablename__ = "skills"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    @staticmethod
+    def new_id() -> str:
+        return str(uuid.uuid4())
+
+
+class SkillVersion(Base):
+    """已发布版本(不可变):存在即 Ready;当前发布版 = 最大 version_no。"""
+
+    __tablename__ = "skill_versions"
+    __table_args__ = (
+        UniqueConstraint("skill_id", "version_no"),
+        UniqueConstraint("skill_id", "content_hash"),
+        UniqueConstraint("skill_id", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    skill_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    artifact_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    published_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    published_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    @staticmethod
+    def new_id() -> str:
+        return str(uuid.uuid4())
+
+
+class SkillDraft(Base):
+    """每个 skill 至多一份草稿;编辑只改草稿,发布才生成新版本。"""
+
+    __tablename__ = "skill_drafts"
+    __table_args__ = (
+        UniqueConstraint("skill_id"),
+        UniqueConstraint("storage_prefix"),
+        ForeignKeyConstraint(["skill_id", "base_version_id"], ["skill_versions.skill_id", "skill_versions.id"]),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    skill_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    base_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    storage_prefix: Mapped[str] = mapped_column(String(512), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    @staticmethod
+    def new_id() -> str:
+        return str(uuid.uuid4())
+
+
+class AgentSkill(Base):
+    """Agent → Skill 版本绑定(锁定版本,发布不自动升级)。"""
+
+    __tablename__ = "agent_skills"
+    __table_args__ = (
+        ForeignKeyConstraint(["skill_id", "skill_version_id"], ["skill_versions.skill_id", "skill_versions.id"]),
+        UniqueConstraint("agent_id", "position"),
+    )
+
+    agent_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    skill_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    skill_version_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class SessionSkillState(Base):
+    """session 已注入的受管 skills 清单镜像;沙箱内 .managed-skills.json 是真源。"""
+
+    __tablename__ = "session_skill_states"
+
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    manifest: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    manifest_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    applied_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class SandboxBinding(Base):
+    """session → 沙箱句柄绑定;session_id 稳定,provider id 可变。"""
+
+    __tablename__ = "sandbox_bindings"
+
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False, default="")
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False, default="")
+    provider_sandbox_id: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True)
+    host_path: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    workspace_path: Mapped[str] = mapped_column(String(255), nullable=False, default="/workspace")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ready")
+    last_used_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class Agent(Base):

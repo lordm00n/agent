@@ -16,6 +16,81 @@ export interface Agent {
   name: string
   system_prompt: string
   is_default: boolean
+  skills?: SkillBinding[]
+}
+
+/** Agent 绑定的 Skill 版本(AgentOut.skills)。 */
+export interface SkillBinding {
+  skill_id: string
+  name: string
+  description: string
+  version_id: string
+  version_no: number
+  content_hash: string
+}
+
+/** 保存 Agent 时提交的绑定(只带 skill/version id)。 */
+export interface SkillBindingInput {
+  skill_id: string
+  version_id: string
+}
+
+export interface SkillVersion {
+  id: string
+  skill_id: string
+  version_no: number
+  content_hash: string
+  file_count: number
+  size_bytes: number
+  published_at: string | null
+}
+
+export interface SkillDraft {
+  id: string
+  skill_id: string
+  base_version_id: string | null
+  revision: number
+  content_hash: string
+  updated_at: string | null
+}
+
+export interface BoundAgent {
+  agent_id: string
+  agent_name: string
+  version_id: string
+  version_no: number
+}
+
+export interface SkillSummary {
+  id: string
+  name: string
+  description: string
+  status: string
+  latest_version: SkillVersion | null
+  binding_count: number
+  has_draft: boolean
+  updated_at: string | null
+}
+
+export interface SkillDetail extends SkillSummary {
+  versions: SkillVersion[]
+  bindings: BoundAgent[]
+  draft: SkillDraft | null
+}
+
+export interface SkillFile {
+  path: string
+  size: number
+  sha256: string
+  is_text: boolean
+  content: string | null
+}
+
+export interface SkillFiles {
+  source: 'version' | 'draft'
+  version_id: string | null
+  draft_revision: number | null
+  files: SkillFile[]
 }
 
 export type ToolStatus = 'running' | 'success' | 'error' | 'interrupted'

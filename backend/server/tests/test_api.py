@@ -39,8 +39,8 @@ async def _make_agent(session_factory, name="bot", system_prompt=""):
         return await store.create_agent(s, name=name, system_prompt=system_prompt)
 
 
-async def _app(session_factory, llm, settings=None):
-    app = create_app(llm=llm, session_factory=session_factory, settings=settings)
+async def _app(session_factory, llm, settings=None, storage=None):
+    app = create_app(llm=llm, session_factory=session_factory, settings=settings, storage=storage)
     await auth_bypass(app, session_factory)
     return app
 
@@ -135,11 +135,11 @@ async def test_run_rejects_missing_or_blank_content(session_factory):
         assert resp.status_code == 422
 
 
-# ---------- skills 接线(workspace_root 下发现 skill)----------
+# ---------- skills 接线(绑定版本经对象存储注入沙箱) ----------
 
 
 def _skills_settings(tmp_path) -> "Settings":
-    """可控 workspace_root 的 settings:Runner 从它扫 <root>/.agents/skills。"""
+    """可控 workspace_root 的 settings:本地沙箱挂载点落在它下面。"""
     from server.settings import Settings
 
     return Settings(
@@ -154,26 +154,33 @@ def _skills_settings(tmp_path) -> "Settings":
     )
 
 
-def _isolate_home(monkeypatch, tmp_path):
-    """HOME 指向空目录,隔离 user root ~/.agents/skills(不受本机真实 skill 干扰)。"""
-    monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+async def _bind_demo_skill(session_factory, agent_id, storage):
+    """把 demo skill 导入中央库并绑定到 agent(run 前会同步进沙箱)。"""
+    import io as _io
+    import zipfile as _zipfile
 
+    from server.db import skills as skill_store
+    from server.skills import library
 
-def _make_demo_skill(tmp_path):
-    d = tmp_path / ".agents" / "skills" / "demo"
-    d.mkdir(parents=True)
-    (d / "SKILL.md").write_text(
-        "---\nname: demo\ndescription: Demo skill.\n---\nstep for $ARGUMENTS", encoding="utf-8"
-    )
+    buf = _io.BytesIO()
+    with _zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo/SKILL.md", "---\nname: demo\ndescription: Demo skill.\n---\nstep for $ARGUMENTS")
+    async with session_factory() as s:
+        results = await library.import_zip(s, storage, buf.getvalue())
+        _skill, version, _created = results[0]
+        await skill_store.replace_agent_skills(s, agent_id, [{"skill_id": _skill.id, "version_id": version.id}])
+        await s.commit()
 
 
 # skills 段追加到 agent system_prompt 尾部:同一条 system 消息,元数据不进历史
-async def test_run_appends_skills_section(session_factory, tmp_path, monkeypatch):
-    _isolate_home(monkeypatch, tmp_path)
-    _make_demo_skill(tmp_path)
+async def test_run_appends_skills_section(session_factory, tmp_path):
+    from server.storage.local import LocalObjectStorage
+
+    storage = LocalObjectStorage(tmp_path / "obj")
     agent = await _make_agent(session_factory, system_prompt="you write")
+    await _bind_demo_skill(session_factory, agent.id, storage)
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
-    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path))
+    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path), storage=storage)
     async with _client(app) as client:
         await _run(client, agent.id, "hello")
     sys = llm.requests[0][0]["content"]
@@ -182,12 +189,14 @@ async def test_run_appends_skills_section(session_factory, tmp_path, monkeypatch
 
 
 # /skill:name 在 user 消息中被展开:命令子串移除,块含替换后的正文
-async def test_run_expands_skill_command(session_factory, tmp_path, monkeypatch):
-    _isolate_home(monkeypatch, tmp_path)
-    _make_demo_skill(tmp_path)
+async def test_run_expands_skill_command(session_factory, tmp_path):
+    from server.storage.local import LocalObjectStorage
+
+    storage = LocalObjectStorage(tmp_path / "obj")
     agent = await _make_agent(session_factory)
+    await _bind_demo_skill(session_factory, agent.id, storage)
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
-    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path))
+    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path), storage=storage)
     async with _client(app) as client:
         await _run(client, agent.id, "/skill:demo fix it")
     last_user = [m for m in llm.requests[0] if m["role"] == "user"][-1]

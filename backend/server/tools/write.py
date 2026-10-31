@@ -1,33 +1,30 @@
-"""write tool: whole-file overwrite, auto-creates parent directories."""
+"""write tool:沙箱内整文件覆盖,自动建父目录。"""
 
-import os
+from server.sandbox.workspace import SandboxWorkspace
 
-from .utils.path import resolve
 from .registry import Tool
 
 
-def make_write_tool(cwd: str) -> Tool:
+def make_write_tool(workspace: SandboxWorkspace) -> Tool:
     async def fn(args: dict) -> dict:
-        path = resolve(cwd, args["path"])
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(args["content"])
+        path = workspace.resolve(args["path"])
+        await workspace.write_text(path, args["content"])
         return {"path": path, "bytes_written": len(args["content"].encode("utf-8"))}
 
     return Tool(
         name="write",
         description=(
-            "Overwrite a file with full new content (replaces it entirely; "
-            "creates parent directories). For small edits prefer edit."
+            "Overwrite a file inside the sandbox workspace (/workspace) with full new "
+            "content (replaces it entirely; creates parent directories). For small edits prefer edit."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path, relative to the workspace root or absolute"},
+                "path": {"type": "string", "description": "File path relative to /workspace, or absolute inside /workspace"},
                 "content": {"type": "string", "description": "Full new file content"},
             },
             "required": ["path", "content"],
         },
         fn=fn,
-        execution_mode="sequential",  # 写文件有副作用,并发写/读写会竞态(显式声明,默认也是 sequential)
+        execution_mode="sequential",  # 写文件有副作用
     )

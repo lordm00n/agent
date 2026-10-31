@@ -4,15 +4,16 @@
 校验错误就地替换 helper 文案;保存/删除失败显示后端 detail。
 */
 
-import { useState } from 'react'
-import { ArrowLeft } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { ArrowLeft, Sparkles, X } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { createAgent, deleteAgent, updateAgent } from '@/lib/api'
+import { createAgent, deleteAgent, fetchSkill, fetchSkills, updateAgent } from '@/lib/api'
 import { validateAgentForm } from '@/lib/agents-state'
-import type { Agent } from '@/lib/types'
+import { addBinding, removeBinding, setBindingVersion, unboundSkills } from '@/lib/skills-state'
+import type { Agent, SkillBindingInput, SkillDetail, SkillSummary } from '@/lib/types'
 
 export function AgentFormPage({
   agent,
@@ -24,6 +25,41 @@ export function AgentFormPage({
   const editing = agent !== undefined
   const [name, setName] = useState(agent?.name ?? '')
   const [prompt, setPrompt] = useState(agent?.system_prompt ?? '')
+  const [bindings, setBindings] = useState<SkillBindingInput[]>(
+    () => (agent?.skills ?? []).map((s) => ({ skill_id: s.skill_id, version_id: s.version_id })),
+  )
+  const [library, setLibrary] = useState<SkillSummary[]>([])
+  const [details, setDetails] = useState<Record<string, SkillDetail>>({})
+
+  // 拉 Skill 库与已绑 skill 的版本历史(版本选择器的数据源);失败不挡表单,保存时后端再校验
+  useEffect(() => {
+    let cancelled = false
+    fetchSkills()
+      .then(async (list) => {
+        if (cancelled) return
+        setLibrary(list)
+        const bound = await Promise.all(
+          (agent?.skills ?? []).map((s) => fetchSkill(s.skill_id).catch(() => null)),
+        )
+        if (!cancelled) {
+          setDetails(Object.fromEntries(bound.filter((d) => d !== null).map((d) => [d.id, d])))
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅挂载时拉一次库
+  }, [])
+
+  const addSkill = (skill: SkillSummary) => {
+    setBindings((prev) => addBinding(prev, skill))
+    if (!details[skill.id]) {
+      fetchSkill(skill.id)
+        .then((d) => setDetails((prev) => ({ ...prev, [d.id]: d })))
+        .catch(() => {})
+    }
+  }
   const [errors, setErrors] = useState<{ name?: string; prompt?: string }>({})
   const [saving, setSaving] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -37,8 +73,9 @@ export function AgentFormPage({
     setSaving(true)
     setSubmitError(null)
     try {
-      if (editing) await updateAgent(agent.id, { name: name.trim(), system_prompt: prompt })
-      else await createAgent(name.trim(), prompt)
+      if (editing)
+        await updateAgent(agent.id, { name: name.trim(), system_prompt: prompt, skills: bindings })
+      else await createAgent(name.trim(), prompt, bindings)
       onBack(true)
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '保存失败')
@@ -77,7 +114,7 @@ export function AgentFormPage({
           {editing ? agent.name : '新建 Agent'}
         </h1>
         <p className="mt-1 text-base text-muted-foreground">
-          {editing ? '修改名称或系统提示词，保存后立即生效' : '配置名称与系统提示词，创建你的智能体'}
+          {editing ? '修改名称、系统提示词或绑定的 Skills' : '配置名称与系统提示词，创建你的智能体'}
         </p>
       </div>
 
@@ -120,6 +157,91 @@ export function AgentFormPage({
           <span className={errors.prompt ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
             {errors.prompt ?? (editing ? '最多 2000 个字符' : '可选 · 留空则使用默认行为')}
           </span>
+        </div>
+
+        {/* 绑定 Skills(设计稿 w7SfV/wNbzE):锁定具体版本,随保存一并提交,下个 run 生效 */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium">绑定 Skills</span>
+            <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">
+              已选 {bindings.length} 个
+            </span>
+          </div>
+          <div className="rounded-xl border">
+            {bindings.length === 0 && (
+              <p className="px-4 py-3 text-[13px] text-muted-foreground">尚未绑定 Skill</p>
+            )}
+            {bindings.map((b) => {
+              const meta =
+                library.find((s) => s.id === b.skill_id) ??
+                agent?.skills?.find((s) => s.skill_id === b.skill_id)
+              const versions =
+                details[b.skill_id]?.versions ??
+                (meta && 'latest_version' in meta && meta.latest_version
+                  ? [meta.latest_version]
+                  : meta && 'version_id' in meta
+                    ? [{ id: meta.version_id, version_no: meta.version_no }]
+                    : [])
+              const current = versions.find((v) => v.id === b.version_id)
+              const latestNo = Math.max(0, ...versions.map((v) => v.version_no))
+              return (
+                <div key={b.skill_id} className="flex items-center gap-3 border-b px-4 py-3 last:border-0">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted">
+                    <Sparkles className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{meta?.name ?? b.skill_id}</span>
+                    <span className="block truncate text-[13px] text-muted-foreground">{meta?.description}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <select
+                      aria-label="选择版本"
+                      value={b.version_id}
+                      onChange={(e) => setBindings((prev) => setBindingVersion(prev, b.skill_id, e.target.value))}
+                      className="h-8 rounded-full border bg-card px-2 font-mono text-xs outline-none"
+                    >
+                      {versions.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          v{v.version_no}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-[11px] text-neutral-400">
+                      {current && current.version_no === latestNo ? '最新' : '锁定'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除"
+                    onClick={() => setBindings((prev) => removeBinding(prev, b.skill_id))}
+                    className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+              )
+            })}
+            <div className="flex items-center gap-2 px-4 py-3">
+              <select
+                aria-label="从 Skill 库添加"
+                value=""
+                onChange={(e) => {
+                  const skill = library.find((s) => s.id === e.target.value)
+                  if (skill) addSkill(skill)
+                }}
+                className="h-9 flex-1 rounded-full border bg-card px-3 text-[13px] outline-none"
+              >
+                <option value="">从 Skill 库添加…</option>
+                {unboundSkills(library, bindings).map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}(v{s.latest_version?.version_no})
+                  </option>
+                ))}
+              </select>
+              <span className="shrink-0 text-xs text-neutral-400">浏览库</span>
+            </div>
+          </div>
+          <span className="text-xs text-neutral-400">绑定具体版本；保存后，下一次运行会同步到该 Agent 的会话沙箱。</span>
         </div>
 
         {submitError && <p className="text-sm text-destructive">{submitError}</p>}

@@ -1,0 +1,112 @@
+"""ToolDispatcher:per-run 工具分发单入口(spec §3)。
+
+LLM 直接调用经 ToolRegistry.execute()(JSON 包装)进入 dispatch();
+未来的 codemode 嵌套调用走同一 dispatch() 拿结构化 ToolOutcome。
+职责:查工具、参数校验、sequential 串行锁、异常收敛。业务规则仍在各 Tool.fn。
+"""
+
+import asyncio
+import inspect
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+ExecutionMode = Literal["parallel", "sequential"]
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict
+    fn: Callable[[dict], Any]
+    # 默认 sequential(保守):新工具忘声明时自动走串行安全路径
+    execution_mode: ExecutionMode = "sequential"
+
+
+@dataclass(frozen=True)
+class ExecutionContext:
+    user_id: str = ""
+    agent_id: str = ""
+    session_id: str = ""
+    run_id: str = ""
+    workspace: object = None  # SandboxWorkspace | None(get_current_time 等无状态工具不需要)
+    source: str = "llm"  # llm | codemode(预留,本期不实现 codemode)
+
+
+@dataclass
+class ToolOutcome:
+    ok: bool
+    value: Any = None
+    error: str | None = None
+
+
+_TYPE_CHECKS = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+}
+
+
+def validate_args(args: dict, schema: dict) -> str | None:
+    """Check required keys and basic types; return problem text or None."""
+    props = schema.get("properties", {})
+    for key in schema.get("required", []):
+        if key not in args:
+            return f"missing required argument: {key}"
+    for key, value in args.items():
+        expected = props.get(key, {}).get("type")
+        check = _TYPE_CHECKS.get(expected)
+        if check and not check(value):
+            return f"argument {key} must be of type {expected}"
+    return None
+
+
+class ToolDispatcher:
+    def __init__(self, context: ExecutionContext | None = None):
+        self._tools: dict[str, Tool] = {}
+        self.context = context or ExecutionContext()
+        self._sequential_lock = asyncio.Lock()
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    @property
+    def tools(self) -> dict[str, Tool]:
+        return self._tools
+
+    def execution_mode(self, name: str) -> ExecutionMode | None:
+        tool = self._tools.get(name)
+        return tool.execution_mode if tool else None
+
+    def schemas(self) -> list[dict]:
+        return [
+            {
+                "type": "function",
+                "function": {"name": t.name, "description": t.description, "parameters": t.parameters},
+            }
+            for t in self._tools.values()
+        ]
+
+    async def dispatch(self, name: str, args: dict) -> ToolOutcome:
+        """结构化分发:所有失败收敛为 ToolOutcome(ok=False),不抛给调用方。"""
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolOutcome(ok=False, error=f"unknown tool: {name}")
+        problem = validate_args(args, tool.parameters)
+        if problem:
+            return ToolOutcome(ok=False, error=problem)
+        try:
+            if tool.execution_mode == "sequential":
+                async with self._sequential_lock:
+                    return ToolOutcome(ok=True, value=await _call(tool, args))
+            return ToolOutcome(ok=True, value=await _call(tool, args))
+        except Exception as e:
+            return ToolOutcome(ok=False, error=f"tool {name} failed: {e}")
+
+
+async def _call(tool: Tool, args: dict):
+    result = tool.fn(args)
+    if inspect.isawaitable(result):
+        result = await result
+    return result

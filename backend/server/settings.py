@@ -34,6 +34,20 @@ class Settings:
     redis_url: str
     token_ttl_secs: int
     compaction_profile: CompactionProfile | None = None
+    # OpenSandbox:session 沙箱连接与固定镜像(见 opensandbox-skills spec §7)
+    # 空 = 未配置 OpenSandbox:本地模式(workspace 下模拟挂载);生产在 .env 设域名走真实沙箱
+    open_sandbox_domain: str = ""
+    open_sandbox_api_key: str = ""
+    sandbox_image: str = "ubuntu:latest"
+    sandbox_host_root: str = "/data/opensandbox"
+    sandbox_workspace_root: str = "/workspace"
+    sandbox_idle_timeout_seconds: int = 1800
+    # 七牛对象存储:AK/SK 只在后端,公共空间直拼下载 URL(spec §6)
+    qiniu_access_key: str = ""
+    qiniu_secret_key: str = ""
+    qiniu_bucket: str = "lordmoon-space"
+    qiniu_prefix: str = "agent/"
+    qiniu_download_domain: str = "tnrg7ilv7.hn-bkt.clouddn.com"
 
 
 def _positive_int(value) -> int | None:
@@ -92,4 +106,15 @@ def load_settings() -> Settings:
         redis_url=redis_url,
         token_ttl_secs=int(os.environ.get("TOKEN_TTL_SECS") or DEFAULT_TOKEN_TTL_SECS),
         compaction_profile=_load_compaction_profile(model),
+        open_sandbox_domain=os.environ.get("OPEN_SANDBOX_DOMAIN") or "",
+        open_sandbox_api_key=os.environ.get("OPEN_SANDBOX_API_KEY") or "",
+        sandbox_image=os.environ.get("SANDBOX_IMAGE") or "ubuntu:latest",
+        sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT") or "/data/opensandbox",
+        sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT") or "/workspace",
+        sandbox_idle_timeout_seconds=int(os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS") or 1800),
+        qiniu_access_key=os.environ.get("QINIU_ACCESS_KEY") or "",
+        qiniu_secret_key=os.environ.get("QINIU_SECRET_KEY") or "",
+        qiniu_bucket=os.environ.get("QINIU_BUCKET") or "lordmoon-space",
+        qiniu_prefix=os.environ.get("QINIU_PREFIX") or "agent/",
+        qiniu_download_domain=os.environ.get("QINIU_DOWNLOAD_DOMAIN") or "tnrg7ilv7.hn-bkt.clouddn.com",
     )

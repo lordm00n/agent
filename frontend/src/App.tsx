@@ -10,9 +10,10 @@ import { useEffect, useRef, useState } from 'react'
 import { GlobalSidebar, type SidebarTab } from '@/components/layout/GlobalSidebar'
 import { AgentsPage } from '@/features/agents/AgentsPage'
 import { ChatPage } from '@/features/chat/ChatPage'
+import { SkillsPage } from '@/features/skills/SkillsPage'
 import { LoginPage } from '@/features/login/LoginPage'
 import { fetchMe, getToken, logout, setUnauthorizedHandler } from '@/lib/auth'
-import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, useRoute } from '@/lib/routes'
+import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, SKILLS_PATH, useRoute } from '@/lib/routes'
 import type { User } from '@/lib/types'
 
 type AuthState =
@@ -67,13 +68,17 @@ function App() {
   }
 
   const isChat = route.page === 'chat'
-  const isAgents = !isChat && route.page !== 'login'
+  const isSkills = route.page === 'skills' || route.page === 'skill-detail'
+  const isAgents = !isChat && !isSkills && route.page !== 'login'
+  const activeTab: SidebarTab = isChat ? 'chat' : isSkills ? 'skills' : 'agents'
 
   return (
     <div className="flex h-dvh overflow-hidden">
       <GlobalSidebar
-        activeTab={isAgents ? 'agents' : 'chat'}
-        onTabChange={(tab: SidebarTab) => navigate(tab === 'agents' ? AGENTS_PATH : CHAT_PATH)}
+        activeTab={activeTab}
+        onTabChange={(tab: SidebarTab) =>
+          navigate(tab === 'agents' ? AGENTS_PATH : tab === 'skills' ? SKILLS_PATH : CHAT_PATH)
+        }
         user={auth.user}
         onLogout={() => {
           void logout()
@@ -86,6 +91,9 @@ function App() {
       </div>
       <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
         <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />
+      </div>
+      <div className={isSkills ? 'flex min-w-0 flex-1' : 'hidden'}>
+        <SkillsPage route={route} tabActive={isSkills} onNavigate={navigate} />
       </div>
     </div>
   )

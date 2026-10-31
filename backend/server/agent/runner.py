@@ -26,11 +26,18 @@ from server.agent.loop import agent_loop
 from server.db import agents as agent_store
 from server.db import compactions as comp_store
 from server.db import messages as msg_store
+from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
+from server.db import skills as skill_store
+from server.db.models import ChatSession
 from server.llm.openai_client import Finish, TextDelta
+from server.sandbox.manager import SandboxManager, local_sandbox_manager
 from server.skills.expand import expand_skill_commands
-from server.skills.loader import default_roots, load_catalog
+from server.skills.loader import scan_workspace_catalog
 from server.skills.prompt import render_skills_section
+from server.skills.sync import manifest_hash, sync_skills
+from server.tools.builtin import build_registry
+from server.tools.dispatcher import ExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +48,10 @@ class RunNotFound(Exception):
 
 class RunConflict(Exception):
     """同一 session 已有 running 的 run —— 路由转 409。"""
+
+
+class RunSetupFailed(Exception):
+    """沙箱创建或 skill 同步失败:路由转 503;此时不建正式记录、不调模型、不回退本地。"""
 
 
 def derive_title(prompt: str) -> str:
@@ -63,52 +74,90 @@ class RunState:
     boundary_seq: int = 0
     summary: str | None = None
     compaction_created_at: object = None
+    registry: object = None  # 本 run 的 registry(绑该 session 沙箱 + catalog 快照)
 
 
 class RunManager:
     """进程内单例(挂 app.state);多 worker 部署即失效,spec 已明确单进程假设。"""
 
-    def __init__(self, session_factory, llm, registry, workspace_root: str, model: str = "gpt-4o-mini", compaction_profile=None):
+    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None):
         self._factory = session_factory
         self._llm = llm
+        # registry 非空 = 调用方注入的固定 registry(测试);生产为 None,每 run 现建
         self._registry = registry
         self._workspace_root = workspace_root
         self._model = model
         self._compaction_profile = compaction_profile
+        self._storage = storage
+        if sandbox_manager is not None:
+            self._sandbox_manager = sandbox_manager
+        elif settings is not None and getattr(settings, "open_sandbox_domain", ""):
+            self._sandbox_manager = SandboxManager(settings)
+        else:
+            # 未配置 OpenSandbox:workspace 下模拟挂载(目录语义与真实挂载一致)
+            import os as _os
+            self._sandbox_manager = local_sandbox_manager(settings, _os.path.join(workspace_root, ".sandbox-sessions"))
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     async def start_run(self, user_id: str, agent_id: str, session_id: str | None, content: str):
-        """校验归属/串行 → 建 run + 首条 user 消息 → 拼上下文 → 后台 task 启动。返回 (session_id, run_id)。"""
-        # skills 每 run 重扫;展开结果是首条 user 消息的落库内容,必须先于建行事务算好
-        catalog = load_catalog(*default_roots(self._workspace_root))
-        expanded = expand_skill_commands(content, catalog)
+        """校验归属/串行 → ensure 沙箱 → 同步 skills → 扫描/展开 → 建 run → 后台 task。
+
+        沙箱或同步失败抛 RunSetupFailed:此时不建 session/run/消息、不调模型(spec §2)。
+        返回 (session_id, run_id)。
+        """
         async with self._lock:
+            # 1) 先验归属与串行(新 session 预生成 id,沙箱 ensure 要用它作稳定身份)
             async with self._factory() as s:
                 agent = await agent_store.get_agent(s, agent_id)
                 if agent is None:
                     raise RunNotFound("agent not found")
                 system_prompt = agent.system_prompt
+                history, history_seqs, latest = [], [], None
+                sess_obj = None
                 if session_id is not None:
-                    sess = await store.get_owned_session(s, user_id, session_id)
-                    if sess is None or sess.agent_id != agent_id:
+                    sess_obj = await store.get_owned_session(s, user_id, session_id)
+                    if sess_obj is None or sess_obj.agent_id != agent_id:
                         raise RunNotFound("session not found")
                     if session_id in self._active_by_session or await store.has_running_run(s, session_id):
                         raise RunConflict("session already has a running run")
                     history, history_seqs, latest = await self._history_view(s, session_id)
-                    run = await store.create_run(s, sess, prompt=content, user_content=expanded)
-                    out_session_id = sess.id
+                    out_session_id = session_id
                 else:
-                    history, history_seqs, latest = [], [], None
-                    sess, run = await store.create_session_and_run(
-                        s, user_id=user_id, agent_id=agent_id,
+                    out_session_id = ChatSession.new_id()
+                bindings = await skill_store.list_agent_skills(s, agent_id)
+                binding_pairs = [(skill, version) for _b, skill, version in bindings]
+                existing_binding = await sandbox_store.get_binding(s, out_session_id)
+                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
+            # 2) ensure + 同步 + 扫描:任一步失败在建正式记录前收敛
+            try:
+                handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
+                async with self._factory() as s:
+                    await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
+                if binding_pairs and self._storage is None:
+                    raise RunSetupFailed("object storage is not configured for skill sync")
+                if self._storage is not None:
+                    manifest = await sync_skills(handle.workspace, self._storage, binding_pairs)
+                    async with self._factory() as s:
+                        await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
+                catalog = await scan_workspace_catalog(handle.workspace)
+            except RunSetupFailed:
+                raise
+            except Exception as e:
+                raise RunSetupFailed(f"sandbox setup failed: {e}") from e
+            # 3) 展开与 system 拼装都消费本 run 的 catalog 快照
+            expanded = expand_skill_commands(content, catalog)
+            async with self._factory() as s:
+                if sess_obj is not None:
+                    run = await store.create_run(s, sess_obj, prompt=content, user_content=expanded)
+                else:
+                    sess_obj, run = await store.create_session_and_run(
+                        s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
                         title=derive_title(content), prompt=content, user_content=expanded,
                     )
-                    out_session_id = sess.id
                 rows = await msg_store.list_session_messages(s, out_session_id)
                 current_seq = rows[-1].seq  # 刚落库的首条 user 消息
-
             system = system_prompt
             skills_section = render_skills_section(catalog)
             if skills_section:
@@ -116,8 +165,11 @@ class RunManager:
             prefix = [system_message(system)] if system else []
             messages = prefix + history + [{"role": "user", "content": expanded}]
             seqs = [None] * len(prefix) + history_seqs + [current_seq]
-
-            state = RunState(run_id=run.id, session_id=out_session_id, user_id=user_id)
+            registry = self._registry or build_registry(
+                handle.workspace, catalog,
+                ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
+            )
+            state = RunState(run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry)
             if latest is not None:
                 state.boundary_seq = latest.boundary_seq
                 state.summary = latest.summary
@@ -184,7 +236,8 @@ class RunManager:
         async with self._factory() as s:
             rows = await msg_store.list_session_messages(s, state.session_id)
         usage_by_seq = {r.seq: (r.usage_tokens, r.created_at) for r in rows if r.usage_tokens}
-        tools_tokens = comp.estimate_text(json.dumps(self._registry.schemas(), ensure_ascii=False))
+        registry = state.registry or self._registry
+        tools_tokens = comp.estimate_text(json.dumps(registry.schemas(), ensure_ascii=False)) if registry is not None else 0
         tokens = comp.estimate_context_tokens(
             messages, state.seqs, usage_by_seq,
             compaction_created_at=state.compaction_created_at, extra_tokens=tools_tokens,
@@ -287,7 +340,7 @@ class RunManager:
         state.seqs = list(seqs)
         try:
             async for event in agent_loop(
-                messages, self._llm, self._registry,
+                messages, self._llm, state.registry or self._registry,
                 on_message=lambda message, usage_tokens=None: self._persist_message(state, message, usage_tokens),
                 before_request=lambda msgs: self._before_request(state, msgs),
             ):

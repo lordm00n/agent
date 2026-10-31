@@ -1,52 +1,42 @@
-"""skill 工具(spec §5.2):name 寻址读 SKILL.md 正文 / 目录内引用文件。
+"""skill 工具:正文取本 run catalog 快照,resource 经 workspace 读且必须落在
+该 skill 目录内;skill_root 返回逻辑路径 /workspace/...(不暴露宿主机路径)。"""
 
-成功返回 dict,失败抛异常 —— 围栏在 registry 层(同 read/bash 等既有工具)。
-执行时实时扫描 catalog(不持启动快照:registry 是 app 级单例,skill 目录可变)。
-"""
+import posixpath
 
-from pathlib import Path
-
+from server.sandbox.workspace import SandboxWorkspace
 from server.tools.registry import Tool
 
 from .expand import substitute_arguments
-from .loader import Skill, default_roots, load_catalog
+from .loader import Skill, SkillCatalog
 
 DEFAULT_MAX_LINES = 2000
 
 
-def _load_skill(name: str, cwd: str) -> Skill:
-    user_root, project_root = default_roots(cwd)
-    skill = load_catalog(user_root, project_root).by_name(name)
-    if skill is None:
-        raise ValueError(f"skill not found: {name}")
-    return skill
-
-
-def _resolve_resource(skill: Skill, resource: str) -> Path:
-    """resource 必须落在 skill 目录内;越界视为围栏失败。"""
-    root = skill.path.parent.resolve()
-    target = (root / resource).resolve()
-    if root != target and root not in target.parents:
+def _resolve_resource(skill: Skill, resource: str) -> str:
+    root = posixpath.normpath(skill.root)
+    target = posixpath.normpath(posixpath.join(root, resource))
+    if target != root and not target.startswith(root + "/"):
         raise ValueError(f"resource is outside the skill directory: {resource}")
     return target
 
 
-def make_skill_tool(cwd: str, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
+def make_skill_tool(workspace: SandboxWorkspace, catalog: SkillCatalog, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
     async def fn(args: dict) -> dict:
-        skill = _load_skill(args["name"], cwd)
+        skill = catalog.by_name(args["name"])
+        if skill is None:
+            raise ValueError(f"skill not found: {args['name']}")
         if args.get("resource"):
-            # 引用文件是静态资料,原样返回(不做模板化)
             path = _resolve_resource(skill, args["resource"])
-            content = path.read_text(encoding="utf-8", errors="replace")
-            if content.count("\n") + 1 > max_lines:
-                lines = content.split("\n")[:max_lines]
-                content, truncated = "\n".join(lines), True
+            content = await workspace.read_text(path)
+            lines = content.split("\n")
+            if len(lines) > max_lines:
+                content, truncated = "\n".join(lines[:max_lines]), True
             else:
                 truncated = False
         else:
             content = substitute_arguments(skill.body, args.get("args", ""))
             truncated = False
-        return {"content": content, "skill_root": str(skill.path.parent), "truncated": truncated}
+        return {"content": content, "skill_root": skill.root, "truncated": truncated}
 
     return Tool(
         name="skill",

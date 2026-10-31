@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.events import to_sse
-from server.agent.runner import RunConflict, RunNotFound
+from server.agent.runner import RunConflict, RunNotFound, RunSetupFailed
 from server.api.deps import get_current_user, get_session
 from server.api.schemas.sessions import (
     CreateRunIn,
@@ -75,6 +75,8 @@ async def start_run(
         raise HTTPException(status_code=404, detail=str(e)) from None
     except RunConflict as e:
         raise HTTPException(status_code=409, detail=str(e)) from None
+    except RunSetupFailed as e:
+        raise HTTPException(status_code=503, detail=str(e)) from None
     return StreamingResponse(
         _sse_stream(request, run_id, 0),
         media_type="text/event-stream",
