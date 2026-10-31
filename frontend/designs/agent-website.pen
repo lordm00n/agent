@@ -141,6 +141,42 @@
             },
             {
               "type": "frame",
+              "id": "s8KUsc",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "xXidk",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "z36UX",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "vLSV8",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -178,7 +214,7 @@
               "id": "KcCW8",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "RZZI5",
@@ -823,6 +859,42 @@
             },
             {
               "type": "frame",
+              "id": "xpUmw",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "JvI0n",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "tOlOL",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "lJG1L",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -860,7 +932,7 @@
               "id": "k499Ek",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "V9J6IL",
@@ -1324,6 +1396,42 @@
             },
             {
               "type": "frame",
+              "id": "EyiYv",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "uzvK6",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "eXOWI",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "XQYL5",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -1361,7 +1469,7 @@
               "id": "ee8TG",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "zLqLQ",
@@ -1427,9 +1535,9 @@
               "layout": "vertical",
               "gap": 28,
               "padding": [
-                56,
+                40,
                 0,
-                88,
+                48,
                 0
               ],
               "children": [
@@ -1484,7 +1592,7 @@
                       "id": "e5Ht5w",
                       "name": "Subtitle",
                       "fill": "$body",
-                      "content": "修改名称或系统提示词，保存后立即生效",
+                      "content": "修改名称、系统提示词或绑定的 Skills",
                       "fontFamily": "$font-body",
                       "fontSize": 16,
                       "fontWeight": "normal"
@@ -1610,7 +1718,7 @@
                           "id": "vnxLg",
                           "name": "Prompt Box",
                           "width": "fill_container",
-                          "height": 160,
+                          "height": 120,
                           "fill": "$canvas",
                           "cornerRadius": 12,
                           "stroke": "$hairline",
@@ -1638,6 +1746,416 @@
                           "name": "Prompt Helper",
                           "fill": "$mute",
                           "content": "最多 2000 个字符",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "wNbzE",
+                      "name": "Field 绑定 Skills",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 8,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "T7u5k",
+                          "name": "Skills Binding Header",
+                          "width": "fill_container",
+                          "justifyContent": "space_between",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "lBSl7",
+                              "name": "Label 绑定 Skills",
+                              "fill": "$ink",
+                              "content": "绑定 Skills",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "cwT9M",
+                              "name": "Selected Count Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                10
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "d7mWb0",
+                                  "name": "Selected Count",
+                                  "fill": "$charcoal",
+                                  "content": "已选 2 个",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "MNxHE",
+                          "name": "Skill Binding Box",
+                          "width": "fill_container",
+                          "fill": "$canvas",
+                          "cornerRadius": 12,
+                          "stroke": "$hairline",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 10,
+                          "padding": 12,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "GbJBw",
+                              "name": "Bound Skill pdf-tools",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "J8txEG",
+                                  "name": "pdf-tools Icon Wrap",
+                                  "width": 32,
+                                  "height": 32,
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "MvbKr",
+                                      "name": "pdf-tools Icon",
+                                      "width": 16,
+                                      "height": 16,
+                                      "icon": "sparkles",
+                                      "library": "lucide",
+                                      "fill": "$ink"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "P4mpA2",
+                                  "name": "pdf-tools Text",
+                                  "width": "fill_container",
+                                  "layout": "vertical",
+                                  "gap": 2,
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "hlO5a",
+                                      "name": "pdf-tools Name",
+                                      "fill": "$ink",
+                                      "content": "pdf-tools",
+                                      "fontFamily": "$font-mono",
+                                      "fontSize": 13,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "j2SB9",
+                                      "name": "pdf-tools Description",
+                                      "fill": "$body",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "读取、解析 PDF，并引用文档内容回答问题",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "advoZ",
+                                  "name": "pdf-tools Version Pill",
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "gap": 6,
+                                  "padding": [
+                                    6,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "rjxqb",
+                                      "name": "pdf-tools Version",
+                                      "fill": "$ink",
+                                      "content": "v3",
+                                      "fontFamily": "$font-mono",
+                                      "fontSize": 12,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "mQiwE",
+                                      "name": "pdf-tools Version Tag",
+                                      "fill": "$body",
+                                      "content": "最新",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 11,
+                                      "fontWeight": "normal"
+                                    },
+                                    {
+                                      "type": "icon",
+                                      "id": "dFeGb",
+                                      "name": "pdf-tools Version Chevron",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "chevron-down",
+                                      "library": "lucide",
+                                      "fill": "$body"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "ypxZ6",
+                                  "name": "Remove pdf-tools",
+                                  "width": 28,
+                                  "height": 28,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "a1YKT",
+                                      "name": "Remove pdf-tools Icon",
+                                      "width": 16,
+                                      "height": 16,
+                                      "icon": "x",
+                                      "library": "lucide",
+                                      "fill": "$mute"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "B0TaZ",
+                              "name": "Skill Divider",
+                              "fill": "$hairline",
+                              "width": "fill_container",
+                              "height": 1
+                            },
+                            {
+                              "type": "frame",
+                              "id": "AllI3",
+                              "name": "Bound Skill sql-helper",
+                              "width": "fill_container",
+                              "gap": 12,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "slw5x",
+                                  "name": "sql-helper Icon Wrap",
+                                  "width": 32,
+                                  "height": 32,
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "O7yOtP",
+                                      "name": "sql-helper Icon",
+                                      "width": 16,
+                                      "height": 16,
+                                      "icon": "sparkles",
+                                      "library": "lucide",
+                                      "fill": "$ink"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "L7WpOK",
+                                  "name": "sql-helper Text",
+                                  "width": "fill_container",
+                                  "layout": "vertical",
+                                  "gap": 2,
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "A5ungC",
+                                      "name": "sql-helper Name",
+                                      "fill": "$ink",
+                                      "content": "sql-helper",
+                                      "fontFamily": "$font-mono",
+                                      "fontSize": 13,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "g2l69x",
+                                      "name": "sql-helper Description",
+                                      "fill": "$body",
+                                      "textGrowth": "fixed-width",
+                                      "width": "fill_container",
+                                      "content": "根据数据表结构生成并校验 SQL 查询",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 12,
+                                      "fontWeight": "normal"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "CIYOC",
+                                  "name": "sql-helper Version Pill",
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "gap": 6,
+                                  "padding": [
+                                    6,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "CD9gy",
+                                      "name": "sql-helper Version",
+                                      "fill": "$ink",
+                                      "content": "v1",
+                                      "fontFamily": "$font-mono",
+                                      "fontSize": 12,
+                                      "fontWeight": "600"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "BTRAv",
+                                      "name": "sql-helper Version Tag",
+                                      "fill": "$body",
+                                      "content": "锁定",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 11,
+                                      "fontWeight": "normal"
+                                    },
+                                    {
+                                      "type": "icon",
+                                      "id": "WXOCk",
+                                      "name": "sql-helper Version Chevron",
+                                      "width": 14,
+                                      "height": 14,
+                                      "icon": "chevron-down",
+                                      "library": "lucide",
+                                      "fill": "$body"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "kp6p6",
+                                  "name": "Remove sql-helper",
+                                  "width": 28,
+                                  "height": 28,
+                                  "justifyContent": "center",
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "DX6LZ",
+                                      "name": "Remove sql-helper Icon",
+                                      "width": 16,
+                                      "height": 16,
+                                      "icon": "x",
+                                      "library": "lucide",
+                                      "fill": "$mute"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "zPz1L",
+                              "name": "Add Skill Row",
+                              "width": "fill_container",
+                              "height": 40,
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 8,
+                              "padding": [
+                                0,
+                                12
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "RBAEW",
+                                  "name": "Add Skill Icon",
+                                  "width": 16,
+                                  "height": 16,
+                                  "icon": "plus",
+                                  "library": "lucide",
+                                  "fill": "$mute"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "wlQiy",
+                                  "name": "Add Skill Placeholder",
+                                  "fill": "$body",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "从 Skill 库添加…",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "iWQYX",
+                                  "name": "Browse Library Label",
+                                  "fill": "$ink",
+                                  "content": "浏览库",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                },
+                                {
+                                  "type": "icon",
+                                  "id": "T0eFNT",
+                                  "name": "Browse Library Chevron",
+                                  "width": 14,
+                                  "height": 14,
+                                  "icon": "chevron-down",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "dprIq",
+                          "name": "Skills Binding Helper",
+                          "fill": "$mute",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "绑定具体版本；保存后，下一次运行会同步到该 Agent 的会话沙箱。",
                           "fontFamily": "$font-body",
                           "fontSize": 12,
                           "fontWeight": "normal"
@@ -2243,6 +2761,42 @@
             },
             {
               "type": "frame",
+              "id": "HoXqw",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "Vr8FY",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "Qxg3S",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "x27rtU",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -2280,7 +2834,7 @@
               "id": "pY8dk",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "KxIOr",
@@ -3684,6 +4238,42 @@
             },
             {
               "type": "frame",
+              "id": "matAt",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "A0fvRZ",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "RiaEA",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "faBuT",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -3721,7 +4311,7 @@
               "id": "Ce8o4",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "RAWbA",
@@ -4802,6 +5392,42 @@
             },
             {
               "type": "frame",
+              "id": "y3cf0",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "V80YRp",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "wQNLP",
+                  "name": "Skills Label",
+                  "fill": "$body",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
               "id": "zB0Nb",
               "name": "Nav 设置",
               "width": "fill_container",
@@ -4839,7 +5465,7 @@
               "id": "tz47h",
               "name": "Spacer",
               "width": "fill_container",
-              "height": 692
+              "height": 642
             },
             {
               "id": "CM1PE",
@@ -6951,6 +7577,3268 @@
               "fontFamily": "$font-mono",
               "fontSize": 12,
               "fontWeight": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "frame",
+      "id": "y2M9z",
+      "x": 12800,
+      "y": 496,
+      "name": "Skills 管理页",
+      "clip": true,
+      "width": 1440,
+      "height": 1024,
+      "fill": "$surface-soft",
+      "cornerRadius": 12,
+      "stroke": "$hairline",
+      "strokeWidth": 1,
+      "layout": "none",
+      "children": [
+        {
+          "type": "frame",
+          "id": "X5mT7",
+          "x": 0,
+          "y": 0,
+          "name": "Sidebar",
+          "width": 240,
+          "height": 1024,
+          "fill": "$surface-soft",
+          "stroke": "#FFFFFF00",
+          "layout": "vertical",
+          "gap": 12,
+          "padding": [
+            20,
+            16
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "ud1zt",
+              "name": "Logo Row",
+              "width": "fill_container",
+              "gap": 8,
+              "padding": [
+                4,
+                4,
+                8,
+                4
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "c6QeWu",
+                  "name": "Logo Icon",
+                  "width": 20,
+                  "height": 20,
+                  "icon": "bot",
+                  "library": "lucide",
+                  "fill": "$ink"
+                },
+                {
+                  "type": "text",
+                  "id": "i3Jut",
+                  "name": "Wordmark",
+                  "fill": "$ink",
+                  "content": "Agent 平台",
+                  "fontFamily": "$font-heading",
+                  "fontSize": 16,
+                  "fontWeight": "600"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "fKWqy",
+              "name": "Nav 对话",
+              "width": "fill_container",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "RG048",
+                  "name": "对话 Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "message-circle",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "OE2B6",
+                  "name": "对话 Label",
+                  "fill": "$body",
+                  "content": "对话",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "G8OQbY",
+              "name": "Nav Agents",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "plEdq",
+                  "name": "Agents Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "bot",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "rPc3U",
+                  "name": "Agents Label",
+                  "fill": "$body",
+                  "content": "Agents",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "kiJVm",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "$canvas",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "H1RDNq",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$ink"
+                },
+                {
+                  "type": "text",
+                  "id": "pHq9u",
+                  "name": "Skills Label",
+                  "fill": "$ink",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "600"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "gmQJf",
+              "name": "Nav 设置",
+              "width": "fill_container",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "MtYVp",
+                  "name": "设置 Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "settings",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "N4NTMM",
+                  "name": "设置 Label",
+                  "fill": "$body",
+                  "content": "设置",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "Zzy05",
+              "name": "Spacer",
+              "width": "fill_container",
+              "height": 642
+            },
+            {
+              "id": "X8YKT",
+              "type": "ref",
+              "ref": "I4oHD",
+              "name": "User Row",
+              "width": "fill_container",
+              "height": 44
+            },
+            {
+              "type": "frame",
+              "id": "gYt8u",
+              "name": "Version Row",
+              "width": "fill_container",
+              "padding": [
+                8,
+                4,
+                4,
+                4
+              ],
+              "children": [
+                {
+                  "type": "text",
+                  "id": "w11cn",
+                  "name": "Version",
+                  "fill": "$mute",
+                  "content": "agt v0.1 · local",
+                  "fontFamily": "$font-mono",
+                  "fontSize": 12,
+                  "fontWeight": "normal"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "KX2u6",
+          "x": 240,
+          "y": 0,
+          "name": "Body",
+          "width": 1200,
+          "height": 1024,
+          "fill": "$canvas",
+          "cornerRadius": [
+            16,
+            0,
+            0,
+            16
+          ],
+          "padding": [
+            40,
+            48,
+            0,
+            48
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "GAEAy",
+              "name": "Content Column",
+              "width": "fill_container",
+              "layout": "vertical",
+              "gap": 24,
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "C5hK9o",
+                  "name": "Header",
+                  "width": "fill_container",
+                  "justifyContent": "space_between",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "Jk0tF",
+                      "name": "Header Text",
+                      "layout": "vertical",
+                      "gap": 4,
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "F41jd",
+                          "name": "Title",
+                          "fill": "$ink",
+                          "content": "Skills",
+                          "fontFamily": "$font-heading",
+                          "fontSize": 30,
+                          "fontWeight": "500"
+                        },
+                        {
+                          "type": "text",
+                          "id": "Q2BR0",
+                          "name": "Subtitle",
+                          "fill": "$body",
+                          "content": "管理可注入 Agent 的技能包：上传、版本与绑定关系",
+                          "fontFamily": "$font-body",
+                          "fontSize": 16,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "gdhyx",
+                      "name": "Upload Skill Button",
+                      "height": 36,
+                      "fill": "$ink",
+                      "cornerRadius": 9999,
+                      "padding": [
+                        8,
+                        20
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "T17T49",
+                          "name": "Label",
+                          "fill": "$canvas",
+                          "content": "＋ 上传 Skill",
+                          "fontFamily": "$font-body",
+                          "fontSize": 14,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "AbMlx",
+                  "name": "Table Search",
+                  "width": 320,
+                  "height": 36,
+                  "fill": "$surface-soft",
+                  "cornerRadius": 9999,
+                  "gap": 8,
+                  "padding": [
+                    8,
+                    12
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "HO7Yc",
+                      "name": "Search Icon",
+                      "width": 16,
+                      "height": 16,
+                      "icon": "search",
+                      "library": "lucide",
+                      "fill": "$mute"
+                    },
+                    {
+                      "type": "text",
+                      "id": "mkJxB",
+                      "name": "Search Placeholder",
+                      "fill": "$mute",
+                      "content": "搜索 Skill…",
+                      "fontFamily": "$font-body",
+                      "fontSize": 13,
+                      "fontWeight": "normal"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "Z2Ovd8",
+                  "name": "Upload Skill Strip",
+                  "width": "fill_container",
+                  "fill": "$surface-soft",
+                  "cornerRadius": 12,
+                  "stroke": "$hairline",
+                  "strokeWidth": 1,
+                  "gap": 16,
+                  "padding": [
+                    16,
+                    20
+                  ],
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "sDHct",
+                      "name": "Upload Icon Wrap",
+                      "width": 40,
+                      "height": 40,
+                      "fill": "$canvas",
+                      "cornerRadius": 9999,
+                      "stroke": "$hairline",
+                      "strokeWidth": 1,
+                      "justifyContent": "center",
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "icon",
+                          "id": "pc6a5",
+                          "name": "Upload Icon",
+                          "width": 18,
+                          "height": 18,
+                          "icon": "upload",
+                          "library": "lucide",
+                          "fill": "$ink"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "z2omQv",
+                      "name": "Upload Text",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 2,
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "ffpj6",
+                          "name": "Upload Title",
+                          "fill": "$ink",
+                          "content": "上传 Skill 包",
+                          "fontFamily": "$font-body",
+                          "fontSize": 14,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "type": "text",
+                          "id": "XpJSc",
+                          "name": "Upload Description",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "拖拽 ZIP 到此处，或点击选择文件 · 支持包含多个 SKILL.md 的压缩包，校验通过后生成新版本",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "uTiXF",
+                      "name": "Choose Zip Button",
+                      "height": 36,
+                      "fill": "$canvas",
+                      "cornerRadius": 9999,
+                      "stroke": "$hairline-strong",
+                      "strokeWidth": 1,
+                      "padding": [
+                        8,
+                        16
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "aMlVY",
+                          "name": "Choose Zip Label",
+                          "fill": "$ink",
+                          "content": "选择 ZIP",
+                          "fontFamily": "$font-body",
+                          "fontSize": 14,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "jsYfR",
+                  "name": "Skill Table",
+                  "width": "fill_container",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "HyKUc",
+                      "name": "Table Header",
+                      "width": "fill_container",
+                      "fill": "$surface-soft",
+                      "padding": [
+                        10,
+                        16
+                      ],
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "n1zm4",
+                          "name": "TH 名称",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": 200,
+                          "content": "SKILL 名称",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        },
+                        {
+                          "type": "text",
+                          "id": "Ysbsd",
+                          "name": "TH 提示词",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "描述",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        },
+                        {
+                          "type": "text",
+                          "id": "Ra0Xo",
+                          "name": "TH ID",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": 120,
+                          "content": "最新版本",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        },
+                        {
+                          "type": "text",
+                          "id": "NZH7D",
+                          "name": "TH 绑定 Agents",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": 110,
+                          "content": "绑定 AGENTS",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        },
+                        {
+                          "type": "text",
+                          "id": "RnoIB",
+                          "name": "TH 更新",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": 100,
+                          "content": "更新",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        },
+                        {
+                          "type": "text",
+                          "id": "u0LFN",
+                          "name": "TH 状态",
+                          "fill": "$charcoal",
+                          "textGrowth": "fixed-width",
+                          "width": 84,
+                          "content": "状态",
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "600",
+                          "letterSpacing": 0.5
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "C0xMD",
+                      "name": "Row pdf-tools",
+                      "width": "fill_container",
+                      "stroke": "$hairline",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "padding": [
+                        14,
+                        16
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "qgjK0",
+                          "name": "Name Cell",
+                          "width": 200,
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "THAHI",
+                              "name": "Name",
+                              "fill": "$ink",
+                              "content": "pdf-tools",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 13,
+                              "fontWeight": "600"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "QASAC",
+                          "name": "Prompt Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "读取、解析 PDF，并引用文档内容回答问题",
+                          "lineHeight": 1.5,
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "IiuW7",
+                          "name": "Id Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 120,
+                          "content": "v3 · a91f",
+                          "fontFamily": "$font-mono",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "q5kPEB",
+                          "name": "Bindings Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 110,
+                          "content": "2 个 Agent",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "G3O3E",
+                          "name": "Updated Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 100,
+                          "content": "10月28日",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "W5tPU",
+                          "name": "Status Cell",
+                          "width": 84,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "FQLWa",
+                              "name": "Ready Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 4,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "FZ817",
+                                  "name": "Ready Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "check",
+                                  "library": "lucide",
+                                  "fill": "$success"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "DCFAN",
+                                  "name": "Ready Label",
+                                  "fill": "$charcoal",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "S9tOja",
+                      "name": "Row sql-helper",
+                      "width": "fill_container",
+                      "stroke": "$hairline",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "padding": [
+                        14,
+                        16
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "W1k0d",
+                          "name": "Name Cell",
+                          "width": 200,
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "WJUHA",
+                              "name": "Name",
+                              "fill": "$ink",
+                              "content": "sql-helper",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 13,
+                              "fontWeight": "600"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "R8dLg",
+                          "name": "Prompt Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "根据数据表结构生成并校验 SQL 查询",
+                          "lineHeight": 1.5,
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "h8d8K0",
+                          "name": "Id Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 120,
+                          "content": "v1 · 7c2e",
+                          "fontFamily": "$font-mono",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "Msjot",
+                          "name": "Bindings Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 110,
+                          "content": "1 个 Agent",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "hncOe",
+                          "name": "Updated Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 100,
+                          "content": "10月24日",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Cv4V8",
+                          "name": "Status Cell",
+                          "width": 84,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "J6WiF2",
+                              "name": "Ready Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 4,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "ZLwmt",
+                                  "name": "Ready Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "check",
+                                  "library": "lucide",
+                                  "fill": "$success"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "ZTwvj",
+                                  "name": "Ready Label",
+                                  "fill": "$charcoal",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "Y88Sf",
+                      "name": "Row web-research",
+                      "width": "fill_container",
+                      "stroke": "$hairline",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "padding": [
+                        14,
+                        16
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "t8GfH",
+                          "name": "Name Cell",
+                          "width": 200,
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "sWbu3",
+                              "name": "Name",
+                              "fill": "$ink",
+                              "content": "web-research",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 13,
+                              "fontWeight": "600"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "vTBkb",
+                          "name": "Prompt Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "检索网页资料，整理来源并生成带引用的摘要",
+                          "lineHeight": 1.5,
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "r4oN6t",
+                          "name": "Id Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 120,
+                          "content": "v2 · 51bd",
+                          "fontFamily": "$font-mono",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "i2YEVK",
+                          "name": "Bindings Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 110,
+                          "content": "3 个 Agent",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "A2uMmf",
+                          "name": "Updated Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 100,
+                          "content": "10月21日",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "nJ0IR",
+                          "name": "Status Cell",
+                          "width": 84,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "fcLqr",
+                              "name": "Ready Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 4,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "EHkiW",
+                                  "name": "Ready Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "check",
+                                  "library": "lucide",
+                                  "fill": "$success"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "d5MCLH",
+                                  "name": "Ready Label",
+                                  "fill": "$charcoal",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "B5I8r",
+                      "name": "Row code-review",
+                      "width": "fill_container",
+                      "stroke": "$hairline",
+                      "strokeWidth": {
+                        "bottom": 1
+                      },
+                      "padding": [
+                        14,
+                        16
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "WXOub",
+                          "name": "Name Cell",
+                          "width": 200,
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "SgvEZ",
+                              "name": "Name",
+                              "fill": "$ink",
+                              "content": "code-review",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 13,
+                              "fontWeight": "600"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "F0REsN",
+                          "name": "Prompt Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "审查代码缺陷、安全风险与缺失的测试覆盖",
+                          "lineHeight": 1.5,
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "ctV8P",
+                          "name": "Id Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 120,
+                          "content": "v4 · e08a",
+                          "fontFamily": "$font-mono",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "d6K2U",
+                          "name": "Bindings Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 110,
+                          "content": "0 个 Agent",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "ufPjd",
+                          "name": "Updated Cell",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": 100,
+                          "content": "10月18日",
+                          "fontFamily": "$font-body",
+                          "fontSize": 13,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "HDtf7",
+                          "name": "Status Cell",
+                          "width": 84,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "UTTXG",
+                              "name": "Ready Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 4,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "cYRSJ",
+                                  "name": "Ready Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "check",
+                                  "library": "lucide",
+                                  "fill": "$success"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "FZrjo",
+                                  "name": "Ready Label",
+                                  "fill": "$charcoal",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "id": "KMFqo",
+                  "name": "Binding Note",
+                  "fill": "$mute",
+                  "textGrowth": "fixed-width",
+                  "width": "fill_container",
+                  "content": "在 Agent 详情页选择要绑定的 Skill 与版本；绑定会在下一次运行时同步到该 Agent 的会话沙箱。",
+                  "fontFamily": "$font-body",
+                  "fontSize": 12,
+                  "fontWeight": "normal"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "frame",
+      "id": "l4L0E",
+      "x": 14320,
+      "y": 496,
+      "name": "Skill 详情页",
+      "clip": true,
+      "width": 1440,
+      "height": 1024,
+      "fill": "$surface-soft",
+      "cornerRadius": 12,
+      "stroke": "$hairline",
+      "strokeWidth": 1,
+      "layout": "none",
+      "children": [
+        {
+          "type": "frame",
+          "id": "UZ2oT",
+          "x": 0,
+          "y": 0,
+          "name": "Sidebar",
+          "width": 240,
+          "height": 1024,
+          "fill": "$surface-soft",
+          "stroke": "#FFFFFF00",
+          "layout": "vertical",
+          "gap": 12,
+          "padding": [
+            20,
+            16
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "fZbTc",
+              "name": "Logo Row",
+              "width": "fill_container",
+              "gap": 8,
+              "padding": [
+                4,
+                4,
+                8,
+                4
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "hWDey",
+                  "name": "Logo Icon",
+                  "width": 20,
+                  "height": 20,
+                  "icon": "bot",
+                  "library": "lucide",
+                  "fill": "$ink"
+                },
+                {
+                  "type": "text",
+                  "id": "U0r6b",
+                  "name": "Wordmark",
+                  "fill": "$ink",
+                  "content": "Agent 平台",
+                  "fontFamily": "$font-heading",
+                  "fontSize": 16,
+                  "fontWeight": "600"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "w7zwiY",
+              "name": "Nav 对话",
+              "width": "fill_container",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "Nj2iC",
+                  "name": "对话 Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "message-circle",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "KPw03",
+                  "name": "对话 Label",
+                  "fill": "$body",
+                  "content": "对话",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "trSzk",
+              "name": "Nav Agents",
+              "width": "fill_container",
+              "fill": "#FFFFFF00",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "M3wMjq",
+                  "name": "Agents Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "bot",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "vSCAa",
+                  "name": "Agents Label",
+                  "fill": "$body",
+                  "content": "Agents",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "NAshA",
+              "name": "Nav Skills",
+              "width": "fill_container",
+              "fill": "$canvas",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "LwlzS",
+                  "name": "Skills Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "sparkles",
+                  "library": "lucide",
+                  "fill": "$ink"
+                },
+                {
+                  "type": "text",
+                  "id": "dU8iP",
+                  "name": "Skills Label",
+                  "fill": "$ink",
+                  "content": "Skills",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14,
+                  "fontWeight": "600"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "p8Iae",
+              "name": "Nav 设置",
+              "width": "fill_container",
+              "cornerRadius": 9999,
+              "gap": 10,
+              "padding": [
+                10,
+                12
+              ],
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "icon",
+                  "id": "rleQ9",
+                  "name": "设置 Icon",
+                  "width": 18,
+                  "height": 18,
+                  "icon": "settings",
+                  "library": "lucide",
+                  "fill": "$body"
+                },
+                {
+                  "type": "text",
+                  "id": "ChcCl",
+                  "name": "设置 Label",
+                  "fill": "$body",
+                  "content": "设置",
+                  "fontFamily": "$font-body",
+                  "fontSize": 14
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "vusI8",
+              "name": "Spacer",
+              "width": "fill_container",
+              "height": 642
+            },
+            {
+              "id": "s1Pfsd",
+              "type": "ref",
+              "ref": "I4oHD",
+              "name": "User Row",
+              "width": "fill_container",
+              "height": 44
+            },
+            {
+              "type": "frame",
+              "id": "Seni3",
+              "name": "Version Row",
+              "width": "fill_container",
+              "padding": [
+                8,
+                4,
+                4,
+                4
+              ],
+              "children": [
+                {
+                  "type": "text",
+                  "id": "qhV0c",
+                  "name": "Version",
+                  "fill": "$mute",
+                  "content": "agt v0.1 · local",
+                  "fontFamily": "$font-mono",
+                  "fontSize": 12,
+                  "fontWeight": "normal"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "n4id0I",
+          "x": 240,
+          "y": 0,
+          "name": "Body",
+          "width": 1200,
+          "height": 1024,
+          "fill": "$canvas",
+          "cornerRadius": [
+            16,
+            0,
+            0,
+            16
+          ],
+          "padding": [
+            40,
+            48,
+            0,
+            48
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "Xzyqk",
+              "name": "Content Column",
+              "width": 1104,
+              "layout": "vertical",
+              "gap": 20,
+              "padding": [
+                0,
+                0,
+                32,
+                0
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "o3JDU",
+                  "name": "Back Row",
+                  "gap": 8,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "icon",
+                      "id": "hAn0e",
+                      "name": "Back Icon",
+                      "width": 16,
+                      "height": 16,
+                      "icon": "arrow-left",
+                      "library": "lucide",
+                      "fill": "$body"
+                    },
+                    {
+                      "type": "text",
+                      "id": "rtEc4",
+                      "name": "Back Label",
+                      "fill": "$body",
+                      "content": "Skills",
+                      "fontFamily": "$font-body",
+                      "fontSize": 14,
+                      "fontWeight": "normal"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "ZmH9p",
+                  "name": "Skill Header",
+                  "width": "fill_container",
+                  "gap": 24,
+                  "justifyContent": "space_between",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "CecEj",
+                      "name": "Skill Title Block",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 6,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "TWGqy",
+                          "name": "Skill Title Row",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "XHSGp",
+                              "name": "Skill Title",
+                              "fill": "$ink",
+                              "content": "pdf-tools",
+                              "fontFamily": "$font-heading",
+                              "fontSize": 30,
+                              "fontWeight": "500"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "UYzgU",
+                              "name": "Published Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 5,
+                              "padding": [
+                                5,
+                                10
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "NEBOB",
+                                  "name": "Published Chip Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "check",
+                                  "library": "lucide",
+                                  "fill": "$success"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "axxiE",
+                                  "name": "Published Chip Label",
+                                  "fill": "$charcoal",
+                                  "content": "当前发布 v3",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "W58zA",
+                              "name": "Draft Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "gap": 5,
+                              "padding": [
+                                5,
+                                10
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "DHNHh",
+                                  "name": "Draft Chip Icon",
+                                  "width": 12,
+                                  "height": 12,
+                                  "icon": "pencil",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "uaz2y",
+                                  "name": "Draft Chip Label",
+                                  "fill": "$charcoal",
+                                  "content": "草稿未发布",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "K0vyrH",
+                          "name": "Skill Description",
+                          "fill": "$body",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "读取、解析 PDF，并引用文档内容回答问题。Agent 运行时会按绑定版本注入沙箱。",
+                          "fontFamily": "$font-body",
+                          "fontSize": 14,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "KD0vR",
+                      "name": "Header Actions",
+                      "gap": 10,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "i3hu5H",
+                          "name": "Edit Info Button",
+                          "height": 36,
+                          "fill": "$canvas",
+                          "cornerRadius": 9999,
+                          "stroke": "$hairline-strong",
+                          "strokeWidth": 1,
+                          "gap": 7,
+                          "padding": [
+                            8,
+                            16
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "OVR0T",
+                              "name": "Edit Info Icon",
+                              "width": 15,
+                              "height": 15,
+                              "icon": "pencil",
+                              "library": "lucide",
+                              "fill": "$ink"
+                            },
+                            {
+                              "type": "text",
+                              "id": "jTcmm",
+                              "name": "Edit Info Label",
+                              "fill": "$ink",
+                              "content": "编辑信息",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "uSvnA",
+                          "name": "Publish Button",
+                          "height": 36,
+                          "fill": "$ink",
+                          "cornerRadius": 9999,
+                          "gap": 7,
+                          "padding": [
+                            8,
+                            18
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "cCTQv",
+                              "name": "Publish Icon",
+                              "width": 15,
+                              "height": 15,
+                              "icon": "rocket",
+                              "library": "lucide",
+                              "fill": "$canvas"
+                            },
+                            {
+                              "type": "text",
+                              "id": "TJgNI",
+                              "name": "Publish Label",
+                              "fill": "$canvas",
+                              "content": "发布新版本",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "txLlm",
+                  "name": "Skill Meta Row",
+                  "gap": 8,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "yqhPY",
+                      "name": "Meta Version",
+                      "fill": "$surface-soft",
+                      "cornerRadius": 9999,
+                      "gap": 5,
+                      "padding": [
+                        5,
+                        10
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "icon",
+                          "id": "isPp1",
+                          "name": "Meta Version Icon",
+                          "width": 12,
+                          "height": 12,
+                          "icon": "tag",
+                          "library": "lucide",
+                          "fill": "$body"
+                        },
+                        {
+                          "type": "text",
+                          "id": "F17zq",
+                          "name": "Meta Version Label",
+                          "fill": "$charcoal",
+                          "content": "版本 v3 · a91f",
+                          "fontFamily": "$font-body",
+                          "fontSize": 11,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "yAkDY",
+                      "name": "Meta Files",
+                      "fill": "$surface-soft",
+                      "cornerRadius": 9999,
+                      "gap": 5,
+                      "padding": [
+                        5,
+                        10
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "icon",
+                          "id": "wy4yN",
+                          "name": "Meta Files Icon",
+                          "width": 12,
+                          "height": 12,
+                          "icon": "folder",
+                          "library": "lucide",
+                          "fill": "$body"
+                        },
+                        {
+                          "type": "text",
+                          "id": "KC0e4",
+                          "name": "Meta Files Label",
+                          "fill": "$charcoal",
+                          "content": "6 个文件",
+                          "fontFamily": "$font-body",
+                          "fontSize": 11,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "OkRcw",
+                      "name": "Meta Bindings",
+                      "fill": "$surface-soft",
+                      "cornerRadius": 9999,
+                      "gap": 5,
+                      "padding": [
+                        5,
+                        10
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "icon",
+                          "id": "oI7aZ",
+                          "name": "Meta Bindings Icon",
+                          "width": 12,
+                          "height": 12,
+                          "icon": "bot",
+                          "library": "lucide",
+                          "fill": "$body"
+                        },
+                        {
+                          "type": "text",
+                          "id": "M8QIqc",
+                          "name": "Meta Bindings Label",
+                          "fill": "$charcoal",
+                          "content": "绑定 2 个 Agent",
+                          "fontFamily": "$font-body",
+                          "fontSize": 11,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "Dpqrh",
+                      "name": "Meta Updated",
+                      "fill": "$surface-soft",
+                      "cornerRadius": 9999,
+                      "gap": 5,
+                      "padding": [
+                        5,
+                        10
+                      ],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "icon",
+                          "id": "rVbux",
+                          "name": "Meta Updated Icon",
+                          "width": 12,
+                          "height": 12,
+                          "icon": "calendar",
+                          "library": "lucide",
+                          "fill": "$body"
+                        },
+                        {
+                          "type": "text",
+                          "id": "cjQGI",
+                          "name": "Meta Updated Label",
+                          "fill": "$charcoal",
+                          "content": "更新于 10月28日",
+                          "fontFamily": "$font-body",
+                          "fontSize": 11,
+                          "fontWeight": "500"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "P2wip",
+                  "name": "File Workspace",
+                  "width": "fill_container",
+                  "gap": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "aLqEY",
+                      "name": "File Panel",
+                      "width": 300,
+                      "height": 540,
+                      "fill": "$canvas",
+                      "cornerRadius": 12,
+                      "stroke": "$hairline",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "gap": 10,
+                      "padding": 16,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "m6PY7",
+                          "name": "File Panel Header",
+                          "width": "fill_container",
+                          "justifyContent": "space_between",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "v0yG4C",
+                              "name": "File Panel Title",
+                              "fill": "$ink",
+                              "content": "文件",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Hodk2",
+                              "name": "Add File Button",
+                              "width": 28,
+                              "height": 28,
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "justifyContent": "center",
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "nPys5",
+                                  "name": "Add File Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "plus",
+                                  "library": "lucide",
+                                  "fill": "$ink"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "fVjBo",
+                          "name": "File Search",
+                          "width": "fill_container",
+                          "height": 32,
+                          "fill": "$surface-soft",
+                          "cornerRadius": 9999,
+                          "gap": 7,
+                          "padding": [
+                            0,
+                            10
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "nEPfW",
+                              "name": "File Search Icon",
+                              "width": 14,
+                              "height": 14,
+                              "icon": "search",
+                              "library": "lucide",
+                              "fill": "$mute"
+                            },
+                            {
+                              "type": "text",
+                              "id": "j2jvvl",
+                              "name": "File Search Placeholder",
+                              "fill": "$mute",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "搜索文件…",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "D0OjKM",
+                          "name": "File Tree",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "gap": 4,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "VVyga",
+                              "name": "File Row SKILL.md",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "$surface-soft",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "IsWpV",
+                                  "name": "SKILL.md Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "file-text",
+                                  "library": "lucide",
+                                  "fill": "$ink"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "OOrbR",
+                                  "name": "SKILL.md Name",
+                                  "fill": "$ink",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "SKILL.md",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "lnOlL",
+                                  "name": "SKILL.md Size",
+                                  "fill": "$mute",
+                                  "content": "4.2 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "J3bCNz",
+                              "name": "File Row references",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "D88ILa",
+                                  "name": "references Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "folder",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "p0lUT",
+                                  "name": "references Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "references",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "vdBTO",
+                                  "name": "references Size",
+                                  "fill": "$mute",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "ktvXd",
+                              "name": "File Row pdf-layout.md",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8,
+                                0,
+                                26
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "geuNb",
+                                  "name": "pdf-layout.md Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "file-text",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "LUTNZ",
+                                  "name": "pdf-layout.md Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "pdf-layout.md",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "q9mtM",
+                                  "name": "pdf-layout.md Size",
+                                  "fill": "$mute",
+                                  "content": "2.1 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "vLZg3",
+                              "name": "File Row examples.md",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8,
+                                0,
+                                26
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "bCIbF",
+                                  "name": "examples.md Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "file-text",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "yJ9Q1",
+                                  "name": "examples.md Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "examples.md",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "Stx3z",
+                                  "name": "examples.md Size",
+                                  "fill": "$mute",
+                                  "content": "1.4 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "fU30X",
+                              "name": "File Row scripts",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "RYwBO",
+                                  "name": "scripts Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "folder",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "HL0zo",
+                                  "name": "scripts Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "scripts",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "o8lxP",
+                                  "name": "scripts Size",
+                                  "fill": "$mute",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Z58ur",
+                              "name": "File Row extract.py",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8,
+                                0,
+                                26
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "Fchmg",
+                                  "name": "extract.py Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "file-code",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "TGdG3",
+                                  "name": "extract.py Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "extract.py",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "DrYJk",
+                                  "name": "extract.py Size",
+                                  "fill": "$mute",
+                                  "content": "3.8 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "tt55R",
+                              "name": "File Row render.py",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8,
+                                0,
+                                26
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "vYRSj",
+                                  "name": "render.py Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "file-code",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "M8U5tZ",
+                                  "name": "render.py Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "render.py",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "Zc7J5",
+                                  "name": "render.py Size",
+                                  "fill": "$mute",
+                                  "content": "2.6 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "IFoEU",
+                              "name": "File Row assets",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "SQlx7",
+                                  "name": "assets Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "folder",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "EHheu",
+                                  "name": "assets Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "assets",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "Lg2f3",
+                                  "name": "assets Size",
+                                  "fill": "$mute",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "UkU2O",
+                              "name": "File Row template.json",
+                              "width": "fill_container",
+                              "height": 32,
+                              "fill": "#FFFFFF00",
+                              "cornerRadius": 8,
+                              "gap": 7,
+                              "padding": [
+                                0,
+                                8,
+                                0,
+                                26
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "u0MvsW",
+                                  "name": "template.json Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "braces",
+                                  "library": "lucide",
+                                  "fill": "$body"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "oRzzq",
+                                  "name": "template.json Name",
+                                  "fill": "$charcoal",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "template.json",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "X4MWPO",
+                                  "name": "template.json Size",
+                                  "fill": "$mute",
+                                  "content": "0.8 KB",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "rectangle",
+                          "id": "IuBoN",
+                          "name": "File Panel Divider",
+                          "fill": "$hairline",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "type": "text",
+                          "id": "scJMC",
+                          "name": "Storage Note",
+                          "fill": "$mute",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "对象存储：skills/pdf-tools/v3/a91f",
+                          "lineHeight": 1.45,
+                          "fontFamily": "$font-mono",
+                          "fontSize": 11,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "w28hX",
+                          "name": "Upload File Button",
+                          "width": "fill_container",
+                          "height": 34,
+                          "fill": "$canvas",
+                          "cornerRadius": 9999,
+                          "stroke": "$hairline-strong",
+                          "strokeWidth": 1,
+                          "gap": 7,
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "H2QVa0",
+                              "name": "Upload File Icon",
+                              "width": 14,
+                              "height": 14,
+                              "icon": "upload",
+                              "library": "lucide",
+                              "fill": "$ink"
+                            },
+                            {
+                              "type": "text",
+                              "id": "EVTHT",
+                              "name": "Upload File Label",
+                              "fill": "$ink",
+                              "content": "上传文件",
+                              "fontFamily": "$font-body",
+                              "fontSize": 13,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "lNS97",
+                      "name": "Editor Panel",
+                      "width": "fill_container",
+                      "height": 540,
+                      "fill": "$canvas",
+                      "cornerRadius": 12,
+                      "stroke": "$hairline",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "ATk3y",
+                          "name": "Editor Toolbar",
+                          "width": "fill_container",
+                          "height": 52,
+                          "stroke": "$hairline",
+                          "strokeWidth": {
+                            "bottom": 1
+                          },
+                          "padding": [
+                            0,
+                            12
+                          ],
+                          "justifyContent": "space_between",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "o48nyj",
+                              "name": "Editor File Title",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "Rfhkg",
+                                  "name": "Editor File Icon",
+                                  "width": 16,
+                                  "height": 16,
+                                  "icon": "file-text",
+                                  "library": "lucide",
+                                  "fill": "$ink"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "GO9Wz",
+                                  "name": "Editor File Name",
+                                  "fill": "$ink",
+                                  "content": "SKILL.md",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 13,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "E4b27u",
+                                  "name": "Unsaved Chip",
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "gap": 5,
+                                  "padding": [
+                                    5,
+                                    10
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "maL9t",
+                                      "name": "Unsaved Chip Icon",
+                                      "width": 12,
+                                      "height": 12,
+                                      "icon": "pencil",
+                                      "library": "lucide",
+                                      "fill": "$body"
+                                    },
+                                    {
+                                      "type": "text",
+                                      "id": "OftFo",
+                                      "name": "Unsaved Chip Label",
+                                      "fill": "$charcoal",
+                                      "content": "有未保存修改",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 11,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "p0Oq8G",
+                              "name": "Editor Actions",
+                              "gap": 8,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "ks6m0",
+                                  "name": "Preview Edit Segment",
+                                  "fill": "$surface-soft",
+                                  "cornerRadius": 9999,
+                                  "gap": 2,
+                                  "padding": 2,
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "frame",
+                                      "id": "Y8Ob05",
+                                      "name": "Preview Mode",
+                                      "height": 28,
+                                      "cornerRadius": 9999,
+                                      "padding": [
+                                        0,
+                                        12
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "FFjOq",
+                                          "name": "Preview Mode Label",
+                                          "fill": "$body",
+                                          "content": "预览",
+                                          "fontFamily": "$font-body",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "p1Cwn",
+                                      "name": "Edit Mode",
+                                      "height": 28,
+                                      "fill": "$ink",
+                                      "cornerRadius": 9999,
+                                      "padding": [
+                                        0,
+                                        12
+                                      ],
+                                      "alignItems": "center",
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "AuJEv",
+                                          "name": "Edit Mode Label",
+                                          "fill": "$canvas",
+                                          "content": "编辑",
+                                          "fontFamily": "$font-body",
+                                          "fontSize": 12,
+                                          "fontWeight": "500"
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "cZNQ9",
+                                  "name": "Save Draft Button",
+                                  "height": 32,
+                                  "fill": "$canvas",
+                                  "cornerRadius": 9999,
+                                  "stroke": "$hairline-strong",
+                                  "strokeWidth": 1,
+                                  "padding": [
+                                    0,
+                                    14
+                                  ],
+                                  "alignItems": "center",
+                                  "children": [
+                                    {
+                                      "type": "text",
+                                      "id": "ShTFD",
+                                      "name": "Save Draft Label",
+                                      "fill": "$ink",
+                                      "content": "保存草稿",
+                                      "fontFamily": "$font-body",
+                                      "fontSize": 12,
+                                      "fontWeight": "500"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "U4l3eG",
+                          "name": "Code Editor",
+                          "width": "fill_container",
+                          "height": 430,
+                          "gap": 14,
+                          "padding": 16,
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "TAzs7",
+                              "name": "Line Numbers",
+                              "fill": "$mute",
+                              "textGrowth": "fixed-width",
+                              "width": 24,
+                              "content": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18",
+                              "lineHeight": 1.55,
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "l7Voi",
+                              "name": "Skill Markdown Editor",
+                              "fill": "$ink",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "---\nname: pdf-tools\ndescription: 读取、解析 PDF，并引用文档内容回答问题\n---\n\n# PDF Tools\n\n## 工作流程\n\n1. 先识别文档页数、目录与文本层质量。\n2. 按页提取文本；扫描页使用 OCR 后再解析。\n3. 回答时引用文件名与页码，不编造缺失内容。\n\n## 资源\n\n- 布局说明：references/pdf-layout.md\n- 提取脚本：scripts/extract.py",
+                              "lineHeight": 1.55,
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "ylxL6",
+                          "name": "Validation Strip",
+                          "width": "fill_container",
+                          "fill": "$surface-soft",
+                          "gap": 8,
+                          "padding": [
+                            10,
+                            14
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "icon",
+                              "id": "HgnC7",
+                              "name": "Validation Icon",
+                              "width": 15,
+                              "height": 15,
+                              "icon": "check",
+                              "library": "lucide",
+                              "fill": "$success"
+                            },
+                            {
+                              "type": "text",
+                              "id": "LLiyX",
+                              "name": "Validation Text",
+                              "fill": "$charcoal",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "校验通过：name 合法 · description 已填写 · SKILL.md 与引用文件完整",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "fAjxX",
+                  "name": "Publish And Binding Row",
+                  "width": "fill_container",
+                  "gap": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "ZB92M",
+                      "name": "Publish Version Panel",
+                      "width": 660,
+                      "fill": "$canvas",
+                      "cornerRadius": 12,
+                      "stroke": "$hairline",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "gap": 12,
+                      "padding": 16,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "RoYhb",
+                          "name": "Publish Panel Header",
+                          "width": "fill_container",
+                          "justifyContent": "space_between",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "O0OPYM",
+                              "name": "Publish Panel Title",
+                              "fill": "$ink",
+                              "content": "发布与版本",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "text",
+                              "id": "wzcRd",
+                              "name": "View Versions Label",
+                              "fill": "$body",
+                              "content": "版本历史",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "pDECv",
+                          "name": "Publish Draft Box",
+                          "width": "fill_container",
+                          "fill": "$surface-soft",
+                          "cornerRadius": 12,
+                          "gap": 12,
+                          "padding": 12,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "XERRs",
+                              "name": "Publish Draft Text",
+                              "width": "fill_container",
+                              "layout": "vertical",
+                              "gap": 2,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "p0nerJ",
+                                  "name": "Publish Draft Title",
+                                  "fill": "$ink",
+                                  "content": "发布当前草稿为 v4",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "Kt6xH",
+                                  "name": "Publish Draft Desc",
+                                  "fill": "$body",
+                                  "textGrowth": "fixed-width",
+                                  "width": "fill_container",
+                                  "content": "发布后生成不可变版本；已绑定 Agent 不会自动升级。",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 12,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "c25mDc",
+                              "name": "Publish V4 Button",
+                              "height": 34,
+                              "fill": "$ink",
+                              "cornerRadius": 9999,
+                              "gap": 6,
+                              "padding": [
+                                0,
+                                16
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "iEoMM",
+                                  "name": "Publish V4 Icon",
+                                  "width": 14,
+                                  "height": 14,
+                                  "icon": "rocket",
+                                  "library": "lucide",
+                                  "fill": "$canvas"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "XAvic",
+                                  "name": "Publish V4 Label",
+                                  "fill": "$canvas",
+                                  "content": "发布 v4",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "sSkFd",
+                          "name": "Version Row v4",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "tKKpp",
+                              "name": "v4 Label",
+                              "fill": "$ink",
+                              "textGrowth": "fixed-width",
+                              "width": 34,
+                              "content": "v4",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "T0O50g",
+                              "name": "v4 Status Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "C8XYV",
+                                  "name": "v4 Status",
+                                  "fill": "$charcoal",
+                                  "content": "草稿",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "y3sEL",
+                              "name": "v4 Meta",
+                              "fill": "$body",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "基于 v3 · 2 个文件已修改",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "FuhbA",
+                              "name": "v4 Bindings",
+                              "fill": "$mute",
+                              "content": "未发布",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Uhu9F",
+                          "name": "Version Row v3",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "KBbMv",
+                              "name": "v3 Label",
+                              "fill": "$ink",
+                              "textGrowth": "fixed-width",
+                              "width": 34,
+                              "content": "v3",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "gRRpV",
+                              "name": "v3 Status Chip",
+                              "fill": "$ink",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "TfK2Q",
+                                  "name": "v3 Status",
+                                  "fill": "$canvas",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "FQoLy",
+                              "name": "v3 Meta",
+                              "fill": "$body",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "a91f · 10月28日发布",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "c0NZxG",
+                              "name": "v3 Bindings",
+                              "fill": "$mute",
+                              "content": "2 个 Agent",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Lpf20",
+                          "name": "Version Row v2",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "of9Fj",
+                              "name": "v2 Label",
+                              "fill": "$ink",
+                              "textGrowth": "fixed-width",
+                              "width": 34,
+                              "content": "v2",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Tw6x5",
+                              "name": "v2 Status Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "TKb6V",
+                                  "name": "v2 Status",
+                                  "fill": "$charcoal",
+                                  "content": "Ready",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "ZVzlV",
+                              "name": "v2 Meta",
+                              "fill": "$body",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "51bd · 10月21日发布",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "wMXYz",
+                              "name": "v2 Bindings",
+                              "fill": "$mute",
+                              "content": "0 个 Agent",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "ZebNW",
+                      "name": "Bound Agents Panel",
+                      "width": "fill_container",
+                      "fill": "$canvas",
+                      "cornerRadius": 12,
+                      "stroke": "$hairline",
+                      "strokeWidth": 1,
+                      "layout": "vertical",
+                      "gap": 12,
+                      "padding": 16,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "FeGDl",
+                          "name": "Bound Agents Header",
+                          "width": "fill_container",
+                          "justifyContent": "space_between",
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "TcFAf",
+                              "name": "Bound Agents Title",
+                              "fill": "$ink",
+                              "content": "绑定 Agents",
+                              "fontFamily": "$font-body",
+                              "fontSize": 14,
+                              "fontWeight": "600"
+                            },
+                            {
+                              "type": "text",
+                              "id": "ixPGF",
+                              "name": "Manage Bindings Label",
+                              "fill": "$body",
+                              "content": "管理绑定",
+                              "fontFamily": "$font-body",
+                              "fontSize": 12,
+                              "fontWeight": "500"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "L1clc",
+                          "name": "Bound Agent 通用助手",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "tm5cP",
+                              "name": "通用助手 Avatar",
+                              "width": 30,
+                              "height": 30,
+                              "fill": "$ink",
+                              "cornerRadius": 9999,
+                              "justifyContent": "center",
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "cZ626",
+                                  "name": "通用助手 Avatar Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "bot",
+                                  "library": "lucide",
+                                  "fill": "$canvas"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "CA3cd",
+                              "name": "通用助手 Text",
+                              "width": "fill_container",
+                              "layout": "vertical",
+                              "gap": 1,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "Tq41F",
+                                  "name": "通用助手 Name",
+                                  "fill": "$ink",
+                                  "content": "通用助手",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "ZQUSh",
+                                  "name": "通用助手 Version",
+                                  "fill": "$body",
+                                  "content": "当前使用 v3",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "fyVKk",
+                              "name": "通用助手 Note Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "ApcQq",
+                                  "name": "通用助手 Note",
+                                  "fill": "$ink",
+                                  "content": "已是最新",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "io1sF",
+                          "name": "Bound Agent 数据分析助手",
+                          "width": "fill_container",
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "dU9D3",
+                              "name": "数据分析助手 Avatar",
+                              "width": 30,
+                              "height": 30,
+                              "fill": "$ink",
+                              "cornerRadius": 9999,
+                              "justifyContent": "center",
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "icon",
+                                  "id": "u8iumM",
+                                  "name": "数据分析助手 Avatar Icon",
+                                  "width": 15,
+                                  "height": 15,
+                                  "icon": "bot",
+                                  "library": "lucide",
+                                  "fill": "$canvas"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "g10kB",
+                              "name": "数据分析助手 Text",
+                              "width": "fill_container",
+                              "layout": "vertical",
+                              "gap": 1,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "aW1Jc",
+                                  "name": "数据分析助手 Name",
+                                  "fill": "$ink",
+                                  "content": "数据分析助手",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 13,
+                                  "fontWeight": "600"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "bJsOE",
+                                  "name": "数据分析助手 Version",
+                                  "fill": "$body",
+                                  "content": "当前使用 v2",
+                                  "fontFamily": "$font-mono",
+                                  "fontSize": 11,
+                                  "fontWeight": "normal"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "VSiwI",
+                              "name": "数据分析助手 Note Chip",
+                              "fill": "$surface-soft",
+                              "cornerRadius": 9999,
+                              "padding": [
+                                4,
+                                8
+                              ],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "qtttC",
+                                  "name": "数据分析助手 Note",
+                                  "fill": "$body",
+                                  "content": "可升级 v3",
+                                  "fontFamily": "$font-body",
+                                  "fontSize": 11,
+                                  "fontWeight": "500"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "rectangle",
+                          "id": "pvfKi",
+                          "name": "Bound Agents Divider",
+                          "fill": "$hairline",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "type": "text",
+                          "id": "pXKOc",
+                          "name": "Binding Publish Note",
+                          "fill": "$mute",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container",
+                          "content": "发布 v4 后，上面 Agent 仍停留在各自绑定版本；需要在 Agent 详情页单独升级。",
+                          "lineHeight": 1.45,
+                          "fontFamily": "$font-body",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
             }
           ]
         }
