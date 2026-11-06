@@ -10,8 +10,23 @@
 import asyncio
 import posixpath
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+
+
+@dataclass
+class BackgroundHandle:
+    """后台进程句柄:ref 是后端私有引用(本地 subprocess / OpenSandbox execution id),不外泄 SDK 类型。"""
+
+    id: str
+    ref: object = None
+
+
+@dataclass
+class EndpointInfo:
+    url: str
+    headers: dict = field(default_factory=dict)
 
 
 class WorkspaceBackend(Protocol):
@@ -24,6 +39,11 @@ class WorkspaceBackend(Protocol):
     async def list_files(self, path: str) -> list[str]: ...
     async def exists(self, path: str) -> bool: ...
     async def run(self, command: str, timeout_seconds: float) -> tuple[int | None, str]: ...
+    async def start_background(self, command: str) -> BackgroundHandle: ...
+    async def background_status(self, handle: BackgroundHandle) -> dict: ...
+    async def background_output_tail(self, handle: BackgroundHandle) -> str: ...
+    async def interrupt_background(self, handle: BackgroundHandle) -> None: ...
+    async def endpoint(self, port: int) -> EndpointInfo: ...
 
 
 class SandboxWorkspace:
@@ -99,6 +119,22 @@ class SandboxWorkspace:
     async def run(self, command: str, timeout_seconds: float = 30) -> tuple[int | None, str]:
         return await self._backend.run(command, timeout_seconds)
 
+    # --- 后台进程与端口连通(codemode 桥用) ---
+    async def start_background(self, command: str) -> BackgroundHandle:
+        return await self._backend.start_background(command)
+
+    async def background_status(self, handle: BackgroundHandle) -> dict:
+        return await self._backend.background_status(handle)
+
+    async def background_output_tail(self, handle: BackgroundHandle, limit: int = 4000) -> str:
+        return await self._backend.background_output_tail(handle, limit)
+
+    async def interrupt_background(self, handle: BackgroundHandle) -> None:
+        await self._backend.interrupt_background(handle)
+
+    async def endpoint(self, port: int) -> EndpointInfo:
+        return await self._backend.endpoint(port)
+
 
 class LocalWorkspaceBackend:
     """本地目录后端:把 workspace 根映射到宿主机一个目录(仅测试/模拟挂载)。"""
@@ -107,6 +143,8 @@ class LocalWorkspaceBackend:
         self._root = Path(root)
         self._ws_root = workspace_root.rstrip("/") or "/"
         self._root.mkdir(parents=True, exist_ok=True)
+        self._bg: dict[str, dict] = {}
+        self._bg_seq = 0
 
     def _map(self, logical: str) -> Path:
         rel = logical[len(self._ws_root):].lstrip("/") if logical.startswith(self._ws_root) else logical.lstrip("/")
@@ -177,6 +215,44 @@ class LocalWorkspaceBackend:
             text = out.decode("utf-8", errors="replace")
             return proc.returncode, text + f"\n[command timed out after {timeout_seconds}s and was killed]"
 
+    async def start_background(self, command: str) -> BackgroundHandle:
+        proc = await asyncio.create_subprocess_shell(
+            command, cwd=str(self._root),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        self._bg_seq += 1
+        entry = {"proc": proc, "chunks": []}
+
+        async def _drain():
+            # 持续读出避免管道写满阻塞子进程;只留尾部供启动失败诊断
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return
+                entry["chunks"].append(chunk)
+                if sum(len(c) for c in entry["chunks"]) > 65536:
+                    entry["chunks"] = entry["chunks"][-8:]
+
+        entry["task"] = asyncio.create_task(_drain())
+        handle = BackgroundHandle(id=f"local-bg-{self._bg_seq}", ref=entry)
+        self._bg[handle.id] = entry
+        return handle
+
+    async def background_status(self, handle: BackgroundHandle) -> dict:
+        proc = handle.ref["proc"]
+        return {"running": proc.returncode is None, "exit_code": proc.returncode}
+
+    async def background_output_tail(self, handle: BackgroundHandle, limit: int = 4000) -> str:
+        return b"".join(handle.ref["chunks"]).decode("utf-8", errors="replace")[-limit:]
+
+    async def interrupt_background(self, handle: BackgroundHandle) -> None:
+        proc = handle.ref["proc"]
+        if proc.returncode is None:
+            proc.kill()
+
+    async def endpoint(self, port: int) -> EndpointInfo:
+        return EndpointInfo(url=f"ws://127.0.0.1:{port}")
+
 
 class OpenSandboxBackend:
     """OpenSandbox execd 后端:SDK 类型只许出现在本适配层(spec §3)。"""
@@ -232,6 +308,37 @@ class OpenSandboxBackend:
             command,
             opts=RunCommandOpts(working_directory=self._ws_root, timeout=timedelta(seconds=timeout_seconds)),
         )
+        return self._execution_result(execution)
+
+    async def start_background(self, command: str) -> BackgroundHandle:
+        from opensandbox.models.execd import RunCommandOpts
+        execution = await self._sandbox.commands.run(
+            command,
+            opts=RunCommandOpts(background=True, working_directory=self._ws_root),
+        )
+        if not execution.id:
+            raise RuntimeError("opensandbox background run returned no execution id")
+        return BackgroundHandle(id=execution.id, ref=execution.id)
+
+    async def background_status(self, handle: BackgroundHandle) -> dict:
+        status = await self._sandbox.commands.get_command_status(handle.ref)
+        return {"running": bool(status.running), "exit_code": status.exit_code}
+
+    async def background_output_tail(self, handle: BackgroundHandle, limit: int = 4000) -> str:
+        logs = await self._sandbox.commands.get_background_command_logs(handle.ref)
+        return (logs.content or "")[-limit:]
+
+    async def interrupt_background(self, handle: BackgroundHandle) -> None:
+        await self._sandbox.commands.interrupt(handle.ref)
+
+    async def endpoint(self, port: int) -> EndpointInfo:
+        ep = await self._sandbox.get_endpoint(port)
+        raw = ep.endpoint
+        url = raw if raw.startswith(("ws://", "wss://")) else f"ws://{raw.lstrip('/')}"
+        return EndpointInfo(url=url, headers=dict(ep.headers or {}))
+
+    @staticmethod
+    def _execution_result(execution) -> tuple[int | None, str]:
         stdout = "".join(m.text for m in execution.logs.stdout)
         stderr = "".join(m.text for m in execution.logs.stderr)
         output = stdout + stderr

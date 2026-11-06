@@ -16,6 +16,7 @@ dependencies = [
     "qiniu>=7.18.0",
     "redis>=5",
     "sqlalchemy[asyncio]>=2.0",
+    "websockets>=17.0",
 ]
 
 [project.scripts]

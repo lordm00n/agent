@@ -33,6 +33,15 @@ def make_bash_tool(workspace: SandboxWorkspace, timeout: float = DEFAULT_TIMEOUT
             },
             "required": ["command"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "exit_code": {"type": ["integer", "null"]},
+                "output": {"type": "string"},
+                "truncated": {"type": "boolean"},
+            },
+            "required": ["exit_code", "output", "truncated"],
+        },
         fn=fn,
         execution_mode="sequential",  # 任意副作用
     )

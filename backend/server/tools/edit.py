@@ -37,6 +37,11 @@ def make_edit_tool(workspace: SandboxWorkspace) -> Tool:
             },
             "required": ["path", "old_text", "new_text"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "applied": {"type": "boolean"}},
+            "required": ["path", "applied"],
+        },
         fn=fn,
         execution_mode="sequential",  # 读-改-写非原子
     )

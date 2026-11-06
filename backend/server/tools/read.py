@@ -35,6 +35,15 @@ def make_read_tool(workspace: SandboxWorkspace, max_lines: int = DEFAULT_MAX_LIN
             },
             "required": ["path"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "truncated": {"type": "boolean"},
+            },
+            "required": ["path", "content", "truncated"],
+        },
         fn=fn,
         execution_mode="parallel",  # 纯读取,无副作用
     )

@@ -21,6 +21,8 @@ class Tool:
     fn: Callable[[dict], Any]
     # 默认 sequential(保守):新工具忘声明时自动走串行安全路径
     execution_mode: ExecutionMode = "sequential"
+    # 仅供 codemode 生成 Python 返回类型声明,不进 LLM schemas、不做运行时校验
+    output_schema: dict | None = None
 
 
 @dataclass(frozen=True)

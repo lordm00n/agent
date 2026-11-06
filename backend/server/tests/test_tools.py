@@ -27,9 +27,9 @@ def test_registry_schemas_match_openai_format(tmp_path):
     assert fn["name"] == "get_current_time"
     assert "description" in fn
     assert fn["parameters"]["type"] == "object"
-    # 验收标准:全部内置工具注册(5 个文件/系统工具 + skill)
+    # 验收标准:全部内置工具注册(5 个文件/系统工具 + skill + codemode)
     assert {s["function"]["name"] for s in schemas} == {
-        "get_current_time", "read", "bash", "edit", "write", "skill"
+        "get_current_time", "read", "bash", "edit", "write", "skill", "codemode"
     }
 
 
@@ -109,10 +109,11 @@ def test_execution_mode_defaults_to_sequential():
 
 
 # 内置工具的并发声明:只读工具(read/skill/get_current_time)可并发,
+# codemode 为 parallel(否则 dispatcher 串行锁被脚本全程占用导致嵌套自锁),
 # 有副作用的(write/edit/bash)必须串行;未知工具名查不到返回 None
 def test_builtin_execution_modes(tmp_path):
     reg = default_registry(str(tmp_path))
-    for name in ("read", "skill", "get_current_time"):
+    for name in ("read", "skill", "get_current_time", "codemode"):
         assert reg.execution_mode(name) == "parallel", name
     for name in ("write", "edit", "bash"):
         assert reg.execution_mode(name) == "sequential", name

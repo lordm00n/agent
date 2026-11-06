@@ -25,6 +25,11 @@ def make_write_tool(workspace: SandboxWorkspace) -> Tool:
             },
             "required": ["path", "content"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "bytes_written": {"type": "integer"}},
+            "required": ["path", "bytes_written"],
+        },
         fn=fn,
         execution_mode="sequential",  # 写文件有副作用
     )

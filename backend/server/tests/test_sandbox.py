@@ -71,6 +71,71 @@ async def test_local_manager_isolates_sessions(tmp_path):
     assert await a2.workspace.read_text("note.txt") == "for-a"
 
 
+# 本地后台进程:start→status→interrupt/自然结束,输出尾与 endpoint 可取(codemode 桥依赖)
+async def test_local_background_process_lifecycle(tmp_path):
+    import asyncio as _asyncio
+
+    ws = _ws(tmp_path)
+    handle = await ws.start_background("python3 -c 'import time; print(4242, flush=True); time.sleep(30)'")
+    try:
+        assert (await ws.background_status(handle))["running"] is True
+        assert (await ws.endpoint(4321)).url == "ws://127.0.0.1:4321"
+        for _ in range(100):  # 等子进程真正打印出来再中断,避免杀在解释器启动前
+            if "4242" in await ws.background_output_tail(handle):
+                break
+            await _asyncio.sleep(0.05)
+    finally:
+        await ws.interrupt_background(handle)
+        for _ in range(50):
+            if not (await ws.background_status(handle))["running"]:
+                break
+            await _asyncio.sleep(0.05)
+    assert (await ws.background_status(handle))["running"] is False
+    assert "4242" in await ws.background_output_tail(handle)
+
+
+# OpenSandbox 后台适配:background run/status/logs/interrupt/endpoint 映射到 SDK
+async def test_opensandbox_background_maps_sdk(tmp_path):
+    calls = {}
+
+    class FakeCommands:
+        async def run(self, command, opts=None):
+            calls["background"] = opts.background
+            class Exec:
+                id = "exec-1"
+            return Exec()
+        async def get_command_status(self, exec_id):
+            class St:
+                running = False
+                exit_code = 0
+            return St()
+        async def get_background_command_logs(self, exec_id, cursor=None):
+            class Logs:
+                content = "runner log line"
+            return Logs()
+        async def interrupt(self, exec_id):
+            calls["interrupted"] = exec_id
+
+    class FakeSandbox:
+        files = None
+        commands = FakeCommands()
+        async def get_endpoint(self, port):
+            class Ep:
+                endpoint = "sandbox.internal:9999"
+                headers = {"X-Route": "r1"}
+            return Ep()
+
+    ws = SandboxWorkspace(OpenSandboxBackend(FakeSandbox()))
+    handle = await ws.start_background("python3 runner.py")
+    assert calls["background"] is True
+    assert await ws.background_status(handle) == {"running": False, "exit_code": 0}
+    assert "runner log" in await ws.background_output_tail(handle)
+    ep = await ws.endpoint(9999)
+    assert ep.url == "ws://sandbox.internal:9999" and ep.headers == {"X-Route": "r1"}
+    await ws.interrupt_background(handle)
+    assert calls["interrupted"] == "exec-1"
+
+
 # OpenSandbox 适配:fake SDK 的 files/commands 被正确映射,exit_code 与合并输出透传
 async def test_opensandbox_backend_maps_sdk(tmp_path):
     class FakeFiles:

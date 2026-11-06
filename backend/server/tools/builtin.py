@@ -7,6 +7,7 @@ from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
 from server.skills.loader import SkillCatalog
 
 from .bash import make_bash_tool
+from .codemode.tool import make_codemode_tool
 from .dispatcher import ExecutionContext, ToolDispatcher
 from .edit import make_edit_tool
 from .read import make_read_tool
@@ -32,6 +33,7 @@ def build_registry(workspace: SandboxWorkspace, catalog: SkillCatalog | None = N
             parameters={"type": "object", "properties": {}, "required": []},
             fn=_get_current_time,
             execution_mode="parallel",
+            output_schema={"type": "string"},
         )
     )
     reg.register(make_read_tool(workspace))
@@ -39,6 +41,8 @@ def build_registry(workspace: SandboxWorkspace, catalog: SkillCatalog | None = N
     reg.register(make_edit_tool(workspace))
     reg.register(make_write_tool(workspace))
     reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
+    # codemode 最后注册:快照含其余全部工具(不含自身,防递归),嵌套调用走同一 dispatcher
+    reg.register(make_codemode_tool(workspace, dispatcher, list(dispatcher.tools.values())))
     return reg
 
 

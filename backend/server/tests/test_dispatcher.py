@@ -54,6 +54,14 @@ async def test_sequential_tools_serialized():
     assert max_active == 1
 
 
+# output_schema 只供 codemode 声明生成,不泄漏进 LLM 直接 schemas
+def test_output_schema_not_in_llm_schemas():
+    d = ToolDispatcher()
+    d.register(Tool(name="echo", description="e", parameters={"type": "object", "properties": {}, "required": []}, fn=lambda a: 1, output_schema={"type": "integer"}))
+    assert "output_schema" not in d.schemas()[0]["function"]
+    assert d.tools["echo"].output_schema == {"type": "integer"}
+
+
 # registry 薄层:execute 仍输出既有 {result}/{error} JSON 字符串(loop 契约不变)
 async def test_registry_wraps_outcome_as_json():
     reg = ToolRegistry(_echo_dispatcher())

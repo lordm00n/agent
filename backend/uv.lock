@@ -116,6 +116,7 @@ dependencies = [
     { name = "qiniu" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -139,6 +140,7 @@ requires-dist = [
     { name = "qiniu", specifier = ">=7.18.0" },
     { name = "redis", specifier = ">=5" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
+    { name = "websockets", specifier = ">=17.0" },
 ]
 
 [package.metadata.requires-dev]

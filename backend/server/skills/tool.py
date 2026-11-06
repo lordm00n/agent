@@ -54,6 +54,15 @@ def make_skill_tool(workspace: SandboxWorkspace, catalog: SkillCatalog, max_line
             },
             "required": ["name"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+                "skill_root": {"type": "string"},
+                "truncated": {"type": "boolean"},
+            },
+            "required": ["content", "skill_root", "truncated"],
+        },
         fn=fn,
         execution_mode="parallel",  # 只读 skill 文件,不写
     )

@@ -38,7 +38,7 @@ class Settings:
     # 空 = 未配置 OpenSandbox:本地模式(workspace 下模拟挂载);生产在 .env 设域名走真实沙箱
     open_sandbox_domain: str = ""
     open_sandbox_api_key: str = ""
-    sandbox_image: str = "ubuntu:latest"
+    sandbox_image: str = "python:3.13-slim"  # 须带 python3(codemode)且有 bash/find(既有工具)
     sandbox_host_root: str = "/data/opensandbox"
     sandbox_workspace_root: str = "/workspace"
     sandbox_idle_timeout_seconds: int = 1800
@@ -108,7 +108,7 @@ def load_settings() -> Settings:
         compaction_profile=_load_compaction_profile(model),
         open_sandbox_domain=os.environ.get("OPEN_SANDBOX_DOMAIN") or "",
         open_sandbox_api_key=os.environ.get("OPEN_SANDBOX_API_KEY") or "",
-        sandbox_image=os.environ.get("SANDBOX_IMAGE") or "ubuntu:latest",
+        sandbox_image=os.environ.get("SANDBOX_IMAGE") or "python:3.13-slim",
         sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT") or "/data/opensandbox",
         sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT") or "/workspace",
         sandbox_idle_timeout_seconds=int(os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS") or 1800),
