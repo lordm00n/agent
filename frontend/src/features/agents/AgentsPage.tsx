@@ -1,13 +1,13 @@
 /*
 Agents 容器(设计稿 Q6RxXd/gW1kj/w7SfV):列表/新建/编辑三视图由 URL 路由决定
 (/agents · /agents/new · /agents/:id/edit),刷新/直达可恢复。Agent 列表在此拉取,
-页面激活时刷新 —— 与对话页看到同一份最新数据;编辑按 id 从列表里找完整 AgentOut
-(含 system_prompt),无需单查接口。
+页面激活时刷新 —— 与对话页看到同一份最新数据;列表不含 AGENTS.md 正文,
+编辑页按 id 单查详情取正文。
 */
 
 import { useCallback, useEffect, useState } from 'react'
 
-import { fetchAgents } from '@/lib/api'
+import { fetchAgent, fetchAgents } from '@/lib/api'
 import { AGENT_NEW_PATH, AGENTS_PATH, agentEditPath, type Route } from '@/lib/routes'
 import type { Agent } from '@/lib/types'
 import { AgentFormPage } from './AgentFormPage'
@@ -48,9 +48,26 @@ export function AgentsPage({
     if (changed) void refresh()
   }
 
-  // 编辑页按路由 id 从列表解析:未加载完先等,加载完找不到 = 已删除/坏链接
-  const editingAgent =
-    route.page === 'agent-edit' ? agents?.find((a) => a.id === route.id) : undefined
+  // 编辑页按路由 id 单查详情(含 AGENTS.md 正文):未加载完先等,失败 = 已删除/坏链接
+  const [editingAgent, setEditingAgent] = useState<Agent | null>(null)
+  const [editFailed, setEditFailed] = useState(false)
+  useEffect(() => {
+    if (route.page !== 'agent-edit') return
+    let cancelled = false
+    // eslint-disable-next-line react/set-state-in-effect -- 路由切换时先清旧详情再单查,setState 均在 await 前的同步重置,非级联渲染
+    setEditingAgent(null)
+    setEditFailed(false)
+    fetchAgent(route.id)
+      .then((a) => {
+        if (!cancelled) setEditingAgent(a)
+      })
+      .catch(() => {
+        if (!cancelled) setEditFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [route])
 
   return (
     <div className="h-full min-w-0 flex-1 overflow-y-auto rounded-l-2xl bg-card px-12 pt-10">
@@ -65,7 +82,7 @@ export function AgentsPage({
       )}
       {route.page === 'agent-new' && <AgentFormPage onBack={backToList} />}
       {route.page === 'agent-edit' &&
-        (agents === null ? (
+        (!editFailed && editingAgent === null ? (
           <p className="text-sm text-muted-foreground">加载中…</p>
         ) : editingAgent ? (
           <AgentFormPage agent={editingAgent} onBack={backToList} />

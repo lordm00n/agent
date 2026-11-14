@@ -56,11 +56,11 @@ def _settings(tmp_path) -> Settings:
     )
 
 
-async def _app(session_factory, llm, tmp_path, system_prompt=""):
+async def _app(session_factory, llm, tmp_path):
     app = create_app(llm=llm, session_factory=session_factory, settings=_settings(tmp_path))
     user = await auth_bypass(app, session_factory)
     async with session_factory() as s:
-        agent = await agent_store.create_agent(s, name="bot", system_prompt=system_prompt)
+        agent = await agent_store.create_agent(s, name="bot")
     return app, user, agent
 
 
@@ -114,7 +114,7 @@ async def test_start_run_not_found_cases(session_factory, tmp_path):
         resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "q"})
         session_id = resp.headers["x-session-id"]
         async with session_factory() as s:
-            other = await agent_store.create_agent(s, name="other", system_prompt="")
+            other = await agent_store.create_agent(s, name="other")
         mismatched = await client.post(
             f"/api/v1/agents/{other.id}/runs", json={"session_id": session_id, "content": "q2"}
         )

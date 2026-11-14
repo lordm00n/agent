@@ -13,6 +13,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from server.agent import compaction as comp
+from server.agent.agents_md import sync_down as sync_agents_md_down
+from server.agent.agents_md import sync_up as sync_agents_md_up
 from server.agent.context import repair_run_messages, system_message
 from server.agent.events import (
     AgentEvent,
@@ -75,6 +77,10 @@ class RunState:
     summary: str | None = None
     compaction_created_at: object = None
     registry: object = None  # 本 run 的 registry(绑该 session 沙箱 + catalog 快照)
+    agents_md_workspace: object = None  # 本 run 沙箱(AGENTS.md 回写用;None = 不回写)
+    agents_md_agent_id: str = ""
+    agents_md_base_hash: str = ""  # run 开始同步后的本地基线 hash
+    agents_md_remote_hash: str = ""  # run 开始时的 DB 指针(CAS 期望值)
 
 
 class RunManager:
@@ -113,7 +119,7 @@ class RunManager:
                 agent = await agent_store.get_agent(s, agent_id)
                 if agent is None:
                     raise RunNotFound("agent not found")
-                system_prompt = agent.system_prompt
+                agents_md_hash = agent.agents_md_hash
                 history, history_seqs, latest = [], [], None
                 sess_obj = None
                 if session_id is not None:
@@ -142,6 +148,14 @@ class RunManager:
                     async with self._factory() as s:
                         await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
                 catalog = await scan_workspace_catalog(handle.workspace)
+                if agents_md_hash and self._storage is None:
+                    raise RunSetupFailed("object storage is not configured for AGENTS.md")
+                agents_md_text, agents_md_base = await sync_agents_md_down(
+                    handle.workspace, self._storage, self._factory, agent_id
+                )
+                async with self._factory() as s:
+                    refreshed = await agent_store.get_agent(s, agent_id)
+                agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
             except RunSetupFailed:
                 raise
             except Exception as e:
@@ -158,10 +172,8 @@ class RunManager:
                     )
                 rows = await msg_store.list_session_messages(s, out_session_id)
                 current_seq = rows[-1].seq  # 刚落库的首条 user 消息
-            system = system_prompt
-            skills_section = render_skills_section(catalog)
-            if skills_section:
-                system = f"{system}\n\n{skills_section}" if system else skills_section
+            sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
+            system = "\n\n".join(sections)
             prefix = [system_message(system)] if system else []
             messages = prefix + history + [{"role": "user", "content": expanded}]
             seqs = [None] * len(prefix) + history_seqs + [current_seq]
@@ -169,7 +181,11 @@ class RunManager:
                 handle.workspace, catalog,
                 ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
             )
-            state = RunState(run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry)
+            state = RunState(
+                run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
+                agents_md_workspace=handle.workspace, agents_md_agent_id=agent_id,
+                agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
+            )
             if latest is not None:
                 state.boundary_seq = latest.boundary_seq
                 state.summary = latest.summary
@@ -370,6 +386,16 @@ class RunManager:
         async with state.finish_lock:
             if state.finished:
                 return
+            # AGENTS.md 回写必须在翻状态/摘注册表前完成,避免下一 run 在旧回写落定前启动;
+            # sync_up 内部已吞失败留脏待补交,这里兜底保证终局不被回写拖死
+            if state.agents_md_workspace is not None:
+                try:
+                    await sync_agents_md_up(
+                        state.agents_md_workspace, self._storage, self._factory,
+                        state.agents_md_agent_id, state.agents_md_base_hash, state.agents_md_remote_hash,
+                    )
+                except Exception:
+                    logger.exception("agents_md sync_up failed for run %s", state.run_id)
             async with self._factory() as s:
                 won = await store.finish_run(s, state.run_id, status, error=error)
                 if not won:

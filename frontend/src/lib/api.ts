@@ -26,6 +26,13 @@ export async function fetchAgents(): Promise<Agent[]> {
   return res.json()
 }
 
+/** GET /api/v1/agents/{id}:详情含 AGENTS.md 正文(列表不回填正文,编辑页单查)。 */
+export async function fetchAgent(id: string): Promise<Agent> {
+  const res = await authedFetch(`/api/v1/agents/${id}`)
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
 /** 单帧 → 事件;data: 前缀剥离,坏帧/注释行(心跳)返回 null(容错不中断流)。 */
 export function parseSseFrame(frame: string): SseEvent | null {
   const line = frame.split('\n').find((l) => l.startsWith('data: '))
@@ -148,12 +155,12 @@ export async function deleteSession(id: string): Promise<void> {
 /** POST /api/v1/agents 创建 Agent;skills 有绑定才带(随保存一并提交)。 */
 export async function createAgent(
   name: string,
-  systemPrompt: string,
+  agentsMd: string,
   skills: SkillBindingInput[] = [],
 ): Promise<Agent> {
-  const payload: { name: string; system_prompt: string; skills?: SkillBindingInput[] } = {
+  const payload: { name: string; agents_md: string; skills?: SkillBindingInput[] } = {
     name,
-    system_prompt: systemPrompt,
+    agents_md: agentsMd,
   }
   if (skills.length) payload.skills = skills
   const res = await authedFetch('/api/v1/agents', {
@@ -168,7 +175,7 @@ export async function createAgent(
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; system_prompt?: string; skills?: SkillBindingInput[] },
+  fields: { name?: string; agents_md?: string; skills?: SkillBindingInput[] },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',

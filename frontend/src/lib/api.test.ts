@@ -11,6 +11,7 @@ import {
   consumeSseChunk,
   createAgent,
   deleteAgent,
+  fetchAgent,
   deleteSession,
   fetchSessionDetail,
   fetchSessions,
@@ -157,9 +158,9 @@ it('fetches session list/detail and deletes a session', async () => {
   vi.unstubAllGlobals()
 })
 
-// 场景 9:createAgent 应以 {name, system_prompt} POST /api/v1/agents 并返回创建结果
+// 场景 9:createAgent 应以 {name, agents_md} POST /api/v1/agents 并返回创建结果
 it('createAgent posts payload and returns the created agent', async () => {
-  const created = { id: 'agt_x', name: '翻译官', system_prompt: '你负责翻译', is_default: false }
+  const created = { id: 'agt_x', name: '翻译官', agents_md_hash: 'h', agents_md: '你负责翻译', is_default: false }
   const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(created), { status: 201 }))
   vi.stubGlobal('fetch', fetchMock)
 
@@ -169,9 +170,20 @@ it('createAgent posts payload and returns the created agent', async () => {
     '/api/v1/agents',
     expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ name: '翻译官', system_prompt: '你负责翻译' }),
+      body: JSON.stringify({ name: '翻译官', agents_md: '你负责翻译' }),
     }),
   )
+  vi.unstubAllGlobals()
+})
+
+// 场景 9.5:fetchAgent 单查 GET /api/v1/agents/{id},返回带 AGENTS.md 正文的详情
+it('fetchAgent gets a single agent detail', async () => {
+  const detail = { id: 'agt_x', name: '翻译官', agents_md_hash: 'h', agents_md: '# hi', is_default: false }
+  const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(detail), { status: 200 }))
+  vi.stubGlobal('fetch', fetchMock)
+
+  expect(await fetchAgent('agt_x')).toEqual(detail)
+  expect(fetchMock).toHaveBeenCalledWith('/api/v1/agents/agt_x', expect.anything())
   vi.unstubAllGlobals()
 })
 
@@ -191,7 +203,7 @@ it('agent CRUD errors surface backend detail', async () => {
 // 场景 11:updateAgent 用 PATCH 且请求体只含传入字段(后端 exclude_unset 语义)
 it('updateAgent patches only provided fields', async () => {
   const fetchMock = vi.fn().mockResolvedValue(
-    new Response(JSON.stringify({ id: 'a', name: 'n', system_prompt: '', is_default: false }), { status: 200 }),
+    new Response(JSON.stringify({ id: 'a', name: 'n', agents_md_hash: '', is_default: false }), { status: 200 }),
   )
   vi.stubGlobal('fetch', fetchMock)
 

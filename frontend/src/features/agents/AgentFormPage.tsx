@@ -1,5 +1,5 @@
 /*
-新建/编辑 Agent 共用表单(设计稿 gW1kj / w7SfV):名称 + 系统提示词 + 操作区;
+新建/编辑 Agent 共用表单(设计稿 gW1kj / w7SfV):名称 + AGENTS.md + 操作区;
 编辑模式多出 ID 徽标与删除区,删除走确认弹窗(YA7Ci)防误删。
 校验错误就地替换 helper 文案;保存/删除失败显示后端 detail。
 */
@@ -24,7 +24,7 @@ export function AgentFormPage({
 }) {
   const editing = agent !== undefined
   const [name, setName] = useState(agent?.name ?? '')
-  const [prompt, setPrompt] = useState(agent?.system_prompt ?? '')
+  const [agentsMd, setAgentsMd] = useState(agent?.agents_md ?? '')
   const [bindings, setBindings] = useState<SkillBindingInput[]>(
     () => (agent?.skills ?? []).map((s) => ({ skill_id: s.skill_id, version_id: s.version_id })),
   )
@@ -60,22 +60,22 @@ export function AgentFormPage({
         .catch(() => {})
     }
   }
-  const [errors, setErrors] = useState<{ name?: string; prompt?: string }>({})
+  const [errors, setErrors] = useState<{ name?: string; agentsMd?: string }>({})
   const [saving, setSaving] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
   const save = async () => {
-    const errs = validateAgentForm(name, prompt)
+    const errs = validateAgentForm(name, agentsMd)
     setErrors(errs)
-    if (errs.name || errs.prompt) return
+    if (errs.name || errs.agentsMd) return
     setSaving(true)
     setSubmitError(null)
     try {
       if (editing)
-        await updateAgent(agent.id, { name: name.trim(), system_prompt: prompt, skills: bindings })
-      else await createAgent(name.trim(), prompt, bindings)
+        await updateAgent(agent.id, { name: name.trim(), agents_md: agentsMd, skills: bindings })
+      else await createAgent(name.trim(), agentsMd, bindings)
       onBack(true)
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '保存失败')
@@ -114,7 +114,7 @@ export function AgentFormPage({
           {editing ? agent.name : '新建 Agent'}
         </h1>
         <p className="mt-1 text-base text-muted-foreground">
-          {editing ? '修改名称、系统提示词或绑定的 Skills' : '配置名称与系统提示词，创建你的智能体'}
+          {editing ? '修改名称、AGENTS.md 或绑定的 Skills' : '配置名称与 AGENTS.md，创建你的智能体'}
         </p>
       </div>
 
@@ -144,18 +144,18 @@ export function AgentFormPage({
         </div>
 
         <div className="flex flex-col gap-2">
-          <label htmlFor="agent-prompt" className="text-sm font-medium">
-            系统提示词
+          <label htmlFor="agent-agents-md" className="text-sm font-medium">
+            AGENTS.md
           </label>
           <Textarea
-            id="agent-prompt"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="定义这个 Agent 的角色与行为准则，例如：你是一个资深工程师，专注发现代码缺陷与安全隐患…"
-            className="field-sizing-fixed h-40 rounded-xl p-4 text-sm"
+            id="agent-agents-md"
+            value={agentsMd}
+            onChange={(e) => setAgentsMd(e.target.value)}
+            placeholder={'以 Markdown 定义这个 Agent 的角色与项目约定，例如：\n# 角色\n你是一个资深工程师，专注发现代码缺陷与安全隐患…'}
+            className="field-sizing-fixed h-40 rounded-xl p-4 font-mono text-sm"
           />
-          <span className={errors.prompt ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
-            {errors.prompt ?? (editing ? '最多 2000 个字符' : '可选 · 留空则使用默认行为')}
+          <span className={errors.agentsMd ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
+            {errors.agentsMd ?? '可选 · 最多 32000 个字符；运行时注入会话沙箱 /workspace/AGENTS.md，Agent 也可修改并回写'}
           </span>
         </div>
 

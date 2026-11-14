@@ -72,10 +72,10 @@ def _isolate_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
 
 
-async def _setup(session_factory, llm, tmp_path, system_prompt="", registry=None, compaction_profile=None):
+async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None):
     async with session_factory() as s:
         user = await user_store.create_user(s, "runner-user", hash_password("password123"))
-        agent = await agent_store.create_agent(s, name="bot", system_prompt=system_prompt)
+        agent = await agent_store.create_agent(s, name="bot")
     manager = RunManager(
         session_factory=session_factory, llm=llm,
         registry=registry if registry is not None else default_registry("/tmp"), workspace_root=str(tmp_path),
@@ -108,7 +108,7 @@ def test_derive_title_truncates_by_code_point():
 # 基本路径:start_run 建 session+run,订阅拿到带 seq 的事件,done 后增量落库(不含 system 前缀)
 async def test_start_run_completes_and_persists(session_factory, tmp_path):
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
-    user, agent, manager = await _setup(session_factory, llm, tmp_path, system_prompt="you write")
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
     session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="hello world foo")
     events = await _collect(manager.subscribe(run_id, 0))
     assert [(seq, e.type if hasattr(e, "type") else type(e).__name__) for seq, e in events]
@@ -125,7 +125,8 @@ async def test_start_run_completes_and_persists(session_factory, tmp_path):
     async with session_factory() as s:
         sess = await store.get_owned_session(s, user.id, session_id)
     assert sess.title == "hello worl"
-    assert llm.requests[0][0] == {"role": "system", "content": "you write"}
+    # 无 AGENTS.md 且无 skills 时不注入 system 前缀,首条即 user
+    assert llm.requests[0][0] == {"role": "user", "content": "hello world foo"}
 
 
 # 第二轮上下文由后端拼装:只含第一轮 completed 的消息增量 + 新 user

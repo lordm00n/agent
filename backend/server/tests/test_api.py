@@ -33,10 +33,18 @@ def _parse_sse(text) -> list[dict]:
     ]
 
 
-async def _make_agent(session_factory, name="bot", system_prompt=""):
-    """绕过 HTTP 直接用 store 建 agent,runs 测试不依赖 CRUD 路由。"""
+async def _make_agent(session_factory, name="bot", agents_md="", storage=None):
+    """绕过 HTTP 直接用 store 建 agent;给了 agents_md 就发布并写 hash 指针。"""
     async with session_factory() as s:
-        return await store.create_agent(s, name=name, system_prompt=system_prompt)
+        agent = await store.create_agent(s, name=name)
+    if agents_md:
+        from server.agent.agents_md import publish_agents_md
+
+        h = await publish_agents_md(storage, agent.id, agents_md)
+        async with session_factory() as s:
+            await store.update_agent(s, agent.id, agents_md_hash=h)
+        agent.agents_md_hash = h
+    return agent
 
 
 async def _app(session_factory, llm, settings=None, storage=None):
@@ -91,12 +99,15 @@ async def test_run_streams_tool_events(session_factory):
     assert kinds == ["tool_start", "tool_end", "text_delta", "done"]
 
 
-# system_prompt 注入:LLM 收到的历史头部是 system 消息;落库的 run.messages 不含 system
-async def test_run_injects_system_prompt(session_factory, tmp_path, monkeypatch):
+# AGENTS.md 注入:LLM 收到的历史头部是 system 消息;落库的 run.messages 不含 system
+async def test_run_injects_agents_md(session_factory, tmp_path, monkeypatch):
+    from server.storage.local import LocalObjectStorage
+
     monkeypatch.setenv("HOME", str(tmp_path))
-    agent = await _make_agent(session_factory, system_prompt="you write")
+    storage = LocalObjectStorage(tmp_path / "obj")
+    agent = await _make_agent(session_factory, agents_md="you write", storage=storage)
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
-    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path))
+    app = await _app(session_factory, llm, settings=_skills_settings(tmp_path), storage=storage)
     async with _client(app) as client:
         resp = await _run(client, agent.id, "hello")
         detail = (await client.get(f"/api/v1/sessions/{resp.headers['x-session-id']}")).json()
@@ -172,12 +183,12 @@ async def _bind_demo_skill(session_factory, agent_id, storage):
         await s.commit()
 
 
-# skills 段追加到 agent system_prompt 尾部:同一条 system 消息,元数据不进历史
+# skills 段追加到 AGENTS.md 尾部:同一条 system 消息,元数据不进历史
 async def test_run_appends_skills_section(session_factory, tmp_path):
     from server.storage.local import LocalObjectStorage
 
     storage = LocalObjectStorage(tmp_path / "obj")
-    agent = await _make_agent(session_factory, system_prompt="you write")
+    agent = await _make_agent(session_factory, agents_md="you write", storage=storage)
     await _bind_demo_skill(session_factory, agent.id, storage)
     llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
     app = await _app(session_factory, llm, settings=_skills_settings(tmp_path), storage=storage)

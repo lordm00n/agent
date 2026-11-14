@@ -1,6 +1,6 @@
 /*
 Agents 列表视图(设计稿 Q6RxXd):标题区 + 搜索药丸 + 三列表格
-(名称 180 / AGENT ID 170 / 系统提示词),默认 Agent 带「默认」标签;行点击进编辑。
+(名称 180 / AGENT ID 170 / AGENTS.md 已配置标记),默认 Agent 带「默认」标签;行点击进编辑。
 */
 
 import { useState } from 'react'
@@ -70,7 +70,7 @@ export function AgentList({
           <div className="flex bg-muted px-4 py-2.5 text-xs font-semibold text-neutral-600">
             <span className="w-[180px]">名称</span>
             <span className="w-[170px]">AGENT ID</span>
-            <span className="flex-1">系统提示词</span>
+            <span className="flex-1">AGENTS.md</span>
           </div>
           {rows.map((a) => (
             <div
@@ -89,8 +89,12 @@ export function AgentList({
               <span className="w-[170px] truncate font-mono text-[13px] text-muted-foreground">
                 {a.id}
               </span>
-              <span className="flex-1 truncate text-[13px] text-muted-foreground">
-                {a.system_prompt || '—'}
+              <span className="flex-1 text-[13px] text-muted-foreground">
+                {a.agents_md_hash ? (
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">已配置</span>
+                ) : (
+                  '—'
+                )}
               </span>
             </div>
           ))}

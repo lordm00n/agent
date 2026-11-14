@@ -1,6 +1,6 @@
 /*
 Agents 页纯逻辑:列表搜索过滤与表单校验(信任边界:名称必填、长度上限)。
-校验上限对齐设计稿 helper 文案(名称 ≤50、提示词 ≤2000)。
+校验上限对齐 helper 文案(名称 ≤50、AGENTS.md ≤32000)。
 */
 
 import type { Agent } from './types'
@@ -14,15 +14,15 @@ export function filterAgents(agents: Agent[], query: string): Agent[] {
   )
 }
 
-/** 表单校验:名称必填(trim 后非空)且 ≤50 字符,提示词 ≤2000;无错返回空对象。 */
+/** 表单校验:名称必填(trim 后非空)且 ≤50 字符,AGENTS.md ≤32000;无错返回空对象。 */
 export function validateAgentForm(
   name: string,
-  prompt: string,
-): { name?: string; prompt?: string } {
-  const errors: { name?: string; prompt?: string } = {}
+  agentsMd: string,
+): { name?: string; agentsMd?: string } {
+  const errors: { name?: string; agentsMd?: string } = {}
   const trimmed = name.trim()
   if (!trimmed) errors.name = '名称必填'
   else if (trimmed.length > 50) errors.name = '最多 50 个字符'
-  if (prompt.length > 2000) errors.prompt = '最多 2000 个字符'
+  if (agentsMd.length > 32000) errors.agentsMd = '最多 32000 个字符'
   return errors
 }

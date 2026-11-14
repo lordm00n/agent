@@ -190,8 +190,8 @@ it('derives title truncated to 10 code points, null when blank', () => {
 // 场景 11:resolveAgentForNew —— 选「全部」归默认 Agent(无默认取第一条),选具体 Agent 归该 Agent
 it('resolves agent for new conversation by filter', () => {
   const agents = [
-    { id: 'a1', name: 'A', system_prompt: '', is_default: false },
-    { id: 'a2', name: 'B', system_prompt: '', is_default: true },
+    { id: 'a1', name: 'A', agents_md_hash: '', is_default: false },
+    { id: 'a2', name: 'B', agents_md_hash: '', is_default: true },
   ]
   expect(resolveAgentForNew('all', agents)).toBe('a2')
   expect(resolveAgentForNew('a1', agents)).toBe('a1')

@@ -9,11 +9,22 @@ from server.db.models import Agent
 DEFAULT_AGENT_ID = "00000000-0000-0000-0000-000000000001"
 
 
-async def create_agent(session: AsyncSession, name: str, system_prompt: str = "") -> Agent:
-    agent = Agent(id=Agent.new_id(), name=name, system_prompt=system_prompt)
+async def create_agent(session: AsyncSession, name: str, agents_md_hash: str = "", agent_id: str | None = None) -> Agent:
+    agent = Agent(id=agent_id or Agent.new_id(), name=name, agents_md_hash=agents_md_hash)
     session.add(agent)
     await session.commit()
     return agent
+
+
+async def set_agents_md_hash(session: AsyncSession, agent_id: str, expected_hash: str, new_hash: str) -> bool:
+    """CAS 切 AGENTS.md 指针:当前 hash 仍为 expected 才更新;返回是否命中。"""
+    from sqlalchemy import update
+
+    result = await session.execute(
+        update(Agent).where(Agent.id == agent_id, Agent.agents_md_hash == expected_hash).values(agents_md_hash=new_hash)
+    )
+    await session.commit()
+    return result.rowcount == 1
 
 
 async def get_agent(session: AsyncSession, agent_id: str) -> Agent | None:
@@ -50,5 +61,5 @@ async def seed_default(session: AsyncSession) -> None:
     agent = await get_agent(session, DEFAULT_AGENT_ID)
     if agent is not None:
         return
-    session.add(Agent(id=DEFAULT_AGENT_ID, name="Default", system_prompt="", is_default=True))
+    session.add(Agent(id=DEFAULT_AGENT_ID, name="Default", is_default=True))
     await session.commit()
