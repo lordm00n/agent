@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from server.agent.hooks import ContextPosition, HookEvent, HookRegistry
-from server.agent.runner import RunConflict, RunManager, RunNotFound, derive_title
+from server.agent.runner import RunConflict, RunManager, RunNotFound, RunSetupFailed, derive_title
 from server.auth.password import hash_password
 from server.db import agents as agent_store
 from server.db import messages as msg_store
@@ -13,6 +13,7 @@ from server.db import sessions as store
 from server.db import users as user_store
 from server.db import compactions as comp_store
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+from server.sandbox.manager import local_sandbox_manager
 from server.settings import CompactionProfile
 from server.tools.builtin import default_registry
 from server.tools.registry import Tool, ToolRegistry
@@ -46,6 +47,38 @@ class GatedLLM:
         yield Finish(reason="stop")
 
 
+class GatedSandboxManager:
+    """门控假沙箱:arm 后第一次 ensure 卡住(可设为放行后抛错),其余直接委托本地沙箱。"""
+
+    def __init__(self, root):
+        self._inner = local_sandbox_manager(None, root)
+        self.calls: list[str] = []
+        self.first_entered = asyncio.Event()
+        self.release_first = asyncio.Event()
+        self.release_first.set()
+        self._armed = False
+        self._armed_calls = 0
+        self._fail_first = False
+
+    def arm(self, *, fail_first: bool = False):
+        self._armed = True
+        self._armed_calls = 0
+        self._fail_first = fail_first
+        self.first_entered.clear()
+        self.release_first.clear()
+
+    async def ensure(self, session_id, user_id="", agent_id="", provider_sandbox_id=None):
+        self.calls.append(session_id)
+        if self._armed:
+            self._armed_calls += 1
+            if self._armed_calls == 1:
+                self.first_entered.set()
+                await self.release_first.wait()
+                if self._fail_first:
+                    raise RuntimeError("sandbox boom")
+        return await self._inner.ensure(session_id, user_id, agent_id, provider_sandbox_id)
+
+
 class CompactionLLM(FakeLLM):
     """区分摘要调用与正常请求的假模型:摘要命中 summarization system prompt。"""
 
@@ -73,14 +106,14 @@ def _isolate_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
 
 
-async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None):
+async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None, sandbox_manager=None):
     async with session_factory() as s:
         user = await user_store.create_user(s, "runner-user", hash_password("password123"))
         agent = await agent_store.create_agent(s, name="bot")
     manager = RunManager(
         session_factory=session_factory, llm=llm,
         registry=registry if registry is not None else default_registry("/tmp"), workspace_root=str(tmp_path),
-        model="test-model", compaction_profile=compaction_profile, hooks=hooks,
+        model="test-model", compaction_profile=compaction_profile, hooks=hooks, sandbox_manager=sandbox_manager,
     )
     return user, agent, manager
 
@@ -514,3 +547,103 @@ async def test_compaction_summary_length_fails_run_without_checkpoint(session_fa
         assert await comp_store.latest_compaction(s, session_id) is None
         rows = await msg_store.list_session_messages(s, session_id)
     assert len(rows) == 5  # 第三轮 user 已落库,其后不再产生消息
+
+
+# 不同 session 并行启动:第一个卡在 ensure 时,第二个能进入 ensure 并完成启动;放行后两者都成功且 session 不同,锁表清空
+# 执行期用 GatedLLM 错开落库:内存库单连接不支持两个 run 后台并发写,本用例只验证启动期并行
+async def test_start_run_different_sessions_run_in_parallel(session_factory, tmp_path):
+    llm = GatedLLM()
+    gated = GatedSandboxManager(str(tmp_path / "mounts"))
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, sandbox_manager=gated)
+    gated.arm()
+    first = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1"))
+    await asyncio.wait_for(gated.first_entered.wait(), timeout=2)
+    second = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q2"))
+    session2, run2 = await asyncio.wait_for(second, timeout=2)
+    assert not first.done()
+    gated.release_first.set()
+    session1, run1 = await asyncio.wait_for(first, timeout=2)
+    assert session1 != session2
+    assert set(gated.calls) == {session1, session2}
+    assert manager._start_locks == {} and manager._start_lock_refs == {}
+    assert await manager.cancel(user_id=user.id, run_id=run1) == "cancelled"
+    llm.gate.set()
+    await _collect(manager.subscribe(run2, 0))
+    await _wait_status(session_factory, run2)
+
+
+# 同 session 串行启动:第一个卡在 ensure 时第二个不进 ensure;放行后第一个成功、第二个得 RunConflict,ensure 只调用一次,锁表清空
+async def test_start_run_same_session_serializes_on_ensure(session_factory, tmp_path):
+    llm = GatedLLM()
+    gated = GatedSandboxManager(str(tmp_path / "mounts"))
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, sandbox_manager=gated)
+    session_id, run0 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q0")
+    llm.gate.set()
+    await _collect(manager.subscribe(run0, 0))
+    await _wait_status(session_factory, run0)
+    llm.gate.clear()
+    gated.calls.clear()
+    gated.arm()
+    first = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q1"))
+    await asyncio.wait_for(gated.first_entered.wait(), timeout=2)
+    second = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2"))
+    await asyncio.sleep(0.1)
+    assert gated.calls == [session_id] and not second.done()
+    gated.release_first.set()
+    _, run1 = await asyncio.wait_for(first, timeout=2)
+    with pytest.raises(RunConflict):
+        await asyncio.wait_for(second, timeout=2)
+    assert gated.calls == [session_id]
+    assert manager._start_locks == {} and manager._start_lock_refs == {}
+    assert await manager.cancel(user_id=user.id, run_id=run1) == "cancelled"
+
+
+# 同 session 失败接手:第一个 ensure 抛错得 RunSetupFailed,等待中的第二个随后拿到锁完整重试并成功,锁表清空
+async def test_start_run_same_session_waiter_retries_after_setup_failure(session_factory, tmp_path):
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")], [TextDelta("hi"), Finish(reason="stop")]])
+    gated = GatedSandboxManager(str(tmp_path / "mounts"))
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, sandbox_manager=gated)
+    session_id, run0 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q0")
+    await _collect(manager.subscribe(run0, 0))
+    await _wait_status(session_factory, run0)
+    gated.calls.clear()
+    gated.arm(fail_first=True)
+    first = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q1"))
+    await asyncio.wait_for(gated.first_entered.wait(), timeout=2)
+    second = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2"))
+    await asyncio.sleep(0.1)
+    assert gated.calls == [session_id] and not second.done()
+    gated.release_first.set()
+    with pytest.raises(RunSetupFailed):
+        await asyncio.wait_for(first, timeout=2)
+    session2, run2 = await asyncio.wait_for(second, timeout=2)
+    assert session2 == session_id
+    assert gated.calls == [session_id, session_id]
+    await _collect(manager.subscribe(run2, 0))
+    await _wait_status(session_factory, run2)
+    assert manager._start_locks == {} and manager._start_lock_refs == {}
+
+
+# 等锁时被取消:引用归还但不误删仍被持有者占用的锁;持有者完成后锁表清空
+async def test_start_run_waiter_cancelled_releases_lock_ref(session_factory, tmp_path):
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")], [TextDelta("hi"), Finish(reason="stop")]])
+    gated = GatedSandboxManager(str(tmp_path / "mounts"))
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, sandbox_manager=gated)
+    session_id, run0 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q0")
+    await _collect(manager.subscribe(run0, 0))
+    await _wait_status(session_factory, run0)
+    gated.calls.clear()
+    gated.arm()
+    first = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q1"))
+    await asyncio.wait_for(gated.first_entered.wait(), timeout=2)
+    second = asyncio.create_task(manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2"))
+    await asyncio.sleep(0.1)
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert manager._start_lock_refs == {session_id: 1} and session_id in manager._start_locks
+    gated.release_first.set()
+    _, run1 = await asyncio.wait_for(first, timeout=2)
+    await _collect(manager.subscribe(run1, 0))
+    await _wait_status(session_factory, run1)
+    assert manager._start_locks == {} and manager._start_lock_refs == {}

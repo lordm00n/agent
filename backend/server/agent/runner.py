@@ -110,7 +110,27 @@ class RunManager:
             self._sandbox_manager = local_sandbox_manager(settings, _os.path.join(workspace_root, ".sandbox-sessions"))
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
-        self._lock = asyncio.Lock()
+        self._start_locks: dict[str, asyncio.Lock] = {}
+        self._start_lock_refs: dict[str, int] = {}
+
+    # 取锁/还引用均无 await,事件循环内天然原子;等待者先计数,保证有人持有或等待时锁不被删表
+    def _retain_start_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._start_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._start_locks[session_id] = lock
+            self._start_lock_refs[session_id] = 0
+        self._start_lock_refs[session_id] += 1
+        return lock
+
+    def _release_start_lock(self, session_id: str, lock: asyncio.Lock) -> None:
+        refs = self._start_lock_refs[session_id] - 1
+        if refs > 0:
+            self._start_lock_refs[session_id] = refs
+            return
+        del self._start_lock_refs[session_id]
+        if self._start_locks.get(session_id) is lock:
+            del self._start_locks[session_id]
 
     async def start_run(self, user_id: str, agent_id: str, session_id: str | None, content: str):
         """校验归属/串行 → ensure 沙箱 → 同步 skills → 扫描/展开 → 建 run → 后台 task。
@@ -118,96 +138,106 @@ class RunManager:
         沙箱或同步失败抛 RunSetupFailed:此时不建 session/run/消息、不调模型(spec §2)。
         返回 (session_id, run_id)。
         """
-        async with self._lock:
-            # 1) 先验归属与串行(新 session 预生成 id,沙箱 ensure 要用它作稳定身份)
-            async with self._factory() as s:
-                agent = await agent_store.get_agent(s, agent_id)
-                if agent is None:
-                    raise RunNotFound("agent not found")
-                agents_md_hash = agent.agents_md_hash
-                history, history_seqs, latest = [], [], None
-                sess_obj = None
-                if session_id is not None:
-                    sess_obj = await store.get_owned_session(s, user_id, session_id)
-                    if sess_obj is None or sess_obj.agent_id != agent_id:
-                        raise RunNotFound("session not found")
-                    if session_id in self._active_by_session or await store.has_running_run(s, session_id):
-                        raise RunConflict("session already has a running run")
-                    history, history_seqs, latest = await self._history_view(s, session_id)
-                    out_session_id = session_id
-                else:
-                    out_session_id = ChatSession.new_id()
-                bindings = await skill_store.list_agent_skills(s, agent_id)
-                binding_pairs = [(skill, version) for _b, skill, version in bindings]
-                existing_binding = await sandbox_store.get_binding(s, out_session_id)
-                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
-            # 2) ensure + 同步 + 扫描:任一步失败在建正式记录前收敛
-            try:
-                handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
-                async with self._factory() as s:
-                    await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
-                if binding_pairs and self._storage is None:
-                    raise RunSetupFailed("object storage is not configured for skill sync")
-                if self._storage is not None:
-                    manifest = await sync_skills(handle.workspace, self._storage, binding_pairs)
-                    async with self._factory() as s:
-                        await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
-                catalog = await scan_workspace_catalog(handle.workspace)
-                if agents_md_hash and self._storage is None:
-                    raise RunSetupFailed("object storage is not configured for AGENTS.md")
-                agents_md_text, agents_md_base = await sync_agents_md_down(
-                    handle.workspace, self._storage, self._factory, agent_id
+        # 锁 key 进锁前定:已有 session 用传入 id,新 session 预生成 id(随机 id 天然无争用)
+        out_session_id = session_id if session_id is not None else ChatSession.new_id()
+        lock = self._retain_start_lock(out_session_id)
+        try:
+            async with lock:
+                return await self._start_run_locked(
+                    user_id=user_id, agent_id=agent_id, session_id=session_id,
+                    out_session_id=out_session_id, content=content,
                 )
+        finally:
+            # 等待中被取消时锁未到手,也必须还引用,故放外层 finally
+            self._release_start_lock(out_session_id, lock)
+
+    async def _start_run_locked(self, user_id: str, agent_id: str, session_id: str | None, out_session_id: str, content: str):
+        # 1) 先验归属与串行(新 session 已预生成 id,沙箱 ensure 要用它作稳定身份)
+        async with self._factory() as s:
+            agent = await agent_store.get_agent(s, agent_id)
+            if agent is None:
+                raise RunNotFound("agent not found")
+            agents_md_hash = agent.agents_md_hash
+            history, history_seqs, latest = [], [], None
+            sess_obj = None
+            if session_id is not None:
+                sess_obj = await store.get_owned_session(s, user_id, session_id)
+                if sess_obj is None or sess_obj.agent_id != agent_id:
+                    raise RunNotFound("session not found")
+                if session_id in self._active_by_session or await store.has_running_run(s, session_id):
+                    raise RunConflict("session already has a running run")
+                history, history_seqs, latest = await self._history_view(s, session_id)
+            bindings = await skill_store.list_agent_skills(s, agent_id)
+            binding_pairs = [(skill, version) for _b, skill, version in bindings]
+            existing_binding = await sandbox_store.get_binding(s, out_session_id)
+            provider_id = existing_binding.provider_sandbox_id if existing_binding else None
+        # 2) ensure + 同步 + 扫描:任一步失败在建正式记录前收敛
+        try:
+            handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
+            async with self._factory() as s:
+                await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
+            if binding_pairs and self._storage is None:
+                raise RunSetupFailed("object storage is not configured for skill sync")
+            if self._storage is not None:
+                manifest = await sync_skills(handle.workspace, self._storage, binding_pairs)
                 async with self._factory() as s:
-                    refreshed = await agent_store.get_agent(s, agent_id)
-                agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
-            except RunSetupFailed:
-                raise
-            except Exception as e:
-                raise RunSetupFailed(f"sandbox setup failed: {e}") from e
-            # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
-            expanded = expand_skill_commands(content, catalog)
-            sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
-            system = "\n\n".join(sections)
-            prefix = [system_message(system)] if system else []
-            first_user = user_message(expanded)
-            if sess_obj is not None:
-                messages = prefix + history + [first_user]
-                async with self._factory() as s:
-                    run = await store.create_run(s, sess_obj, prompt=content, initial_messages=[first_user])
-                    rows = await msg_store.list_session_messages(s, out_session_id)
-                seqs = [None] * len(prefix) + history_seqs + [rows[-1].seq]
-            else:
-                messages = prefix + [first_user]
-                # hook 只改内存;与 session 同事务落库,session 行本身即"只注入一次"标记
-                await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
-                    user_id=user_id, agent_id=agent_id, session_id=out_session_id, prompt=content, messages=messages,
-                ))
-                async with self._factory() as s:
-                    sess_obj, run = await store.create_session_and_run(
-                        s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
-                        title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
-                    )
-                    rows = await msg_store.list_session_messages(s, out_session_id)
-                seqs = [None] * len(prefix) + [r.seq for r in rows]
-            registry = self._registry or build_registry(
-                handle.workspace, catalog,
-                ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
+                    await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
+            catalog = await scan_workspace_catalog(handle.workspace)
+            if agents_md_hash and self._storage is None:
+                raise RunSetupFailed("object storage is not configured for AGENTS.md")
+            agents_md_text, agents_md_base = await sync_agents_md_down(
+                handle.workspace, self._storage, self._factory, agent_id
             )
-            state = RunState(
-                run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
-                agent_id=agent_id, prompt=content, messages=messages,
-                agents_md_workspace=handle.workspace, agents_md_agent_id=agent_id,
-                agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
-            )
-            if latest is not None:
-                state.boundary_seq = latest.boundary_seq
-                state.summary = latest.summary
-                state.compaction_created_at = latest.created_at
-            self._runs[run.id] = state
-            self._active_by_session[out_session_id] = run.id
-            state.task = asyncio.create_task(self._execute(state, messages, seqs))
-            return out_session_id, run.id
+            async with self._factory() as s:
+                refreshed = await agent_store.get_agent(s, agent_id)
+            agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
+        except RunSetupFailed:
+            raise
+        except Exception as e:
+            raise RunSetupFailed(f"sandbox setup failed: {e}") from e
+        # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
+        expanded = expand_skill_commands(content, catalog)
+        sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
+        system = "\n\n".join(sections)
+        prefix = [system_message(system)] if system else []
+        first_user = user_message(expanded)
+        if sess_obj is not None:
+            messages = prefix + history + [first_user]
+            async with self._factory() as s:
+                run = await store.create_run(s, sess_obj, prompt=content, initial_messages=[first_user])
+                rows = await msg_store.list_session_messages(s, out_session_id)
+            seqs = [None] * len(prefix) + history_seqs + [rows[-1].seq]
+        else:
+            messages = prefix + [first_user]
+            # hook 只改内存;与 session 同事务落库,session 行本身即"只注入一次"标记
+            await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
+                user_id=user_id, agent_id=agent_id, session_id=out_session_id, prompt=content, messages=messages,
+            ))
+            async with self._factory() as s:
+                sess_obj, run = await store.create_session_and_run(
+                    s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
+                    title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
+                )
+                rows = await msg_store.list_session_messages(s, out_session_id)
+            seqs = [None] * len(prefix) + [r.seq for r in rows]
+        registry = self._registry or build_registry(
+            handle.workspace, catalog,
+            ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
+        )
+        state = RunState(
+            run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
+            agent_id=agent_id, prompt=content, messages=messages,
+            agents_md_workspace=handle.workspace, agents_md_agent_id=agent_id,
+            agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
+        )
+        if latest is not None:
+            state.boundary_seq = latest.boundary_seq
+            state.summary = latest.summary
+            state.compaction_created_at = latest.created_at
+        self._runs[run.id] = state
+        self._active_by_session[out_session_id] = run.id
+        state.task = asyncio.create_task(self._execute(state, messages, seqs))
+        return out_session_id, run.id
 
     async def _history_view(self, s, session_id: str):
         """拼历史视图:最新检查点之后的已落库消息按 run 分组修补。
