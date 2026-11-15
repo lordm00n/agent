@@ -10,28 +10,31 @@ from server.db import sandboxes as sandbox_store
 from server.db.models import ChatSession, Compaction, Message, Run
 
 
-async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, user_content: str, session_id: str | None = None):
-    """同事务建 session + 首个 run(seq=1, running) + 首条 user 消息。
+async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, initial_messages: list, session_id: str | None = None):
+    """同事务建 session + 首个 run(seq=1, running) + 初始消息(按序逐条)。
 
-    prompt 存用户原文(展示/标题),user_content 是展开 skill 后实际发 LLM 的文本。
+    prompt 存用户原文(展示/标题),initial_messages 是实际发 LLM 的初始消息
+    (新 session 时可含 hook 注入的 context 与首条 user)。
     session_id 可由调用方预生成(run 前要先按它 ensure 沙箱,见 runner)。
     """
     sess = ChatSession(id=session_id or ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
     run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
     session.add_all([sess, run])
     await session.flush()
-    await msg_store.stage_message(session, sess.id, run.id, {"role": "user", "content": user_content})
+    for message in initial_messages:
+        await msg_store.stage_message(session, sess.id, run.id, message)
     await session.commit()
     return sess, run
 
 
-async def create_run(session: AsyncSession, sess: ChatSession, prompt: str, user_content: str) -> Run:
-    """在已有 session 下建 run(run seq 取最大值 +1),同事务写首条 user 消息。"""
+async def create_run(session: AsyncSession, sess: ChatSession, prompt: str, initial_messages: list) -> Run:
+    """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息。"""
     max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
     run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, prompt=prompt, status="running")
     session.add(run)
     await session.flush()
-    await msg_store.stage_message(session, sess.id, run.id, {"role": "user", "content": user_content})
+    for message in initial_messages:
+        await msg_store.stage_message(session, sess.id, run.id, message)
     await session.commit()
     return run
 

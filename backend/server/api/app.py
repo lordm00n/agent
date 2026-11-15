@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
 from server.api.routes import agents, auth, sessions, skills
 from server.auth.sessions import RedisSessionStore
@@ -28,8 +29,9 @@ def create_app(
     sessions_store=None,
     sandbox_manager=None,
     storage=None,
+    hook_registry=None,
 ) -> FastAPI:
-    """Wire the app; llm/registry/session_factory/sessions_store/sandbox_manager/storage injectable for tests."""
+    """Wire the app; llm/registry/session_factory/sessions_store/sandbox_manager/storage/hook_registry injectable for tests."""
     settings = settings or load_settings()
     if session_factory is None:
         session_factory = make_session_factory(make_engine(settings.database_url))
@@ -39,7 +41,8 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.storage = storage if storage is not None else _default_storage(settings)
     app.state.settings = settings
-    # RunManager 管活着的 run:每 run 现建绑沙箱的 registry(注入 registry 时固定用它)
+    app.state.hook_registry = hook_registry if hook_registry is not None else HookRegistry()
+    # RunManager 管活着的 run:每 run 现建绑沙箱的 registry(注入 registry 时固定用它);第一版不注册任何 hook handler
     app.state.run_manager = RunManager(
         session_factory=session_factory,
         llm=app.state.llm,
@@ -50,6 +53,7 @@ def create_app(
         sandbox_manager=sandbox_manager,
         storage=app.state.storage,
         settings=settings,
+        hooks=app.state.hook_registry,
     )
     app.state.sessions = sessions_store or RedisSessionStore.from_url(settings.redis_url)
     app.state.workspace_root = settings.workspace_root

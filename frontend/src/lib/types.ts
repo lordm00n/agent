@@ -125,6 +125,7 @@ export interface SessionSummary {
 /** run 已落库的原始消息(OpenAI 形态),全部状态都带;前端只读它重建 entries。 */
 export interface ChatMessage {
   role: string
+  subtype?: string
   content?: string | null
   tool_calls?: {
     id: string

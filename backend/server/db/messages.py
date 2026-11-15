@@ -15,6 +15,9 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens:
     content = message.get("content")
     tool_calls = message.get("tool_calls")
     tool_call_id = message.get("tool_call_id")
+    subtype = message.get("subtype")
+    if subtype is not None and (role != "user" or subtype != "context"):
+        raise ValueError(f"invalid subtype {subtype!r} for role {role!r}: {message!r}")
     if role == "user":
         ok = isinstance(content, str) and bool(content) and tool_calls is None and tool_call_id is None
     elif role == "assistant":
@@ -32,7 +35,7 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens:
         raise ValueError(f"invalid message shape for role {role!r}: {message!r}")
     return Message(
         id=Message.new_id(), session_id=session_id, run_id=run_id, seq=seq,
-        role=role, content=content, tool_calls=tool_calls, tool_call_id=tool_call_id,
+        role=role, subtype=subtype, content=content, tool_calls=tool_calls, tool_call_id=tool_call_id,
         usage_tokens=usage_tokens,
     )
 
@@ -40,7 +43,10 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens:
 def message_to_dict(row: Message) -> dict:
     """行 → 发往 LLM 的消息 dict(只带该 role 该有的字段,与内存中的消息同形)。"""
     if row.role == "user":
-        return {"role": "user", "content": row.content}
+        message = {"role": "user", "content": row.content}
+        if row.subtype:
+            message["subtype"] = row.subtype
+        return message
     if row.role == "tool":
         return {"role": "tool", "tool_call_id": row.tool_call_id, "content": row.content}
     message: dict = {"role": "assistant", "content": row.content}

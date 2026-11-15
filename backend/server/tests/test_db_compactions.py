@@ -21,7 +21,7 @@ async def session():
 
 async def _session_with_run(session):
     return await session_store.create_session_and_run(
-        session, user_id="u1", agent_id="a1", title="t", prompt="q", user_content="q"
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}]
     )
 
 

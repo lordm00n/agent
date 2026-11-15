@@ -160,6 +160,8 @@ export function entriesFromRuns(runs: RunRecord[]): Entry[] {
     entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
     if (run.status !== 'running' && run.messages) {
       for (const msg of run.messages.slice(1)) {
+        // hook 注入的背景上下文不渲染成气泡:显式跳过,不靠"只渲染 assistant/tool"顺带忽略
+        if (msg.subtype === 'context') continue
         if (msg.role === 'assistant') {
           if (msg.content) {
             entries.push({ kind: 'assistant', id: `${run.id}:a${entries.length}`, content: msg.content })

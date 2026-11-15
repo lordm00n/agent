@@ -19,6 +19,10 @@ def user_message(content: str) -> dict:
     return {"role": "user", "content": content}
 
 
+def context_message(content: str) -> dict:
+    return {"role": "user", "subtype": "context", "content": content}
+
+
 def assistant_message(content: str | None, tool_calls: list[ToolCall]) -> dict:
     """Assistant message; tool call arguments are JSON-encoded for the API."""
     msg = {"role": "assistant", "content": content}

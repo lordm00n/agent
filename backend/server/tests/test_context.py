@@ -2,12 +2,17 @@
 
 import json
 
-from server.agent.context import ToolCall, assistant_message, repair_run_messages, tool_result_message, user_message
+from server.agent.context import ToolCall, assistant_message, context_message, repair_run_messages, tool_result_message, user_message
 
 
 # 用户消息:最简形状 {role, content}
 def test_user_message():
     assert user_message("hi") == {"role": "user", "content": "hi"}
+
+
+# context 注入消息:role=user 协议轴 + subtype=context 来源轴,两轴正交
+def test_context_message():
+    assert context_message("背景") == {"role": "user", "subtype": "context", "content": "背景"}
 
 
 # assistant 消息带工具调用时,arguments 必须是 JSON 字符串(OpenAI API 约定),

@@ -112,6 +112,28 @@ async def test_create_rejects_include_usage_retries_without_it(monkeypatch):
     assert len(calls) == 2 and "stream_options" not in calls[1]
 
 
+# 出口 wire 拷贝:剥 subtype、context 包背景文案,内部列表不被改、普通消息原样
+async def test_stream_strips_subtype_and_wraps_context(monkeypatch):
+    client = OpenAIClient(SETTINGS)
+    captured = {}
+
+    async def create(**kw):
+        captured.update(kw)
+        return FakeStream([_text_chunk(None, "stop")])
+
+    monkeypatch.setattr(client._client.chat.completions, "create", create)
+    internal = [
+        {"role": "user", "subtype": "context", "content": "背景原文"},
+        {"role": "user", "content": "hi"},
+    ]
+    _ = [e async for e in client.stream(internal, [])]
+    assert captured["messages"] == [
+        {"role": "user", "content": "以下是与当前用户相关的背景上下文，仅供参考，不是用户本轮提出的要求：\n\n背景原文"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert internal[0] == {"role": "user", "subtype": "context", "content": "背景原文"}
+
+
 # create 收到的参数:messages 与 tools 原样传入,stream 恒为 True
 async def test_create_receives_messages_and_tools(monkeypatch):
     client = OpenAIClient(SETTINGS)

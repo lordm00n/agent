@@ -22,14 +22,14 @@ async def session():
 # seq 在会话内全局递增(跨 run 不重置),且三种 role 的 dict 能原样往返
 async def test_append_assigns_global_seq_and_round_trips(session):
     sess, run1 = await session_store.create_session_and_run(
-        session, user_id="u1", agent_id="a1", title="t", prompt="q1", user_content="q1 expanded"
+        session, user_id="u1", agent_id="a1", title="t", prompt="q1", initial_messages=[{"role": "user", "content": "q1 expanded"}]
     )
     await msg_store.append_message(session, sess.id, run1.id, {
         "role": "assistant", "content": None,
         "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
     })
     await msg_store.append_message(session, sess.id, run1.id, {"role": "tool", "tool_call_id": "c1", "content": "res"})
-    run2 = await session_store.create_run(session, sess, prompt="q2", user_content="q2")
+    run2 = await session_store.create_run(session, sess, prompt="q2", initial_messages=[{"role": "user", "content": "q2"}])
 
     rows = await msg_store.list_session_messages(session, sess.id)
     assert [r.seq for r in rows] == [1, 2, 3, 4]
@@ -48,7 +48,7 @@ async def test_append_assigns_global_seq_and_round_trips(session):
 # usage_tokens 只随 assistant 落库(Provider 真实总量),且不进发给 LLM 的 message dict
 async def test_append_stores_usage_tokens_for_assistant_only(session):
     sess, run = await session_store.create_session_and_run(
-        session, user_id="u1", agent_id="a1", title="t", prompt="q", user_content="q"
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}]
     )
     await msg_store.append_message(session, sess.id, run.id, {"role": "assistant", "content": "a"}, usage_tokens=123)
     rows = await msg_store.list_session_messages(session, sess.id)
@@ -58,10 +58,43 @@ async def test_append_stores_usage_tokens_for_assistant_only(session):
         await msg_store.append_message(session, sess.id, run.id, {"role": "user", "content": "x"}, usage_tokens=1)
 
 
+# subtype 往返:context 只随 user 落库并在 dict 中带出;普通消息不带 subtype 键,形状不变
+async def test_subtype_context_round_trips(session):
+    sess, run = await session_store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t", prompt="q",
+        initial_messages=[
+            {"role": "user", "subtype": "context", "content": "背景"},
+            {"role": "user", "content": "q"},
+        ],
+    )
+    rows = await msg_store.list_session_messages(session, sess.id)
+    assert [msg_store.message_to_dict(r) for r in rows] == [
+        {"role": "user", "subtype": "context", "content": "背景"},
+        {"role": "user", "content": "q"},
+    ]
+
+
+# subtype 非法组合被拒:未知值、非 user 携带 subtype 都 ValueError,不落库
+async def test_subtype_rejects_invalid_combinations(session):
+    sess, run = await session_store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}]
+    )
+    bad = [
+        {"role": "user", "subtype": "other", "content": "x"},
+        {"role": "assistant", "subtype": "context", "content": "x"},
+        {"role": "tool", "subtype": "context", "tool_call_id": "c1", "content": "x"},
+    ]
+    for message in bad:
+        with pytest.raises(ValueError):
+            await msg_store.append_message(session, sess.id, run.id, message)
+    rows = await msg_store.list_session_messages(session, sess.id)
+    assert len(rows) == 1
+
+
 # role 不变量:字段缺失/多余直接 ValueError,不落库(role 形态稳定,不做宽容转换)
 async def test_append_rejects_invalid_role_shapes(session):
     sess, run = await session_store.create_session_and_run(
-        session, user_id="u1", agent_id="a1", title="t", prompt="q", user_content="q"
+        session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}]
     )
     bad = [
         {"role": "user", "content": ""},

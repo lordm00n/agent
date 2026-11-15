@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from server.agent.hooks import ContextPosition, HookEvent, HookRegistry
 from server.agent.runner import RunConflict, RunManager, RunNotFound, derive_title
 from server.auth.password import hash_password
 from server.db import agents as agent_store
@@ -72,14 +73,14 @@ def _isolate_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
 
 
-async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None):
+async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None):
     async with session_factory() as s:
         user = await user_store.create_user(s, "runner-user", hash_password("password123"))
         agent = await agent_store.create_agent(s, name="bot")
     manager = RunManager(
         session_factory=session_factory, llm=llm,
         registry=registry if registry is not None else default_registry("/tmp"), workspace_root=str(tmp_path),
-        model="test-model", compaction_profile=compaction_profile,
+        model="test-model", compaction_profile=compaction_profile, hooks=hooks,
     )
     return user, agent, manager
 
@@ -147,6 +148,118 @@ async def test_second_run_context_from_completed_history(session_factory, tmp_pa
         {"role": "assistant", "content": "first"},
         {"role": "user", "content": "q2"},
     ]
+
+
+# before_session_start 只在新 session 触发一次:注入落库(role=user/subtype=context,按序 seq 递增),第二个 run 不再触发且历史含注入
+async def test_before_session_start_injects_once_and_persists(session_factory, tmp_path):
+    hooks = HookRegistry()
+    calls = []
+
+    async def inject(ctx):
+        calls.append(ctx.session_id)
+        ctx.add_context("背景", position=ContextPosition.AFTER_USER)
+
+    hooks.on(HookEvent.BEFORE_SESSION_START, inject)
+    llm = FakeLLM([
+        [TextDelta("first"), Finish(reason="stop")],
+        [TextDelta("second"), Finish(reason="stop")],
+    ])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, hooks=hooks)
+    session_id, run1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1")
+    await _collect(manager.subscribe(run1, 0))
+    await _wait_status(session_factory, run1)
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, session_id)
+    assert [msg_store.message_to_dict(r) for r in rows[:2]] == [
+        {"role": "user", "content": "q1"},
+        {"role": "user", "subtype": "context", "content": "背景"},
+    ]
+    assert [r.seq for r in rows[:2]] == [1, 2]
+    _, run2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=session_id, content="q2")
+    await _collect(manager.subscribe(run2, 0))
+    await _wait_status(session_factory, run2)
+    assert calls == [session_id]  # 只触发一次
+    assert {"role": "user", "subtype": "context", "content": "背景"} in llm.requests[1]
+
+
+# before_session_start handler 抛错 fail-open:session 照常建成、run 照常完成
+async def test_before_session_start_handler_failure_does_not_block(session_factory, tmp_path):
+    hooks = HookRegistry()
+
+    async def bad(ctx):
+        raise RuntimeError("boom")
+
+    hooks.on(HookEvent.BEFORE_SESSION_START, bad)
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, hooks=hooks)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    await _collect(manager.subscribe(run_id, 0))
+    run = await _wait_status(session_factory, run_id)
+    assert run.status == "completed"
+
+
+# run_done completed:只触发一次,ctx 带 ids/status/prompt 与结束时消息快照
+async def test_run_done_completed_ctx(session_factory, tmp_path):
+    hooks = HookRegistry()
+    seen = []
+
+    async def record(ctx):
+        seen.append(ctx)
+
+    hooks.on(HookEvent.RUN_DONE, record)
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, hooks=hooks)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1")
+    await _collect(manager.subscribe(run_id, 0))
+    await _wait_status(session_factory, run_id)
+    assert len(seen) == 1
+    ctx = seen[0]
+    assert (ctx.user_id, ctx.agent_id, ctx.session_id, ctx.run_id) == (user.id, agent.id, session_id, run_id)
+    assert ctx.status == "completed" and ctx.error is None and ctx.prompt == "q1"
+    assert [m.get("content") for m in ctx.messages] == ["q1", "hi"]
+
+
+# run_done failed:status/error 进 ctx,handler 抛错不改变 DB 终局
+async def test_run_done_failed_and_handler_error_keeps_terminal(session_factory, tmp_path):
+    hooks = HookRegistry()
+    seen = []
+
+    async def record(ctx):
+        seen.append(ctx)
+        raise RuntimeError("handler boom")
+
+    hooks.on(HookEvent.RUN_DONE, record)
+
+    class FailLLM:
+        async def stream(self, messages, tools):
+            raise RuntimeError("llm boom")
+            yield  # pragma: no cover
+
+    user, agent, manager = await _setup(session_factory, FailLLM(), tmp_path, hooks=hooks)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1")
+    await _collect(manager.subscribe(run_id, 0))
+    run = await _wait_status(session_factory, run_id, "failed")
+    assert len(seen) == 1 and seen[0].status == "failed" and "llm boom" in (seen[0].error or "")
+    assert run.status == "failed"
+
+
+# run_done cancelled:取消终局同样触发,快照为中断时部分列表
+async def test_run_done_cancelled(session_factory, tmp_path):
+    hooks = HookRegistry()
+    seen = []
+
+    async def record(ctx):
+        seen.append(ctx)
+
+    hooks.on(HookEvent.RUN_DONE, record)
+    llm = GatedLLM()
+    user, agent, manager = await _setup(session_factory, llm, tmp_path, hooks=hooks)
+    _, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    agen = manager.subscribe(run_id, 0)
+    await anext(agen)
+    assert await manager.cancel(user_id=user.id, run_id=run_id) == "cancelled"
+    await agen.aclose()
+    assert len(seen) == 1 and seen[0].status == "cancelled" and seen[0].prompt == "q"
 
 
 # 订阅断开不影响后台任务:after_seq 重订阅先重放未读事件再转实时,不重不漏

@@ -147,6 +147,26 @@ it('rebuilds entries from run history', () => {
   expect(entries[5]).toMatchObject({ kind: 'notice', tone: 'error', content: 'boom' })
 })
 
+// 场景 9a2:详情重建显式跳过 subtype=context 注入消息,不渲染背景气泡,只留 prompt 与回复
+it('skips context subtype messages when rebuilding entries', () => {
+  const runs: RunRecord[] = [
+    {
+      id: 'r1', session_id: 's1', seq: 1, prompt: '查', status: 'completed', error: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', subtype: 'context', content: '背景前' },
+        { role: 'user', content: '查' },
+        { role: 'user', subtype: 'context', content: '背景后' },
+        { role: 'assistant', content: '答' },
+      ],
+    },
+  ]
+  const entries = entriesFromRuns(runs)
+  expect(entries.map((e) => e.kind)).toEqual(['user', 'assistant'])
+  expect(entries[0]).toMatchObject({ kind: 'user', content: '查' })
+  expect(entries[1]).toMatchObject({ kind: 'assistant', content: '答' })
+})
+
 // 场景 9b:已取消 run 中没有结果的工具卡片置 interrupted(不是 success),其后跟 stopped 提示
 it('rebuilds cancelled run with interrupted tool card and notice', () => {
   const runs: RunRecord[] = [

@@ -118,7 +118,10 @@ def serialize_conversation(messages: list) -> str:
     for msg in messages:
         role = msg.get("role")
         content = msg.get("content")
-        if role == "user":
+        if role == "user" and msg.get("subtype") == "context":
+            if isinstance(content, str) and content:
+                parts.append(f"[Context]: {content}")
+        elif role == "user":
             if isinstance(content, str) and content:
                 parts.append(f"[User]: {content}")
         elif role == "assistant":

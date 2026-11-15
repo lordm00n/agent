@@ -87,6 +87,17 @@ def test_serialize_conversation_truncates_tool_results():
     assert "[... 5 more characters truncated]" in text
 
 
+# 序列化:context 消息标为 [Context],不冒充用户原话
+def test_serialize_conversation_marks_context():
+    text = serialize_conversation([
+        {"role": "user", "subtype": "context", "content": "背景"},
+        {"role": "user", "content": "q"},
+    ])
+    assert "[Context]: 背景" in text
+    assert "[User]: 背景" not in text
+    assert "[User]: q" in text
+
+
 # 摘要提示:固定模板;增量更新时上一版摘要进 previous-summary,新段被序列化
 def test_build_summary_messages_template_and_previous():
     messages = build_summary_messages("OLD SUMMARY", [{"role": "user", "content": "hello"}])

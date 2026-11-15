@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from server.agent import compaction as comp
 from server.agent.agents_md import sync_down as sync_agents_md_down
 from server.agent.agents_md import sync_up as sync_agents_md_up
-from server.agent.context import repair_run_messages, system_message
+from server.agent.context import repair_run_messages, system_message, user_message
+from server.agent.hooks import BeforeSessionStartContext, HookEvent, HookRegistry, RunDoneContext
 from server.agent.events import (
     AgentEvent,
     CancelledEvent,
@@ -66,6 +67,9 @@ class RunState:
     run_id: str
     session_id: str
     user_id: str
+    agent_id: str = ""
+    prompt: str = ""
+    messages: list = field(default_factory=list)  # 与 _execute 的 messages 同一列表引用(run_done 快照用)
     buffer: list = field(default_factory=list)  # [(seq, event)],seq 从 1 递增
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     finish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -86,9 +90,10 @@ class RunState:
 class RunManager:
     """进程内单例(挂 app.state);多 worker 部署即失效,spec 已明确单进程假设。"""
 
-    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None):
+    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None):
         self._factory = session_factory
         self._llm = llm
+        self._hooks = hooks if hooks is not None else HookRegistry()
         # registry 非空 = 调用方注入的固定 registry(测试);生产为 None,每 run 现建
         self._registry = registry
         self._workspace_root = workspace_root
@@ -160,29 +165,38 @@ class RunManager:
                 raise
             except Exception as e:
                 raise RunSetupFailed(f"sandbox setup failed: {e}") from e
-            # 3) 展开与 system 拼装都消费本 run 的 catalog 快照
+            # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
             expanded = expand_skill_commands(content, catalog)
-            async with self._factory() as s:
-                if sess_obj is not None:
-                    run = await store.create_run(s, sess_obj, prompt=content, user_content=expanded)
-                else:
-                    sess_obj, run = await store.create_session_and_run(
-                        s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
-                        title=derive_title(content), prompt=content, user_content=expanded,
-                    )
-                rows = await msg_store.list_session_messages(s, out_session_id)
-                current_seq = rows[-1].seq  # 刚落库的首条 user 消息
             sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
             system = "\n\n".join(sections)
             prefix = [system_message(system)] if system else []
-            messages = prefix + history + [{"role": "user", "content": expanded}]
-            seqs = [None] * len(prefix) + history_seqs + [current_seq]
+            first_user = user_message(expanded)
+            if sess_obj is not None:
+                messages = prefix + history + [first_user]
+                async with self._factory() as s:
+                    run = await store.create_run(s, sess_obj, prompt=content, initial_messages=[first_user])
+                    rows = await msg_store.list_session_messages(s, out_session_id)
+                seqs = [None] * len(prefix) + history_seqs + [rows[-1].seq]
+            else:
+                messages = prefix + [first_user]
+                # hook 只改内存;与 session 同事务落库,session 行本身即"只注入一次"标记
+                await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
+                    user_id=user_id, agent_id=agent_id, session_id=out_session_id, prompt=content, messages=messages,
+                ))
+                async with self._factory() as s:
+                    sess_obj, run = await store.create_session_and_run(
+                        s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
+                        title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
+                    )
+                    rows = await msg_store.list_session_messages(s, out_session_id)
+                seqs = [None] * len(prefix) + [r.seq for r in rows]
             registry = self._registry or build_registry(
                 handle.workspace, catalog,
                 ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
             )
             state = RunState(
                 run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
+                agent_id=agent_id, prompt=content, messages=messages,
                 agents_md_workspace=handle.workspace, agents_md_agent_id=agent_id,
                 agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
             )
@@ -353,6 +367,7 @@ class RunManager:
 
     async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
         """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
+        state.messages = messages
         state.seqs = list(seqs)
         try:
             async for event in agent_loop(
@@ -402,6 +417,13 @@ class RunManager:
                     run = await store.get_run(s, state.run_id)
                     if run is not None:
                         status = run.status
+            if won:
+                # 终局已落库、终局事件发布前同步登记;handler 只许毫秒级登记,失败不改终局
+                await self._hooks.emit(HookEvent.RUN_DONE, RunDoneContext(
+                    user_id=state.user_id, agent_id=state.agent_id, session_id=state.session_id,
+                    run_id=state.run_id, status=status, error=error, prompt=state.prompt,
+                    messages=state.messages,
+                ))
             state.finished = True
             state.final_status = status
             await self._publish(state, event)

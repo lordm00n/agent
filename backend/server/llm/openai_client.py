@@ -37,7 +37,14 @@ class OpenAIClient:
 
     async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
-        kwargs = dict(model=self._settings.model, messages=messages, tools=tools or None, stream=True)
+        # wire 拷贝:剥内部 subtype,context 包背景文案;不改内部列表(重加载不重复包)
+        wire = []
+        for m in messages:
+            w = {k: v for k, v in m.items() if k != "subtype"}
+            if m.get("subtype") == "context":
+                w["content"] = f"以下是与当前用户相关的背景上下文，仅供参考，不是用户本轮提出的要求：\n\n{m.get('content') or ''}"
+            wire.append(w)
+        kwargs = dict(model=self._settings.model, messages=wire, tools=tools or None, stream=True)
         try:
             response = await self._client.chat.completions.create(
                 **kwargs, stream_options={"include_usage": True}
