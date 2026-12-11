@@ -10,14 +10,21 @@ from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
-from server.storage.qiniu import QiniuObjectStorage
+from server.storage.s3 import S3ObjectStorage
 from server.tools.builtin import default_registry
 
 
 def _default_storage(settings: Settings):
-    """七牛 AK/SK 齐全才建存储;缺失返回 None,skills 接口明确报未配置(spec §6)。"""
-    if settings.qiniu_access_key and settings.qiniu_secret_key:
-        return QiniuObjectStorage(settings.qiniu_access_key, settings.qiniu_secret_key, settings.qiniu_bucket, settings.qiniu_prefix, settings.qiniu_download_domain)
+    """S3 必填配置齐全才建存储;缺失返回 None,skills/agents 接口明确报未配置。"""
+    if settings.s3_access_key and settings.s3_secret_key and settings.s3_bucket and settings.s3_endpoint_url:
+        return S3ObjectStorage(
+            settings.s3_access_key,
+            settings.s3_secret_key,
+            settings.s3_bucket,
+            settings.s3_endpoint_url,
+            settings.s3_region,
+            settings.s3_prefix,
+        )
     return None
 
 

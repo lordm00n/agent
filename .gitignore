@@ -1,2 +1,6 @@
 .pi/
 .sandbox-sessions
+.env
+.env.*
+!.env.example
+.DS_Store

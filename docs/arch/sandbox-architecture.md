@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph ext["外部服务"]
         OSB["OpenSandbox Server<br/>OPEN_SANDBOX_DOMAIN / API_KEY"]
-        QINIU["七牛对象存储<br/>skill artifact（AK/SK 只在后端）"]
+        QINIU["S3 兼容对象存储<br/>skill artifact（AK/SK 只在后端）"]
     end
 
     subgraph sbx["Session 沙箱（固定镜像 python:3.13-slim）"]

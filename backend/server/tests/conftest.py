@@ -9,12 +9,12 @@ from server.db.base import init_db
 
 # create_app 会加载 settings;测试没有真实 key/数据库/Redis,给假的。
 # DATABASE_URL 的值不会被用到(session_factory 由下方 fixture 显式注入)。
-# 同时禁用 dotenv 并清掉沙箱/七牛变量:开发机 backend/.env 里填了真实
-# OPEN_SANDBOX_*/QINIU_* 时,不得泄漏进测试(否则 run 会去连真实沙箱)。
-_SANDBOX_QINIU_KEYS = (
+# 同时禁用 dotenv 并清掉沙箱/对象存储变量:开发机 backend/.env 里填了真实
+# OPEN_SANDBOX_*/S3_* 时,不得泄漏进测试(否则 run 会去连真实沙箱或对象存储)。
+_SANDBOX_STORAGE_KEYS = (
     "OPEN_SANDBOX_DOMAIN", "OPEN_SANDBOX_API_KEY", "SANDBOX_IMAGE", "SANDBOX_HOST_ROOT",
-    "SANDBOX_WORKSPACE_ROOT", "SANDBOX_IDLE_TIMEOUT_SECONDS", "QINIU_ACCESS_KEY",
-    "QINIU_SECRET_KEY", "QINIU_BUCKET", "QINIU_PREFIX", "QINIU_DOWNLOAD_DOMAIN",
+    "SANDBOX_WORKSPACE_ROOT", "SANDBOX_IDLE_TIMEOUT_SECONDS",
+    "S3_ENDPOINT_URL", "S3_REGION", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET", "S3_PREFIX",
 )
 
 
@@ -24,7 +24,7 @@ def _fake_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-    for key in _SANDBOX_QINIU_KEYS:
+    for key in _SANDBOX_STORAGE_KEYS:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
 

@@ -1,4 +1,4 @@
-"""本地文件实现:供测试与离线开发;接口与七牛实现一致。"""
+"""本地文件实现:供测试与离线开发;接口与 S3 实现一致。"""
 
 import asyncio
 from pathlib import Path

@@ -11,8 +11,8 @@
 | `SandboxManager` | `backend/server/sandbox/manager.py:30` | session 的沙箱句柄：复用、重连、重建 | `session_id` | 进程内缓存；沙箱与目录可跨进程/重建存活 |
 | `useSessionManager` | `frontend/src/features/chat/useSessionManager.ts:32` | 对话页 UI 状态：列表、草稿、详情缓存、SSE 订阅 | 前端 `sessionId` / `runId` | React 组件树内，刷新即重建 |
 
-不计入：七牛 SDK 的 `BucketManager`（三方类，`storage/qiniu.py` 内部使用）、测试里的
-`FailingManager`/`FakeBucketManager`（fake）、`RedisSessionStore`（登录会话存储，命名是
+不计入：测试里的
+`FailingManager`（fake）、`RedisSessionStore`（登录会话存储，命名是
 Store 不是 Manager，且与聊天 session 不是一回事，见 §5）。
 
 ```mermaid

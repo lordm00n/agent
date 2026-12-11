@@ -42,12 +42,13 @@ class Settings:
     sandbox_host_root: str = "/data/opensandbox"
     sandbox_workspace_root: str = "/workspace"
     sandbox_idle_timeout_seconds: int = 1800
-    # 七牛对象存储:AK/SK 只在后端,公共空间直拼下载 URL(spec §6)
-    qiniu_access_key: str = ""
-    qiniu_secret_key: str = ""
-    qiniu_bucket: str = "lordmoon-space"
-    qiniu_prefix: str = "agent/"
-    qiniu_download_domain: str = "tnrg7ilv7.hn-bkt.clouddn.com"
+    # S3 兼容对象存储(私有空间):AK/SK 只在后端,走 SigV4 鉴权
+    s3_endpoint_url: str = ""
+    s3_region: str = ""
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    s3_bucket: str = ""
+    s3_prefix: str = "agent/"
 
 
 def _positive_int(value) -> int | None:
@@ -112,9 +113,10 @@ def load_settings() -> Settings:
         sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT") or "/data/opensandbox",
         sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT") or "/workspace",
         sandbox_idle_timeout_seconds=int(os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS") or 1800),
-        qiniu_access_key=os.environ.get("QINIU_ACCESS_KEY") or "",
-        qiniu_secret_key=os.environ.get("QINIU_SECRET_KEY") or "",
-        qiniu_bucket=os.environ.get("QINIU_BUCKET") or "lordmoon-space",
-        qiniu_prefix=os.environ.get("QINIU_PREFIX") or "agent/",
-        qiniu_download_domain=os.environ.get("QINIU_DOWNLOAD_DOMAIN") or "tnrg7ilv7.hn-bkt.clouddn.com",
+        s3_endpoint_url=os.environ.get("S3_ENDPOINT_URL") or "",
+        s3_region=os.environ.get("S3_REGION") or "",
+        s3_access_key=os.environ.get("S3_ACCESS_KEY") or "",
+        s3_secret_key=os.environ.get("S3_SECRET_KEY") or "",
+        s3_bucket=os.environ.get("S3_BUCKET") or "",
+        s3_prefix=os.environ.get("S3_PREFIX") or "agent/",
     )

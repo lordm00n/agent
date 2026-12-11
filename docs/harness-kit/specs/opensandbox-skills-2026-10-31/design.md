@@ -50,7 +50,7 @@ graph LR
     end
     subgraph ext ["外部服务"]
         osb["OpenSandbox Server"]
-        qiniu["七牛 lordmoon-space / agent/"]
+        qiniu["对象存储(S3) <bucket> / agent/"]
         mysql[("MySQL")]
     end
     subgraph sbx ["Session 沙箱(固定镜像)"]
@@ -140,7 +140,7 @@ sequenceDiagram
 
 ## 6. 对象存储(七牛,公共空间)
 
-- 依赖:`cd backend && uv add qiniu`(改 `pyproject.toml`/`uv.lock`)。配置走 `.env`:`QINIU_ACCESS_KEY`、`QINIU_SECRET_KEY`;`QINIU_BUCKET=lordmoon-space`、`QINIU_PREFIX=agent/`、`QINIU_DOWNLOAD_DOMAIN=tnrg7ilv7.hn-bkt.clouddn.com`(http) 写 `.env.example` 占位/默认值,AK/SK 不进仓库。
+- 依赖:`cd backend && uv add boto3`(改 `pyproject.toml`/`uv.lock`)。配置走 `.env`:`S3_ENDPOINT_URL`、`S3_REGION`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_BUCKET`、`S3_PREFIX=agent/` 写 `.env.example` 占位,真实 bucket/AK/SK 不进仓库。
 - Key 布局(存储层强制拼 `agent/` 并拒绝 `..`/绝对路径):已发布 `agent/skills/<skill_id>/versions/<version_id>/artifact.tar.gz`;草稿 `agent/skills/<skill_id>/drafts/<draft_id>/files/<相对路径>`。DB 只存完整 key,不存 URL。
 - 上传:后端用 AK/SK 生成限定单 key 的 upload token,`put_data`/`put_file_v2` 上传后 `BucketManager.stat` 复核;内容哈希用自算 SHA-256,不用七牛 etag。下载:公共空间直拼 `http://<domain>/<key>` GET,不做私有签名。七牛 SDK 同步调用统一 `asyncio.to_thread` 包装。
 - 安全前提:公共空间下任何拿到完整 URL 的人可下载,Skill 包内禁止放密钥/`.env`/凭证;AK/SK 只在后端,不下发前端与沙箱。测试域名仅联调用,不承诺生产 SLA 与流量。

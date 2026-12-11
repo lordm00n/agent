@@ -2,5 +2,6 @@
 
 from .base import ObjectStorage, StorageError, normalize_key
 from .local import LocalObjectStorage
+from .s3 import S3ObjectStorage
 
-__all__ = ["ObjectStorage", "StorageError", "LocalObjectStorage", "normalize_key"]
+__all__ = ["ObjectStorage", "StorageError", "LocalObjectStorage", "S3ObjectStorage", "normalize_key"]

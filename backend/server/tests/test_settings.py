@@ -113,3 +113,29 @@ def test_load_settings_missing_required_raises(monkeypatch, missing):
         raise AssertionError("expected ValueError")
     except ValueError as e:
         assert missing in str(e)
+
+
+# S3 对象存储配置:默认留空不硬编码真实 bucket/域名,设置环境变量后原样读取
+def test_load_settings_s3_config(monkeypatch):
+    _required_env(monkeypatch)
+    s_default = load_settings()
+    assert s_default.s3_endpoint_url == ""
+    assert s_default.s3_region == ""
+    assert s_default.s3_access_key == ""
+    assert s_default.s3_secret_key == ""
+    assert s_default.s3_bucket == ""
+    assert s_default.s3_prefix == "agent/"
+
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://s3.cn-south-1.qiniucs.com")
+    monkeypatch.setenv("S3_REGION", "cn-south-1")
+    monkeypatch.setenv("S3_ACCESS_KEY", "ak-test")
+    monkeypatch.setenv("S3_SECRET_KEY", "sk-test")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setenv("S3_PREFIX", "custom/")
+    s = load_settings()
+    assert s.s3_endpoint_url == "https://s3.cn-south-1.qiniucs.com"
+    assert s.s3_region == "cn-south-1"
+    assert s.s3_access_key == "ak-test"
+    assert s.s3_secret_key == "sk-test"
+    assert s.s3_bucket == "test-bucket"
+    assert s.s3_prefix == "custom/"
