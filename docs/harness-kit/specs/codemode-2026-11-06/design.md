@@ -109,11 +109,10 @@ sequenceDiagram
 
 ### 5.1 `output_schema` 补齐
 
-`Tool` 增加可选字段 `output_schema: dict | None = None`,只用于生成 Python 声明:不进 LLM 直接 schemas、不做运行时校验。本期为 6 个 tool 补齐:
+`Tool` 增加可选字段 `output_schema: dict | None = None`,只用于生成 Python 声明:不进 LLM 直接 schemas、不做运行时校验。本期为 5 个 tool 补齐:
 
 | tool | Python 返回类型 |
 |---|---|
-| `get_current_time` | `str` |
 | `read` | `ReadResult{path: str, content: str, truncated: bool}` |
 | `write` | `WriteResult{path: str, bytes_written: int}` |
 | `edit` | `EditResult{path: str, applied: bool}` |
@@ -226,7 +225,7 @@ backend/.env.example                            # 改:SANDBOX_IMAGE 换带 pytho
 backend/server/settings.py                      # 改:sandbox_image 默认值/注释同步
 backend/server/sandbox/workspace.py             # 改:窄接口扩容(start_background/status/output_tail/interrupt/endpoint)+ 两后端实现
 backend/server/tools/dispatcher.py              # 改:Tool 加可选 output_schema(不进 LLM schemas)
-backend/server/tools/builtin.py                 # 改:get_current_time 补 output_schema;最后组装并注册 codemode
+backend/server/tools/builtin.py                 # 改:最后组装并注册 codemode
 backend/server/tools/{read,write,edit,bash}.py  # 改:各补 output_schema
 backend/server/skills/tool.py                   # 改:skill 补 output_schema
 backend/server/tools/codemode/__init__.py       # 新增:包标记

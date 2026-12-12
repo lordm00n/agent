@@ -1,6 +1,5 @@
 """Built-in tools 组装:per-run 把工具绑到该 session 的 SandboxWorkspace。"""
 
-from datetime import datetime, timezone
 from pathlib import Path
 
 from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace, Workspace
@@ -11,31 +10,17 @@ from .codemode.tool import make_codemode_tool
 from .dispatcher import ExecutionContext, ToolDispatcher
 from .edit import make_edit_tool
 from .read import make_read_tool
-from .registry import Tool, ToolRegistry
+from .registry import ToolRegistry
 from .write import make_write_tool
 
 # skills 是独立领域包,这里只做注册
 from ..skills.tool import make_skill_tool
 
 
-def _get_current_time(args: dict) -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
 def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
-    """组装一个 run 的 registry:get_current_time 宿主无状态,其余绑 workspace。"""
+    """组装一个 run 的 registry:内置工具绑定到该 run 的 workspace。"""
     dispatcher = ToolDispatcher(context or ExecutionContext(workspace=workspace))
     reg = ToolRegistry(dispatcher)
-    reg.register(
-        Tool(
-            name="get_current_time",
-            description="Get the current UTC time in ISO 8601 format.",
-            parameters={"type": "object", "properties": {}, "required": []},
-            fn=_get_current_time,
-            execution_mode="parallel",
-            output_schema={"type": "string"},
-        )
-    )
     reg.register(make_read_tool(workspace))
     reg.register(make_bash_tool(workspace))
     reg.register(make_edit_tool(workspace))

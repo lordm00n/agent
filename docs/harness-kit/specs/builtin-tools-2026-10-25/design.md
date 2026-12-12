@@ -72,7 +72,7 @@ sequenceDiagram
 backend/server/tools/
 ├── __init__.py       # 仅模块声明
 ├── registry.py       # 机制:Tool / ToolRegistry / 围栏(不认识任何具体工具)
-├── builtin.py        # 组装根:default_registry(cwd) + get_current_time
+├── builtin.py        # 组装根:default_registry(cwd)
 ├── read.py           # make_read_tool(cwd)
 ├── bash.py           # make_bash_tool(cwd)
 ├── edit.py           # make_edit_tool(cwd)
@@ -102,7 +102,7 @@ backend/server/tests/test_tools.py # 各工具测试用例
 
 ## 6. 验收标准
 
-- [x] `default_registry(cwd)` 注册 5 个工具(get_current_time + 4 个新工具),schemas 符合 OpenAI tools 格式
+- [x] `default_registry(cwd)` 注册 4 个内置工具,schemas 符合 OpenAI tools 格式
 - [x] read:正常读取 / offset+limit 分页 / 超过 2000 行截断提示 / 文件不存在返回 error
 - [x] bash:正常执行返回 exit_code+output / 超时杀进程并返回超时错误与部分输出 / 输出超 64KB 截断
 - [x] edit:替换成功 / old_text 多次出现返回 error 且提示补充上下文 / old_text 不存在返回 error

@@ -7,8 +7,22 @@ from server.agent.context import ToolCall
 from server.agent.events import DoneEvent, ErrorEvent, TextDeltaEvent, ToolEndEvent, ToolStartEvent
 from server.agent.loop import agent_loop
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
-from server.tools.builtin import default_registry
 from server.tools.registry import Tool, ToolRegistry
+
+
+def _ping_registry() -> ToolRegistry:
+    """最小测试注册表:一个无状态 ping 工具,解耦 loop 测试与内置工具清单。"""
+    reg = ToolRegistry()
+    reg.register(
+        Tool(
+            name="ping",
+            description="ping",
+            parameters={"type": "object", "properties": {}, "required": []},
+            fn=lambda args: "pong",
+            execution_mode="parallel",
+        )
+    )
+    return reg
 
 
 class FakeLLM:
@@ -27,7 +41,7 @@ class FakeLLM:
             yield event
 
 
-def _tool_call_events(call_id="call_1", name="get_current_time", args="{}", finish="tool_calls"):
+def _tool_call_events(call_id="call_1", name="ping", args="{}", finish="tool_calls"):
     """一轮标准的工具调用流:首分片带 id/name,后续分片是 arguments 片段。"""
     return [
         ToolCallDelta(index=0, id=call_id, name=name, args_fragment=""),
@@ -45,7 +59,7 @@ async def _collect(gen):
 async def test_plain_text_round_trips():
     llm = FakeLLM([[TextDelta("你好"), Finish(reason="stop")]])
     messages = [{"role": "user", "content": "hi"}]
-    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
+    events = await _collect(agent_loop(messages, llm, _ping_registry()))
     # DoneEvent 不再回传全量历史;历史就地累积在入参 messages 里
     assert events == [TextDeltaEvent(content="你好"), DoneEvent()]
     assert messages == [
@@ -59,15 +73,15 @@ async def test_plain_text_round_trips():
 async def test_tool_call_round():
     llm = FakeLLM([
         _tool_call_events(),
-        [TextDelta("it is noon"), Finish(reason="stop")],
+        [TextDelta("pong"), Finish(reason="stop")],
     ])
-    messages = [{"role": "user", "content": "what time is it"}]
-    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
+    messages = [{"role": "user", "content": "ping"}]
+    events = await _collect(agent_loop(messages, llm, _ping_registry()))
 
     kinds = [type(e) for e in events]
     assert kinds == [ToolStartEvent, ToolEndEvent, TextDeltaEvent, DoneEvent]
     # 工具开始事件携带解析后的参数
-    assert events[0].name == "get_current_time"
+    assert events[0].name == "ping"
     assert events[0].args == {}
     # 工具结果事件携带执行输出
     assert "result" in events[1].result
@@ -76,7 +90,7 @@ async def test_tool_call_round():
     # 否则 OpenAI API 会拒绝(缺 tool 消息)
     second_request = llm.requests[1][0]
     assert second_request[1]["role"] == "assistant"
-    assert second_request[1]["tool_calls"][0]["function"]["name"] == "get_current_time"
+    assert second_request[1]["tool_calls"][0]["function"]["name"] == "ping"
     assert second_request[2]["role"] == "tool"
     assert second_request[2]["tool_call_id"] == "call_1"
 
@@ -88,14 +102,14 @@ async def test_tool_call_round():
 async def test_multiple_tool_calls():
     llm = FakeLLM([
         [
-            ToolCallDelta(index=0, id="c1", name="get_current_time", args_fragment=""),
-            ToolCallDelta(index=1, id="c2", name="get_current_time", args_fragment=""),
+            ToolCallDelta(index=0, id="c1", name="ping", args_fragment=""),
+            ToolCallDelta(index=1, id="c2", name="ping", args_fragment=""),
             Finish(reason="tool_calls"),
         ],
         [Finish(reason="stop")],
     ])
     messages = [{"role": "user", "content": "x"}]
-    events = await _collect(agent_loop(messages, llm, default_registry("/tmp")))
+    events = await _collect(agent_loop(messages, llm, _ping_registry()))
     starts = [e for e in events if isinstance(e, ToolStartEvent)]
     assert [s.id for s in starts] == ["c1", "c2"]
     # 两个 tool result 都进了历史,末尾是第二轮的最终 assistant 回复
@@ -109,7 +123,7 @@ async def test_invalid_tool_args_return_error():
         _tool_call_events(args="not-json"),
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry()))
     tool_end = events[1]
     assert "error" in tool_end.result
     # 模型第二次请求能看到该 error
@@ -123,7 +137,7 @@ async def test_length_truncated_tool_calls_not_executed():
         _tool_call_events(finish="length"),
         [Finish(reason="stop")],
     ])
-    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp")))
+    events = await _collect(agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry()))
     tool_end = events[1]
     # 工具结果是一条说明截断的 error,且模型在下一轮可以重试
     assert "truncated" in tool_end.result
@@ -134,7 +148,7 @@ async def test_max_turns_fuse():
     endless = [_tool_call_events() for _ in range(100)]
     llm = FakeLLM(endless)
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), max_turns=3)
+        agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry(), max_turns=3)
     )
     assert isinstance(events[-1], ErrorEvent)
     assert "max turns" in events[-1].message
@@ -148,7 +162,7 @@ async def test_llm_error_yields_error_event():
             raise RuntimeError("provider down")
 
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], ExplodingLLM(), default_registry("/tmp"))
+        agent_loop([{"role": "user", "content": "x"}], ExplodingLLM(), _ping_registry())
     )
     assert isinstance(events[-1], ErrorEvent)
 
@@ -340,7 +354,7 @@ async def test_before_request_runs_before_each_model_call():
 
     llm = FakeLLM([_tool_call_events(), [TextDelta("done"), Finish(reason="stop")]])
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), before_request=before_request)
+        agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry(), before_request=before_request)
     )
     assert isinstance(events[-1], DoneEvent)
     assert seen == [["user"], ["user", "assistant", "tool"]]
@@ -354,7 +368,7 @@ async def test_before_request_failure_stops_before_model_call():
 
     llm = FakeLLM([[TextDelta("x"), Finish(reason="stop")]])
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), before_request=failing)
+        agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry(), before_request=failing)
     )
     assert isinstance(events[-1], ErrorEvent) and "compaction failed: boom" in events[-1].message
     assert llm.requests == []
@@ -372,7 +386,7 @@ async def test_on_message_receives_usage_tokens():
         [TextDelta("done"), Finish(reason="stop", total_tokens=60)],
     ])
     events = await _collect(
-        agent_loop([{"role": "user", "content": "x"}], llm, default_registry("/tmp"), on_message=on_message)
+        agent_loop([{"role": "user", "content": "x"}], llm, _ping_registry(), on_message=on_message)
     )
     assert isinstance(events[-1], DoneEvent)
     assert seen == [("assistant", 50), ("tool", None), ("assistant", 60)]

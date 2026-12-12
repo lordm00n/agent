@@ -31,7 +31,7 @@ class ExecutionContext:
     agent_id: str = ""
     session_id: str = ""
     run_id: str = ""
-    workspace: object = None  # SandboxWorkspace | None(get_current_time 等无状态工具不需要)
+    workspace: object = None  # Workspace | None
     source: str = "llm"  # llm | codemode(预留,本期不实现 codemode)
 
 

@@ -24,12 +24,12 @@ def test_registry_schemas_match_openai_format(tmp_path):
     schemas = default_registry(str(tmp_path)).schemas()
     assert schemas[0]["type"] == "function"
     fn = schemas[0]["function"]
-    assert fn["name"] == "get_current_time"
+    assert fn["name"] == "read"
     assert "description" in fn
     assert fn["parameters"]["type"] == "object"
-    # 验收标准:全部内置工具注册(5 个文件/系统工具 + skill + codemode)
+    # 验收标准:全部内置工具注册(4 个文件/系统工具 + skill + codemode,不含已移除的 get_current_time)
     assert {s["function"]["name"] for s in schemas} == {
-        "get_current_time", "read", "bash", "edit", "write", "skill", "codemode"
+        "read", "bash", "edit", "write", "skill", "codemode"
     }
 
 
@@ -90,12 +90,6 @@ async def test_execute_fn_exception_returns_error():
     assert "error" in result
 
 
-# 内置工具 get_current_time:返回形如 2026-10-24T03:32:00 的 ISO 时间
-async def test_builtin_get_current_time(tmp_path):
-    result = json.loads(await default_registry(str(tmp_path)).execute("get_current_time", {}))
-    assert "T" in result["result"]
-
-
 # 并发模式默认值:Tool 不显式传 execution_mode 时是 sequential ——
 # 保守默认,新工具忘声明自动走串行安全路径
 def test_execution_mode_defaults_to_sequential():
@@ -108,15 +102,16 @@ def test_execution_mode_defaults_to_sequential():
     assert tool.execution_mode == "sequential"
 
 
-# 内置工具的并发声明:只读工具(read/skill/get_current_time)可并发,
+# 内置工具的并发声明:只读工具(read/skill)可并发,
 # codemode 为 parallel(否则 dispatcher 串行锁被脚本全程占用导致嵌套自锁),
-# 有副作用的(write/edit/bash)必须串行;未知工具名查不到返回 None
+# 有副作用的(write/edit/bash)必须串行;未知/已移除工具名查不到返回 None
 def test_builtin_execution_modes(tmp_path):
     reg = default_registry(str(tmp_path))
-    for name in ("read", "skill", "get_current_time", "codemode"):
+    for name in ("read", "skill", "codemode"):
         assert reg.execution_mode(name) == "parallel", name
     for name in ("write", "edit", "bash"):
         assert reg.execution_mode(name) == "sequential", name
+    assert reg.execution_mode("get_current_time") is None
     assert reg.execution_mode("nope") is None
 
 

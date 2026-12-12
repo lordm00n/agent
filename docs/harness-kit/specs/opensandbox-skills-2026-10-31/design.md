@@ -67,7 +67,7 @@ graph LR
 - 新增领域包 `server/sandbox/` 与 `server/storage/`,不设 `services/`(守 `backend-logic-placement`);OpenSandbox 与七牛 SDK 类型只许出现在各自适配层。
 - `ToolDispatcher` 持有工具定义表与 `ExecutionContext{user_id, agent_id, session_id, run_id, workspace, source}`;负责查工具、参数校验、授权、sequential 串行锁、异常收敛为结构化 `ToolOutcome{ok, value, error}`。具体业务仍在各 `Tool.fn`(如 read 分页、edit 唯一性校验)。
 - `ToolRegistry` 变薄:按上下文生成 LLM schemas,`execute()` 调 dispatcher 后序列化为既有 `{result}`/`{error}` JSON 字符串;`agent/loop.py` 接口与消息落库契约不变。`RunState` 持有本 run 的 registry,`_before_request` 的 token 估算改用它。
-- `get_current_time` 仍是宿主无状态工具;其余五个工具绑 `SandboxWorkspace`。文件工具路径以 `/workspace` 为根并拒绝规范化后逃逸;`bash` 在沙箱内执行,保留 30s 默认超时与 64KB 输出截断。
+- 内置工具均绑 `SandboxWorkspace`。文件工具路径以 `/workspace` 为根并拒绝规范化后逃逸;`bash` 在沙箱内执行,保留 30s 默认超时与 64KB 输出截断。
 
 ## 4. 时序
 

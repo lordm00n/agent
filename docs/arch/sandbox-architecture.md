@@ -153,7 +153,6 @@ flowchart LR
     REG --> DISP["ToolDispatcher.dispatch<br/>查工具/校验/串行锁/异常收敛"]
     DISP --> T1["read / write / edit / bash<br/>skill（读 catalog 快照）"]
     DISP --> T2["codemode 工具"]
-    DISP --> T3["get_current_time<br/>唯一宿主无状态工具"]
     T1 --> WS["SandboxWorkspace"]
     T2 -->|"写入 .codemode/&lt;id&gt;/<br/>runner.py + script.py + tools.json"| WS
     WS --> BG["沙箱内后台进程<br/>python3 runner.py --port --token"]

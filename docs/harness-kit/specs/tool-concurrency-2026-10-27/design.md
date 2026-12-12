@@ -31,7 +31,6 @@
 |---|---|---|
 | `read` | `parallel` | 纯读取,无副作用 |
 | `skill` | `parallel` | 只读 SKILL.md / 目录内静态文件,不写 |
-| `get_current_time` | `parallel` | 无状态纯函数 |
 | `write` | `sequential` | 写文件,并发写同文件会互相覆盖;与并发 read 会读到半截内容 |
 | `edit` | `sequential` | 读-改-写三步非原子,并发编辑同文件必丢修改 |
 | `bash` | `sequential` | 任意副作用(写文件/改环境/起进程),引擎层必须兜底 |
@@ -64,7 +63,6 @@ flowchart TD
 
 ```
 backend/server/tools/registry.py      # 修改: Tool 加 execution_mode 字段(默认 "sequential")
-backend/server/tools/builtin.py       # 修改: get_current_time 声明 parallel
 backend/server/tools/read.py          # 修改: 声明 parallel
 backend/server/skills/tool.py         # 修改: 声明 parallel
 backend/server/tools/write.py         # 修改: 显式声明 sequential(可读性,非必须)

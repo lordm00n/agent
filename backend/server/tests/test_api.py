@@ -88,13 +88,13 @@ async def test_run_streams_tool_events(session_factory):
     agent = await _make_agent(session_factory)
     llm = FakeLLM(
         [
-            [ToolCallDelta(index=0, id="c1", name="get_current_time", args_fragment=""), Finish(reason="tool_calls")],
+            [ToolCallDelta(index=0, id="c1", name="bash", args_fragment='{"command": "echo ok"}'), Finish(reason="tool_calls")],
             [TextDelta("done"), Finish(reason="stop")],
         ]
     )
     app = await _app(session_factory, llm)
     async with _client(app) as client:
-        resp = await _run(client, agent.id, "time?")
+        resp = await _run(client, agent.id, "run echo")
     kinds = [e["type"] for e in _parse_sse(resp.text)]
     assert kinds == ["tool_start", "tool_end", "text_delta", "done"]
 
