@@ -5,15 +5,17 @@
 */
 
 import { useEffect, useState } from 'react'
-import { ArrowLeft, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Box, Folder, Laptop, Plus, Sparkles, X } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { createAgent, deleteAgent, fetchSkill, fetchSkills, updateAgent } from '@/lib/api'
-import { validateAgentForm } from '@/lib/agents-state'
+import { addLocalDir, removeLocalDir, validateAgentForm } from '@/lib/agents-state'
+import { dirBasename } from '@/lib/chat-state'
 import { addBinding, removeBinding, setBindingVersion, unboundSkills } from '@/lib/skills-state'
 import type { Agent, SkillBindingInput, SkillDetail, SkillSummary } from '@/lib/types'
+import { LocalDirPickerDialog } from './LocalDirPickerDialog'
 
 export function AgentFormPage({
   agent,
@@ -28,6 +30,8 @@ export function AgentFormPage({
   const [bindings, setBindings] = useState<SkillBindingInput[]>(
     () => (agent?.skills ?? []).map((s) => ({ skill_id: s.skill_id, version_id: s.version_id })),
   )
+  const [localDirs, setLocalDirs] = useState<string[]>(() => agent?.local_dirs ?? [])
+  const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [library, setLibrary] = useState<SkillSummary[]>([])
   const [details, setDetails] = useState<Record<string, SkillDetail>>({})
 
@@ -74,8 +78,13 @@ export function AgentFormPage({
     setSubmitError(null)
     try {
       if (editing)
-        await updateAgent(agent.id, { name: name.trim(), agents_md: agentsMd, skills: bindings })
-      else await createAgent(name.trim(), agentsMd, bindings)
+        await updateAgent(agent.id, {
+          name: name.trim(),
+          agents_md: agentsMd,
+          skills: bindings,
+          local_dirs: localDirs,
+        })
+      else await createAgent(name.trim(), agentsMd, bindings, localDirs)
       onBack(true)
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '保存失败')
@@ -114,7 +123,7 @@ export function AgentFormPage({
           {editing ? agent.name : '新建 Agent'}
         </h1>
         <p className="mt-1 text-base text-muted-foreground">
-          {editing ? '修改名称、AGENTS.md 或绑定的 Skills' : '配置名称与 AGENTS.md，创建你的智能体'}
+          {editing ? '修改名称、Sandbox 配置或 Local 项目目录' : '配置名称、Sandbox 环境与 Local 项目目录，创建你的智能体'}
         </p>
       </div>
 
@@ -143,106 +152,186 @@ export function AgentFormPage({
           </span>
         </div>
 
-        <div className="flex flex-col gap-2">
-          <label htmlFor="agent-agents-md" className="text-sm font-medium">
-            AGENTS.md
-          </label>
-          <Textarea
-            id="agent-agents-md"
-            value={agentsMd}
-            onChange={(e) => setAgentsMd(e.target.value)}
-            placeholder={'以 Markdown 定义这个 Agent 的角色与项目约定，例如：\n# 角色\n你是一个资深工程师，专注发现代码缺陷与安全隐患…'}
-            className="field-sizing-fixed h-40 rounded-xl p-4 font-mono text-sm"
-          />
-          <span className={errors.agentsMd ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
-            {errors.agentsMd ?? '可选 · 最多 32000 个字符；运行时注入会话沙箱 /workspace/AGENTS.md，Agent 也可修改并回写'}
-          </span>
-        </div>
+        {/* Sandbox 配置区块:AGENTS.md + 绑定 Sandbox Skills */}
+        <section className="flex flex-col gap-5 rounded-xl border p-5">
+          <div className="flex items-center gap-2 border-b pb-3">
+            <span className="flex size-7 items-center justify-center rounded-lg bg-muted">
+              <Box className="size-4 text-foreground" />
+            </span>
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">Sandbox 配置</h2>
+              <p className="text-xs text-muted-foreground">
+                在隔离沙箱（/workspace）中运行的提示词与受管 Skills
+              </p>
+            </div>
+          </div>
 
-        {/* 绑定 Skills(设计稿 w7SfV/wNbzE):锁定具体版本,随保存一并提交,下个 run 生效 */}
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-medium">绑定 Skills</span>
-            <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">
-              已选 {bindings.length} 个
+          <div className="flex flex-col gap-2">
+            <label htmlFor="agent-agents-md" className="text-sm font-medium">
+              AGENTS.md
+            </label>
+            <Textarea
+              id="agent-agents-md"
+              value={agentsMd}
+              onChange={(e) => setAgentsMd(e.target.value)}
+              placeholder={'以 Markdown 定义这个 Agent 的角色与项目约定，例如：\n# 角色\n你是一个资深工程师，专注发现代码缺陷与安全隐患…'}
+              className="field-sizing-fixed h-40 rounded-xl p-4 font-mono text-sm"
+            />
+            <span className={errors.agentsMd ? 'text-xs text-destructive' : 'text-xs text-neutral-400'}>
+              {errors.agentsMd ?? '可选 · 最多 32000 个字符；运行时注入会话沙箱 /workspace/AGENTS.md，Agent 也可修改并回写'}
             </span>
           </div>
+
+          {/* 绑定 Skills(设计稿 w7SfV/wNbzE):锁定具体版本,随保存一并提交,下个 run 生效 */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium">绑定 Sandbox Skills</span>
+              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">
+                已选 {bindings.length} 个
+              </span>
+            </div>
+            <div className="rounded-xl border">
+              {bindings.length === 0 && (
+                <p className="px-4 py-3 text-[13px] text-muted-foreground">尚未绑定 Skill</p>
+              )}
+              {bindings.map((b) => {
+                const meta =
+                  library.find((s) => s.id === b.skill_id) ??
+                  agent?.skills?.find((s) => s.skill_id === b.skill_id)
+                const versions =
+                  details[b.skill_id]?.versions ??
+                  (meta && 'latest_version' in meta && meta.latest_version
+                    ? [meta.latest_version]
+                    : meta && 'version_id' in meta
+                      ? [{ id: meta.version_id, version_no: meta.version_no }]
+                      : [])
+                const current = versions.find((v) => v.id === b.version_id)
+                const latestNo = Math.max(0, ...versions.map((v) => v.version_no))
+                return (
+                  <div key={b.skill_id} className="flex items-center gap-3 border-b px-4 py-3 last:border-0">
+                    <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted">
+                      <Sparkles className="size-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">{meta?.name ?? b.skill_id}</span>
+                      <span className="block truncate text-[13px] text-muted-foreground">{meta?.description}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <select
+                        aria-label="选择版本"
+                        value={b.version_id}
+                        onChange={(e) => setBindings((prev) => setBindingVersion(prev, b.skill_id, e.target.value))}
+                        className="h-8 rounded-full border bg-card px-2 font-mono text-xs outline-none"
+                      >
+                        {versions.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            v{v.version_no}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="text-[11px] text-neutral-400">
+                        {current && current.version_no === latestNo ? '最新' : '锁定'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="移除"
+                      onClick={() => setBindings((prev) => removeBinding(prev, b.skill_id))}
+                      className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+                )
+              })}
+              <div className="flex items-center gap-2 px-4 py-3">
+                <select
+                  aria-label="从 Skill 库添加"
+                  value=""
+                  onChange={(e) => {
+                    const skill = library.find((s) => s.id === e.target.value)
+                    if (skill) addSkill(skill)
+                  }}
+                  className="h-9 flex-1 rounded-full border bg-card px-3 text-[13px] outline-none"
+                >
+                  <option value="">从 Sandbox Skill 库添加…</option>
+                  {unboundSkills(library, bindings).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}(v{s.latest_version?.version_no})
+                    </option>
+                  ))}
+                </select>
+                <span className="shrink-0 text-xs text-neutral-400">浏览库</span>
+              </div>
+            </div>
+            <span className="text-xs text-neutral-400">绑定具体版本；保存后，下一次运行会同步到该 Agent 的会话沙箱。</span>
+          </div>
+        </section>
+
+        {/* Local 配置区块:关联本机项目目录 */}
+        <section className="flex flex-col gap-4 rounded-xl border p-5">
+          <div className="flex items-center justify-between gap-2 border-b pb-3">
+            <div className="flex items-center gap-2">
+              <span className="flex size-7 items-center justify-center rounded-lg bg-muted">
+                <Laptop className="size-4 text-foreground" />
+              </span>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-foreground">Local 配置</h2>
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">
+                    已选 {localDirs.length} 个目录
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  关联本机项目目录；Local 会话以所选目录为工作目录，直接读取目录内 AGENTS.md 与本地 Skills
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0 rounded-full"
+              onClick={() => setDirPickerOpen(true)}
+            >
+              <Plus className="size-3.5" />
+              添加目录
+            </Button>
+          </div>
+
           <div className="rounded-xl border">
-            {bindings.length === 0 && (
-              <p className="px-4 py-3 text-[13px] text-muted-foreground">尚未绑定 Skill</p>
-            )}
-            {bindings.map((b) => {
-              const meta =
-                library.find((s) => s.id === b.skill_id) ??
-                agent?.skills?.find((s) => s.skill_id === b.skill_id)
-              const versions =
-                details[b.skill_id]?.versions ??
-                (meta && 'latest_version' in meta && meta.latest_version
-                  ? [meta.latest_version]
-                  : meta && 'version_id' in meta
-                    ? [{ id: meta.version_id, version_no: meta.version_no }]
-                    : [])
-              const current = versions.find((v) => v.id === b.version_id)
-              const latestNo = Math.max(0, ...versions.map((v) => v.version_no))
-              return (
-                <div key={b.skill_id} className="flex items-center gap-3 border-b px-4 py-3 last:border-0">
+            {localDirs.length === 0 ? (
+              <p className="px-4 py-3 text-[13px] text-muted-foreground">
+                尚未配置本地项目目录，点击右上角「添加目录」输入绝对路径或浏览本机文件夹
+              </p>
+            ) : (
+              localDirs.map((dir) => (
+                <div key={dir} className="flex items-center gap-3 border-b px-4 py-3 last:border-0">
                   <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted">
-                    <Sparkles className="size-4" />
+                    <Folder className="size-4" />
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium">{meta?.name ?? b.skill_id}</span>
-                    <span className="block truncate text-[13px] text-muted-foreground">{meta?.description}</span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    <select
-                      aria-label="选择版本"
-                      value={b.version_id}
-                      onChange={(e) => setBindings((prev) => setBindingVersion(prev, b.skill_id, e.target.value))}
-                      className="h-8 rounded-full border bg-card px-2 font-mono text-xs outline-none"
-                    >
-                      {versions.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          v{v.version_no}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="text-[11px] text-neutral-400">
-                      {current && current.version_no === latestNo ? '最新' : '锁定'}
+                    <span className="block truncate text-sm font-medium">{dirBasename(dir)}</span>
+                    <span className="block truncate font-mono text-xs text-muted-foreground" title={dir}>
+                      {dir}
                     </span>
                   </span>
                   <button
                     type="button"
-                    aria-label="移除"
-                    onClick={() => setBindings((prev) => removeBinding(prev, b.skill_id))}
+                    aria-label={`移除目录 ${dir}`}
+                    onClick={() => setLocalDirs((prev) => removeLocalDir(prev, dir))}
                     className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
                   >
                     <X className="size-4" />
                   </button>
                 </div>
-              )
-            })}
-            <div className="flex items-center gap-2 px-4 py-3">
-              <select
-                aria-label="从 Skill 库添加"
-                value=""
-                onChange={(e) => {
-                  const skill = library.find((s) => s.id === e.target.value)
-                  if (skill) addSkill(skill)
-                }}
-                className="h-9 flex-1 rounded-full border bg-card px-3 text-[13px] outline-none"
-              >
-                <option value="">从 Skill 库添加…</option>
-                {unboundSkills(library, bindings).map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}(v{s.latest_version?.version_no})
-                  </option>
-                ))}
-              </select>
-              <span className="shrink-0 text-xs text-neutral-400">浏览库</span>
-            </div>
+              ))
+            )}
           </div>
-          <span className="text-xs text-neutral-400">绑定具体版本；保存后，下一次运行会同步到该 Agent 的会话沙箱。</span>
-        </div>
+          <span className="text-xs text-neutral-400">
+            须为本机存在的绝对路径；Local 模式不写入沙箱对象存储，并自动扫描 &lt;项目&gt;/.agents/skills 与 ~/.agents/skills。
+          </span>
+        </section>
 
         {submitError && <p className="text-sm text-destructive">{submitError}</p>}
 
@@ -273,6 +362,13 @@ export function AgentFormPage({
           </div>
         )}
       </div>
+
+      <LocalDirPickerDialog
+        open={dirPickerOpen}
+        onOpenChange={setDirPickerOpen}
+        existingDirs={localDirs}
+        onSelect={(path) => setLocalDirs((prev) => addLocalDir(prev, path))}
+      />
 
       {/* 删除确认弹窗(设计稿 YA7Ci):radix Dialog 自带焦点管理与 ESC/遮罩关闭 */}
       <DialogPrimitive.Root open={confirmOpen} onOpenChange={setConfirmOpen}>

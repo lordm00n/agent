@@ -102,9 +102,9 @@ function SkillsList({
     <div className="flex flex-col gap-6 pb-10">
       <header className="flex items-center justify-between">
         <div>
-          <h1 className="font-heading text-3xl font-medium">Skills</h1>
+          <h1 className="font-heading text-3xl font-medium">Sandbox Skills</h1>
           <p className="mt-1 text-base text-muted-foreground">
-            管理可注入 Agent 的技能包：上传、版本与绑定关系
+            管理可注入 Agent 沙箱的技能包：上传、版本与绑定关系
           </p>
         </div>
         <Button size="lg" className="rounded-full" disabled={uploading} onClick={() => fileRef.current?.click()}>

@@ -11,8 +11,9 @@ import {
   consumeSseChunk,
   createAgent,
   deleteAgent,
-  fetchAgent,
   deleteSession,
+  fetchAgent,
+  fetchLocalDirectories,
   fetchSessionDetail,
   fetchSessions,
   parseSseFrame,
@@ -207,10 +208,41 @@ it('updateAgent patches only provided fields', async () => {
   )
   vi.stubGlobal('fetch', fetchMock)
 
-  await updateAgent('a', { name: '新名' })
+  await updateAgent('a', { name: '新名', local_dirs: ['/work/a'] })
   expect(fetchMock).toHaveBeenCalledWith(
     '/api/v1/agents/a',
-    expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ name: '新名' }) }),
+    expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ name: '新名', local_dirs: ['/work/a'] }) }),
+  )
+  vi.unstubAllGlobals()
+})
+
+// 场景 12:fetchLocalDirectories 透传 path 与 show_hidden 查询参数;startRun 透传 Local mode 与 workspace_dir
+it('fetches local directories and forwards local mode in startRun', async () => {
+  const fetchMock = vi.fn().mockImplementation(async (path: string) => {
+    if (path.startsWith('/api/v1/local/directories')) {
+      return new Response(JSON.stringify({ current: '/work', parent: '/', directories: [] }), { status: 200 })
+    }
+    return sseResponse('data: {"type":"done","seq":1,"status":"completed"}\n\n', {
+      'x-session-id': 's-loc',
+      'x-run-id': 'r-loc',
+    })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const dirRes = await fetchLocalDirectories('/work', true)
+  expect(dirRes.current).toBe('/work')
+  expect(fetchMock).toHaveBeenCalledWith(
+    '/api/v1/local/directories?path=%2Fwork&show_hidden=true',
+    expect.anything(),
+  )
+
+  await startRun('agt_1', null, 'hello', () => {}, { mode: 'local', workspaceDir: '/work/proj' })
+  expect(fetchMock).toHaveBeenCalledWith(
+    '/api/v1/agents/agt_1/runs',
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ content: 'hello', mode: 'local', workspace_dir: '/work/proj' }),
+    }),
   )
   vi.unstubAllGlobals()
 })

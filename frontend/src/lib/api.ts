@@ -8,8 +8,10 @@ import { authedFetch } from './auth'
 
 import type {
   Agent,
+  LocalDirectoriesResponse,
   RunStatusResult,
   SessionDetail,
+  SessionMode,
   SessionSummary,
   SkillBindingInput,
   SkillDetail,
@@ -89,10 +91,22 @@ export async function startRun(
   sessionId: string | null,
   content: string,
   onEvent: (event: SseEvent) => void,
-  opts?: { onStart?: (sessionId: string, runId: string) => void; signal?: AbortSignal },
+  opts?: {
+    mode?: SessionMode
+    workspaceDir?: string | null
+    onStart?: (sessionId: string, runId: string) => void
+    signal?: AbortSignal
+  },
 ): Promise<{ sessionId: string; runId: string }> {
-  const body: { content: string; session_id?: string } = { content }
+  const body: {
+    content: string
+    session_id?: string
+    mode?: SessionMode
+    workspace_dir?: string
+  } = { content }
   if (sessionId !== null) body.session_id = sessionId
+  if (opts?.mode) body.mode = opts.mode
+  if (opts?.workspaceDir) body.workspace_dir = opts.workspaceDir
   const res = await authedFetch(`/api/v1/agents/${agentId}/runs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -152,17 +166,38 @@ export async function deleteSession(id: string): Promise<void> {
   if (!res.ok) throw new Error(await errorMessage(res))
 }
 
-/** POST /api/v1/agents 创建 Agent;skills 有绑定才带(随保存一并提交)。 */
+/** GET /api/v1/local/directories:只读浏览本机子目录(path 为空默认返回 Home)。 */
+export async function fetchLocalDirectories(
+  path?: string,
+  showHidden = false,
+): Promise<LocalDirectoriesResponse> {
+  const params = new URLSearchParams()
+  if (path) params.set('path', path)
+  if (showHidden) params.set('show_hidden', 'true')
+  const qs = params.toString()
+  const res = await authedFetch(`/api/v1/local/directories${qs ? `?${qs}` : ''}`)
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** POST /api/v1/agents 创建 Agent;skills/local_dirs 有配置才带(随保存一并提交)。 */
 export async function createAgent(
   name: string,
   agentsMd: string,
   skills: SkillBindingInput[] = [],
+  localDirs: string[] = [],
 ): Promise<Agent> {
-  const payload: { name: string; agents_md: string; skills?: SkillBindingInput[] } = {
+  const payload: {
+    name: string
+    agents_md: string
+    skills?: SkillBindingInput[]
+    local_dirs?: string[]
+  } = {
     name,
     agents_md: agentsMd,
   }
   if (skills.length) payload.skills = skills
+  if (localDirs.length) payload.local_dirs = localDirs
   const res = await authedFetch('/api/v1/agents', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -175,7 +210,7 @@ export async function createAgent(
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; agents_md?: string; skills?: SkillBindingInput[] },
+  fields: { name?: string; agents_md?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',

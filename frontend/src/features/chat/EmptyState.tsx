@@ -13,9 +13,13 @@ const EXAMPLES = [
 
 export function EmptyState({
   agentName,
+  canSend = true,
+  disabledReason,
   onSend,
 }: {
   agentName: string
+  canSend?: boolean
+  disabledReason?: string
   onSend: (text: string) => void
 }) {
   return (
@@ -26,7 +30,7 @@ export function EmptyState({
       <div>
         <div className="font-heading text-xl font-semibold text-foreground">{agentName}</div>
         <div className="mt-1 text-center text-sm text-muted-foreground">
-          有什么可以帮你的?下面是几个示例问题
+          {canSend ? '有什么可以帮你的?下面是几个示例问题' : (disabledReason ?? '请先完成运行环境配置')}
         </div>
       </div>
       <div className="mt-2 flex w-full max-w-md flex-col gap-2">
@@ -34,7 +38,9 @@ export function EmptyState({
           <button
             key={q}
             type="button"
-            className="rounded-xl border bg-card px-4 py-2.5 text-left text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            disabled={!canSend}
+            title={!canSend ? disabledReason : undefined}
+            className="rounded-xl border bg-card px-4 py-2.5 text-left text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             onClick={() => onSend(q)}
           >
             {q}

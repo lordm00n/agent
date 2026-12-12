@@ -26,3 +26,31 @@ export function validateAgentForm(
   if (agentsMd.length > 32000) errors.agentsMd = '最多 32000 个字符'
   return errors
 }
+
+/** 本地目录路径前端校验:强制非空且以 / 开头的绝对路径(不接受相对路径与 ~)。 */
+export function validateLocalDirInput(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return '请输入绝对路径'
+  if (trimmed.startsWith('~') || !trimmed.startsWith('/')) {
+    return '请输入以 / 开头的绝对路径（不支持相对路径或 ~）'
+  }
+  return null
+}
+
+function normalizeDirPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '/') return '/'
+  return trimmed.replace(/\/+$/, '')
+}
+
+/** 添加本地项目目录:去除多余尾斜杠并保序去重。 */
+export function addLocalDir(dirs: string[], path: string): string[] {
+  const normalized = normalizeDirPath(path)
+  if (!normalized || dirs.includes(normalized)) return dirs
+  return [...dirs, normalized]
+}
+
+/** 移除指定本地项目目录。 */
+export function removeLocalDir(dirs: string[], path: string): string[] {
+  return dirs.filter((d) => d !== path)
+}

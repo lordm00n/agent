@@ -1,11 +1,11 @@
 /*
 会话列表栏(「对话」Tab 下的二级栏,无品牌行与全站导航):白底、左上/左下 16px
 圆角(透出底层灰,与 Agent 详情页 mjsSz 同规则,不得与全站侧栏同底色)、右发丝线。
-自上而下:「当前 Agent」标签、筛选 Select(药丸底)、新建按钮、列表(弹性高度)、
-分隔线 + 持久化提示。Agent 加载失败时显示错误与重试。
+按 Sandbox 与各本地项目目录分组,分组头支持折叠、完整路径 tooltip 与 + 快捷新建。
 */
 
-import { Plus } from 'lucide-react'
+import { useState } from 'react'
+import { Box, ChevronDown, ChevronRight, Folder, Plus } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -16,8 +16,9 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { groupConversations } from '@/lib/chat-state'
+import type { Agent, Conversation, SessionMode } from '@/lib/types'
 import { ConversationListItem } from './ConversationListItem'
-import type { Agent, Conversation } from '@/lib/types'
 
 export function ConversationSidebar({
   agents,
@@ -41,9 +42,16 @@ export function ConversationSidebar({
   activeId: string | null
   agentName: (id: string) => string
   onSelect: (id: string) => void
-  onNew: () => void
+  onNew: (opts?: { mode?: SessionMode; workspaceDir?: string | null }) => void
   onDelete: (id: string) => void
 }) {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const groups = groupConversations(conversations, { agentFilter, agents })
+
+  const toggleGroup = (key: string) => {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
   return (
     <div className="flex h-full w-[300px] shrink-0 flex-col rounded-l-2xl border-r bg-card">
       <div className="p-4 pb-3">
@@ -74,7 +82,7 @@ export function ConversationSidebar({
           type="button"
           className="mt-2 w-full rounded-full"
           disabled={!agents || agents.length === 0}
-          onClick={onNew}
+          onClick={() => onNew()}
         >
           <Plus className="size-4" />
           新建对话
@@ -86,16 +94,70 @@ export function ConversationSidebar({
         <span>{conversations.length}</span>
       </div>
       <div className="flex-1 overflow-y-auto px-2 pb-2">
-        {conversations.map((c) => (
-          <ConversationListItem
-            key={c.id}
-            conversation={c}
-            agentName={agentName(c.agentId)}
-            active={c.id === activeId}
-            onSelect={() => onSelect(c.id)}
-            onDelete={() => onDelete(c.id)}
-          />
-        ))}
+        {groups.map((group) => {
+          const isCollapsed = Boolean(collapsed[group.key])
+          return (
+            <div key={group.key} className="mb-2 last:mb-0">
+              <div
+                className="group/hdr flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/60"
+                title={group.workspaceDir ?? 'Sandbox 运行模式'}
+              >
+                <button
+                  type="button"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleGroup(group.key)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  {isCollapsed ? (
+                    <ChevronRight className="size-3.5 shrink-0" />
+                  ) : (
+                    <ChevronDown className="size-3.5 shrink-0" />
+                  )}
+                  {group.mode === 'sandbox' ? (
+                    <Box className="size-3.5 shrink-0" />
+                  ) : (
+                    <Folder className="size-3.5 shrink-0" />
+                  )}
+                  <span className="truncate font-medium text-neutral-600">{group.label}</span>
+                  <span className="shrink-0 text-[11px] text-neutral-400">
+                    {group.conversations.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`在 ${group.label} 中新建对话`}
+                  title={`在 ${group.label} 中新建对话`}
+                  disabled={!agents || agents.length === 0}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onNew({ mode: group.mode, workspaceDir: group.workspaceDir })
+                  }}
+                  className="shrink-0 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </div>
+              {!isCollapsed && (
+                <div className="mt-0.5 pl-1">
+                  {group.conversations.length === 0 ? (
+                    <p className="px-3 py-1.5 text-xs text-neutral-400">暂无对话，点击 + 新建</p>
+                  ) : (
+                    group.conversations.map((c) => (
+                      <ConversationListItem
+                        key={c.id}
+                        conversation={c}
+                        agentName={agentName(c.agentId)}
+                        active={c.id === activeId}
+                        onSelect={() => onSelect(c.id)}
+                        onDelete={() => onDelete(c.id)}
+                      />
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
       </div>
 
       <Separator />

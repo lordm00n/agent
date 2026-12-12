@@ -16,7 +16,7 @@ export type SidebarTab = 'chat' | 'agents' | 'skills' | 'settings'
 const NAV: { id: SidebarTab; label: string; icon: typeof Bot }[] = [
   { id: 'chat', label: '对话', icon: MessageSquare },
   { id: 'agents', label: 'Agents', icon: Bot },
-  { id: 'skills', label: 'Skills', icon: Sparkles },
+  { id: 'skills', label: 'Sandbox Skills', icon: Sparkles },
   { id: 'settings', label: '设置', icon: Settings },
 ]
 

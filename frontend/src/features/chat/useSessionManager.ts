@@ -19,12 +19,13 @@ import {
 } from '@/lib/api'
 import {
   applyEvent,
+  canSendInConversation,
   createConversation,
   deriveTitle,
   entriesFromRuns,
   resolveAgentForNew,
 } from '@/lib/chat-state'
-import type { Agent, Conversation, SessionSummary, SseEvent } from '@/lib/types'
+import type { Agent, Conversation, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
 
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
 const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
@@ -57,6 +58,8 @@ export function useSessionManager(tabActive: boolean) {
             id: s.id,
             agentId: s.agent_id,
             title: s.title,
+            mode: s.mode ?? 'sandbox',
+            workspaceDir: s.workspace_dir ?? null,
             createdAt: Date.parse(s.created_at),
             updatedAt: Date.parse(s.updated_at),
             entries: [],
@@ -73,6 +76,8 @@ export function useSessionManager(tabActive: boolean) {
           ...old,
           agentId: s.agent_id,
           title: s.title,
+          mode: s.mode ?? old.mode,
+          workspaceDir: s.workspace_dir !== undefined ? s.workspace_dir : old.workspaceDir,
           updatedAt: Date.parse(s.updated_at),
           runStatus: s.latest_run_status,
           activeRunId: s.active_run_id,
@@ -105,6 +110,8 @@ export function useSessionManager(tabActive: boolean) {
         ...c,
         agentId: detail.agent_id,
         title: detail.title,
+        mode: detail.mode ?? c.mode,
+        workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
         entries: entriesFromRuns(detail.runs),
         loaded: true,
         runStatus: latest?.status ?? null,
@@ -210,18 +217,35 @@ export function useSessionManager(tabActive: boolean) {
     if (conv && !conv.isDraft && !conv.loaded) void openSession(id)
   }
 
-  const newConversation = () => {
+  const newConversation = (opts?: { mode?: SessionMode; workspaceDir?: string | null }) => {
     if (!agents) return
-    const agentId = resolveAgentForNew(agentFilter, agents)
+    let agentId = resolveAgentForNew(agentFilter, agents)
+    if (agentFilter === 'all' && opts?.mode === 'local' && opts.workspaceDir) {
+      const owner = agents.find((a) => (a.local_dirs ?? []).includes(opts.workspaceDir!))
+      if (owner) agentId = owner.id
+    }
     if (!agentId) return
-    const draft = createConversation(agentId)
+    const draft = createConversation(agentId, opts)
     setConversations((prev) => [draft, ...prev])
     setActiveId(draft.id)
+  }
+
+  const updateDraftEnvironment = (mode: SessionMode, workspaceDir: string | null) => {
+    if (!activeId) return
+    update(activeId, (c) => {
+      if (!c.isDraft) return c
+      return {
+        ...c,
+        mode,
+        workspaceDir: mode === 'local' ? workspaceDir : null,
+      }
+    })
   }
 
   const send = (text: string) => {
     const conv = conversations.find((c) => c.id === activeId)
     if (!conv || conv.phase === 'streaming') return
+    if (!canSendInConversation(conv).ok) return
     const localId = conv.id
     let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
     update(localId, (c) => ({
@@ -248,6 +272,8 @@ export function useSessionManager(tabActive: boolean) {
             }
           },
           {
+            mode: conv.isDraft ? conv.mode : undefined,
+            workspaceDir: conv.isDraft && conv.mode === 'local' ? conv.workspaceDir : undefined,
             onStart: (sessionId, runId) => {
               boundId = sessionId
               runBySession.current.set(sessionId, runId)
@@ -263,7 +289,7 @@ export function useSessionManager(tabActive: boolean) {
           },
         )
       } catch (err) {
-        // 流开始前的 HTTP 错误(404 agent 已删 / 409 并发):notice 明示,不吞错
+        // 流开始前的 HTTP 错误(400 未配置目录 / 404 agent 已删 / 409 并发 / 503 目录缺失):notice 明示,不吞错
         const message = err instanceof Error ? err.message : '请求失败'
         update(boundId, (c) => ({
           ...c,
@@ -342,6 +368,7 @@ export function useSessionManager(tabActive: boolean) {
     agentName,
     onSelect: selectSession,
     onNew: newConversation,
+    onDraftEnvChange: updateDraftEnvironment,
     onDelete: removeConversation,
     onSend: send,
     onStop: stop,

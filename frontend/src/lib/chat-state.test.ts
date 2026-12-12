@@ -9,10 +9,13 @@ import { expect, it } from 'vitest'
 
 import {
   applyEvent,
+  canSendInConversation,
   createConversation,
   deriveTitle,
+  dirBasename,
   entriesFromRuns,
   formatRelativeTime,
+  groupConversations,
   resolveAgentForNew,
 } from './chat-state'
 import type { Conversation, RunRecord } from './types'
@@ -230,15 +233,55 @@ it('formats relative time by distance', () => {
   expect(formatRelativeTime(t('2026-09-01T12:00:00'), now)).toBe('2026-09-01')
 })
 
-// 场景 13:创建草稿的初始状态 —— 未落库(isDraft)、无标题、idle、无历史权威字段
-it('creates a blank draft conversation', () => {
+// 场景 13:创建草稿的初始状态 —— 未落库(isDraft)、默认 sandbox、可预填 local 与目录
+it('creates a blank draft conversation with optional local mode', () => {
   const c = createConversation('agt_1')
   expect(c).toMatchObject({
     agentId: 'agt_1',
     title: null,
+    mode: 'sandbox',
+    workspaceDir: null,
     entries: [],
     phase: 'idle',
     isDraft: true,
     lastSeq: 0,
   })
+  const localDraft = createConversation('agt_1', { mode: 'local', workspaceDir: '/Users/dev/repo' })
+  expect(localDraft.mode).toBe('local')
+  expect(localDraft.workspaceDir).toBe('/Users/dev/repo')
+})
+
+// 场景 14:dirBasename —— 提取目录显示名,兼容尾部斜杠与根目录
+it('extracts display basename from absolute directory path', () => {
+  expect(dirBasename('/Users/dev/projects/agent')).toBe('agent')
+  expect(dirBasename('/Users/dev/projects/agent/')).toBe('agent')
+  expect(dirBasename('/')).toBe('/')
+})
+
+// 场景 15:会话分组 —— 固定先 Sandbox 再各本地目录;单 Agent 筛选时已配置空目录保留为空分组,被移除目录的历史会话仍保留分组
+it('groups conversations into Sandbox and local directory sections', () => {
+  const agents = [
+    { id: 'a1', name: 'Bot', agents_md_hash: '', is_default: true, local_dirs: ['/work/proj-a', '/work/empty-dir'] },
+  ]
+  const cSbx = createConversation('a1')
+  const cLocA = createConversation('a1', { mode: 'local', workspaceDir: '/work/proj-a' })
+  const cLocOld = createConversation('a1', { mode: 'local', workspaceDir: '/work/removed-dir' })
+
+  const groups = groupConversations([cSbx, cLocA, cLocOld], { agentFilter: 'a1', agents })
+  expect(groups.map((g) => g.key)).toEqual(['sandbox', 'local:/work/proj-a', 'local:/work/empty-dir', 'local:/work/removed-dir'])
+  expect(groups[0].conversations).toEqual([cSbx])
+  expect(groups[1].conversations).toEqual([cLocA])
+  expect(groups[2].conversations).toEqual([])
+  expect(groups[3].conversations).toEqual([cLocOld])
+})
+
+// 场景 16:发送前置校验 —— Sandbox 可直发,Local 未选目录禁止发送并给出明确提示,选定目录后放行
+it('validates whether active conversation can send messages', () => {
+  expect(canSendInConversation(null).ok).toBe(false)
+  expect(canSendInConversation(createConversation('a1'))).toEqual({ ok: true })
+  const localNoDir = createConversation('a1', { mode: 'local', workspaceDir: null })
+  expect(canSendInConversation(localNoDir).ok).toBe(false)
+  expect(canSendInConversation(localNoDir).reason).toContain('目录')
+  const localWithDir = createConversation('a1', { mode: 'local', workspaceDir: '/work/proj' })
+  expect(canSendInConversation(localWithDir)).toEqual({ ok: true })
 })

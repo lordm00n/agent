@@ -11,6 +11,19 @@ export interface AuthResponse {
   user: User
 }
 
+export type SessionMode = 'sandbox' | 'local'
+
+export interface LocalDirectoryEntry {
+  name: string
+  path: string
+}
+
+export interface LocalDirectoriesResponse {
+  current: string
+  parent: string | null
+  directories: LocalDirectoryEntry[]
+}
+
 export interface Agent {
   id: string
   name: string
@@ -18,6 +31,7 @@ export interface Agent {
   agents_md?: string | null // 正文仅详情/创建/更新响应有;列表为 null
   is_default: boolean
   skills?: SkillBinding[]
+  local_dirs?: string[]
 }
 
 /** Agent 绑定的 Skill 版本(AgentOut.skills)。 */
@@ -116,6 +130,8 @@ export interface SessionSummary {
   id: string
   agent_id: string
   title: string
+  mode?: SessionMode
+  workspace_dir?: string | null
   created_at: string
   updated_at: string
   latest_run_status: RunStatus | null
@@ -151,6 +167,8 @@ export interface SessionDetail {
   id: string
   agent_id: string
   title: string
+  mode?: SessionMode
+  workspace_dir?: string | null
   created_at: string
   updated_at: string
   runs: RunRecord[]
@@ -167,6 +185,8 @@ export interface Conversation {
   id: string
   agentId: string
   title: string | null
+  mode: SessionMode
+  workspaceDir: string | null
   createdAt: number
   updatedAt: number
   entries: Entry[]

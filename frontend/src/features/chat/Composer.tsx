@@ -1,26 +1,50 @@
 /*
-输入区:多行自适应 Textarea,Enter 发送、Shift+Enter 换行;空文本禁用发送,
-流式中主按钮变「停止」。容器圆角 16 白底描边,占位文案带 Agent 名。
+输入区:多行自适应 Textarea,Enter 发送、Shift+Enter 换行;空文本或 Local 未选目录时禁用发送
+并展示明确原因。下方运行环境栏:草稿态可切换 Sandbox / Local 与选择本地目录(弹窗列 Agent 的
+local_dirs,为空时提供跳转编辑 Agent 入口);落库后切换为只读标识。
 */
 
 import { useRef, useState } from 'react'
-import { ArrowUp, Square } from 'lucide-react'
+import { ArrowUp, Box, Check, Folder, Square } from 'lucide-react'
+import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { dirBasename } from '@/lib/chat-state'
+import type { SessionMode } from '@/lib/types'
+import { cn } from '@/lib/utils'
 
 export function Composer({
   agentName,
   streaming,
+  isDraft,
+  mode,
+  workspaceDir,
+  agentLocalDirs,
+  canSend,
+  sendDisabledReason,
+  onModeChange,
+  onWorkspaceDirChange,
+  onEditAgent,
   onSend,
   onStop,
 }: {
   agentName: string
   streaming: boolean
+  isDraft: boolean
+  mode: SessionMode
+  workspaceDir: string | null
+  agentLocalDirs: string[]
+  canSend: boolean
+  sendDisabledReason?: string
+  onModeChange: (mode: SessionMode) => void
+  onWorkspaceDirChange: (dir: string) => void
+  onEditAgent: () => void
   onSend: (text: string) => void
   onStop: () => void
 }) {
   const [text, setText] = useState('')
+  const [dirDialogOpen, setDirDialogOpen] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   // 多行自适应:每次输入重算高度,封顶 160px
@@ -33,14 +57,14 @@ export function Composer({
 
   const send = () => {
     const content = text.trim()
-    if (!content || streaming) return
+    if (!content || streaming || !canSend) return
     onSend(content)
     setText('')
     requestAnimationFrame(resize)
   }
 
   return (
-    <div className="mx-auto w-full max-w-[768px] px-6 pb-6">
+    <div className="mx-auto w-full max-w-[768px] px-6 pb-5">
       <div className="flex items-end gap-2 rounded-2xl border bg-card px-3 py-2">
         <Textarea
           ref={textareaRef}
@@ -74,17 +98,198 @@ export function Composer({
             type="button"
             size="icon"
             aria-label="发送"
+            title={!canSend ? sendDisabledReason : undefined}
             className="rounded-full"
-            disabled={!text.trim()}
+            disabled={!text.trim() || !canSend}
             onClick={send}
           >
             <ArrowUp className="size-4" />
           </Button>
         )}
       </div>
-      <div className="mt-1.5 px-1 text-right text-xs text-muted-foreground/60">
-        Enter 发送 · Shift + Enter 换行
+
+      {/* Composer 下方运行环境栏 */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex flex-wrap items-center gap-2">
+          {isDraft ? (
+            <>
+              <div
+                role="radiogroup"
+                aria-label="运行模式"
+                className="inline-flex items-center rounded-full bg-muted p-0.5 text-xs"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === 'sandbox'}
+                  onClick={() => onModeChange('sandbox')}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors',
+                    mode === 'sandbox'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <Box className="size-3.5" />
+                  Sandbox
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === 'local'}
+                  onClick={() => onModeChange('local')}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors',
+                    mode === 'local'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <Folder className="size-3.5" />
+                  Local
+                </button>
+              </div>
+
+              {mode === 'local' && (
+                <button
+                  type="button"
+                  onClick={() => setDirDialogOpen(true)}
+                  title={workspaceDir ?? '选择本地项目目录'}
+                  className={cn(
+                    'inline-flex max-w-[260px] items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors hover:bg-muted',
+                    workspaceDir
+                      ? 'border-border bg-card text-foreground'
+                      : 'border-dashed border-neutral-400 bg-card text-muted-foreground',
+                  )}
+                >
+                  <Folder className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {workspaceDir ? dirBasename(workspaceDir) : '选择项目目录…'}
+                  </span>
+                </button>
+              )}
+
+              {!canSend && sendDisabledReason && (
+                <span role="status" className="text-xs text-amber-600">
+                  {sendDisabledReason}
+                </span>
+              )}
+            </>
+          ) : (
+            <span
+              className="inline-flex max-w-[320px] items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs text-neutral-600"
+              title={mode === 'local' && workspaceDir ? workspaceDir : 'Sandbox 运行模式(已锁定)'}
+            >
+              {mode === 'local' ? (
+                <>
+                  <Folder className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    Local · {workspaceDir ? dirBasename(workspaceDir) : '未知目录'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Box className="size-3.5 shrink-0" />
+                  <span>Sandbox</span>
+                </>
+              )}
+            </span>
+          )}
+        </div>
+
+        <span className="text-xs text-muted-foreground/60">Enter 发送 · Shift + Enter 换行</span>
       </div>
+
+      {/* Local 目录选择弹窗(列出当前 Agent 已配置的 local_dirs) */}
+      <DialogPrimitive.Root open={dirDialogOpen} onOpenChange={setDirDialogOpen}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/40" />
+          <DialogPrimitive.Content className="fixed top-1/2 left-1/2 z-50 w-[460px] max-w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-card p-6 shadow-lg">
+            <DialogPrimitive.Title className="font-heading text-lg font-medium">
+              选择本地项目目录
+            </DialogPrimitive.Title>
+            <DialogPrimitive.Description className="mt-1 text-xs text-muted-foreground">
+              仅可从「{agentName}」已关联的本机目录中选择；会话发送首条消息后目录即锁定。
+            </DialogPrimitive.Description>
+
+            <div className="mt-4">
+              {agentLocalDirs.length === 0 ? (
+                <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed px-4 py-6 text-center">
+                  <Folder className="size-6 text-muted-foreground" />
+                  <div>
+                    <p className="text-sm font-medium text-foreground">当前 Agent 尚未配置本地项目目录</p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      请先在 Agent 配置页的「Local 配置」中添加至少一个本机项目目录
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    className="rounded-full"
+                    onClick={() => {
+                      setDirDialogOpen(false)
+                      onEditAgent()
+                    }}
+                  >
+                    前往编辑 Agent
+                  </Button>
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-y-auto rounded-xl border divide-y">
+                  {agentLocalDirs.map((dir) => {
+                    const selected = dir === workspaceDir
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        onClick={() => {
+                          onWorkspaceDirChange(dir)
+                          setDirDialogOpen(false)
+                        }}
+                        className={cn(
+                          'flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-muted',
+                          selected && 'bg-muted/70',
+                        )}
+                      >
+                        <Folder className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium text-foreground">
+                            {dirBasename(dir)}
+                          </span>
+                          <span className="block truncate font-mono text-xs text-muted-foreground" title={dir}>
+                            {dir}
+                          </span>
+                        </span>
+                        {selected && <Check className="size-4 shrink-0 text-foreground" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              {agentLocalDirs.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="rounded-full"
+                  onClick={() => {
+                    setDirDialogOpen(false)
+                    onEditAgent()
+                  }}
+                >
+                  管理目录
+                </Button>
+              )}
+              <DialogPrimitive.Close asChild>
+                <Button type="button" variant="outline" className="rounded-full">
+                  关闭
+                </Button>
+              </DialogPrimitive.Close>
+            </div>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
     </div>
   )
 }

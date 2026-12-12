@@ -10,20 +10,35 @@ import type {
   Entry,
   RunRecord,
   RunStatus,
+  SessionMode,
   SseEvent,
   ToolStatus,
 } from './types'
+
+export interface ConversationGroup {
+  key: string
+  mode: SessionMode
+  workspaceDir: string | null
+  label: string
+  conversations: Conversation[]
+}
 
 let seq = 0
 /** 前端本地 id,不复用后端 id(除 tool entry 必须用后端 tool_call id 回填)。 */
 const nextId = () => `e${++seq}`
 
-export function createConversation(agentId: string): Conversation {
+export function createConversation(
+  agentId: string,
+  opts?: { mode?: SessionMode; workspaceDir?: string | null },
+): Conversation {
   const now = Date.now()
+  const mode: SessionMode = opts?.mode ?? 'sandbox'
   return {
     id: crypto.randomUUID(),
     agentId,
     title: null,
+    mode,
+    workspaceDir: mode === 'local' ? (opts?.workspaceDir ?? null) : null,
     createdAt: now,
     updatedAt: now,
     entries: [],
@@ -35,6 +50,72 @@ export function createConversation(agentId: string): Conversation {
     lastSeq: 0,
     compacting: false,
   }
+}
+
+/** 提取绝对路径的末尾目录名,根目录返回 /。 */
+export function dirBasename(path: string): string {
+  const trimmed = path.replace(/\/+$/, '')
+  if (!trimmed) return '/'
+  const idx = trimmed.lastIndexOf('/')
+  return idx === -1 ? trimmed : trimmed.slice(idx + 1)
+}
+
+/** 按运行环境分组:固定首位 Sandbox,其后依次为各本地项目目录。
+ * 筛选单 Agent 时其配置的空目录也显示为空分组;历史会话指向被移除目录时保留分组。 */
+export function groupConversations(
+  conversations: Conversation[],
+  opts: { agentFilter: string; agents: Agent[] | null },
+): ConversationGroup[] {
+  const sandboxConvs: Conversation[] = []
+  const localByDir = new Map<string, Conversation[]>()
+  const orderedDirs: string[] = []
+
+  const ensureDir = (dir: string) => {
+    if (!localByDir.has(dir)) {
+      localByDir.set(dir, [])
+      orderedDirs.push(dir)
+    }
+  }
+
+  if (opts.agentFilter !== 'all' && opts.agents) {
+    const selected = opts.agents.find((a) => a.id === opts.agentFilter)
+    for (const dir of selected?.local_dirs ?? []) ensureDir(dir)
+  }
+
+  for (const conv of conversations) {
+    if (conv.mode === 'local' && conv.workspaceDir) {
+      ensureDir(conv.workspaceDir)
+      localByDir.get(conv.workspaceDir)!.push(conv)
+    } else if (conv.mode === 'sandbox') {
+      sandboxConvs.push(conv)
+    } else {
+      // 未选目录的 Local 草稿先暂列在 Sandbox 分组旁或等待用户选目录(仍可通过 activeId 访问)
+      sandboxConvs.push(conv)
+    }
+  }
+
+  const groups: ConversationGroup[] = [
+    { key: 'sandbox', mode: 'sandbox', workspaceDir: null, label: 'Sandbox', conversations: sandboxConvs },
+  ]
+  for (const dir of orderedDirs) {
+    groups.push({
+      key: `local:${dir}`,
+      mode: 'local',
+      workspaceDir: dir,
+      label: dirBasename(dir),
+      conversations: localByDir.get(dir) ?? [],
+    })
+  }
+  return groups
+}
+
+/** 发送前置校验:Local 模式未选目录时禁用发送并给用户明确提示。 */
+export function canSendInConversation(conv: Conversation | null): { ok: boolean; reason?: string } {
+  if (!conv) return { ok: false, reason: '请先新建或选择一个对话' }
+  if (conv.mode === 'local' && !conv.workspaceDir) {
+    return { ok: false, reason: '请先在下方选择本地项目目录后再发送' }
+  }
+  return { ok: true }
 }
 
 /** 标题:折叠空白后按 Unicode 码点截前 10 字(与后端 derive_title 同规则);空消息返回 null。 */

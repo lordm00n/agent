@@ -87,7 +87,7 @@ function App() {
         }}
       />
       <div className={isChat ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <ChatPage tabActive={isChat} />
+        <ChatPage tabActive={isChat} onNavigate={navigate} />
       </div>
       <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
         <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />

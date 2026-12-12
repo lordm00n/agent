@@ -5,7 +5,13 @@ agents-state.ts 单测:列表搜索过滤与表单校验(信任边界)。
 
 import { expect, it } from 'vitest'
 
-import { filterAgents, validateAgentForm } from './agents-state'
+import {
+  addLocalDir,
+  filterAgents,
+  removeLocalDir,
+  validateAgentForm,
+  validateLocalDirInput,
+} from './agents-state'
 import type { Agent } from './types'
 
 const agents: Agent[] = [
@@ -42,4 +48,23 @@ it('validateAgentForm enforces length limits', () => {
 // 场景 5:合法表单返回空对象(无错误)
 it('validateAgentForm passes valid input', () => {
   expect(validateAgentForm('翻译官', '你负责翻译')).toEqual({})
+})
+
+// 场景 6:本地目录输入校验 —— 拒绝空串、相对路径与 ~ 路径,接受以 / 开头的绝对路径
+it('validateLocalDirInput requires an absolute path without tilde', () => {
+  expect(validateLocalDirInput('')).toBeTruthy()
+  expect(validateLocalDirInput('   ')).toBeTruthy()
+  expect(validateLocalDirInput('relative/path')).toBeTruthy()
+  expect(validateLocalDirInput('~/projects/app')).toBeTruthy()
+  expect(validateLocalDirInput('/Users/dev/app')).toBeNull()
+})
+
+// 场景 7:本地目录增删 —— 规范化尾部斜杠并保序去重,支持按路径移除
+it('addLocalDir deduplicates preserving order and removeLocalDir removes target', () => {
+  let dirs = addLocalDir([], '/Users/dev/app/')
+  dirs = addLocalDir(dirs, '/Users/dev/other')
+  dirs = addLocalDir(dirs, '/Users/dev/app')
+  expect(dirs).toEqual(['/Users/dev/app', '/Users/dev/other'])
+  expect(addLocalDir([], '/')).toEqual(['/'])
+  expect(removeLocalDir(dirs, '/Users/dev/app')).toEqual(['/Users/dev/other'])
 })
