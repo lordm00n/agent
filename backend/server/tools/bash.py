@@ -1,6 +1,6 @@
 """bash tool:沙箱内命令执行,超时与输出截断契约保持既有。"""
 
-from server.sandbox.workspace import SandboxWorkspace
+from server.sandbox.workspace import Workspace
 
 from .registry import Tool
 
@@ -8,7 +8,7 @@ DEFAULT_TIMEOUT = 30
 DEFAULT_MAX_OUTPUT = 64 * 1024
 
 
-def make_bash_tool(workspace: SandboxWorkspace, timeout: float = DEFAULT_TIMEOUT, max_output: int = DEFAULT_MAX_OUTPUT) -> Tool:
+def make_bash_tool(workspace: Workspace, timeout: float = DEFAULT_TIMEOUT, max_output: int = DEFAULT_MAX_OUTPUT) -> Tool:
     async def fn(args: dict) -> dict:
         cmd_timeout = args.get("timeout_seconds", timeout)
         exit_code, output = await workspace.run(args["command"], cmd_timeout)
@@ -17,10 +17,16 @@ def make_bash_tool(workspace: SandboxWorkspace, timeout: float = DEFAULT_TIMEOUT
             output = output[:max_output] + "\n[output truncated]"
         return {"exit_code": exit_code, "output": output, "truncated": truncated}
 
+    location = (
+        f"locally in {workspace.root}"
+        if workspace.mode == "local"
+        else "inside the sandbox workspace (/workspace)"
+    )
+
     return Tool(
         name="bash",
         description=(
-            "Run a shell command inside the sandbox workspace (/workspace) and return "
+            f"Run a shell command {location} and return "
             "{exit_code, output} with stdout+stderr merged. "
             f"Kills the process after timeout_seconds (default {DEFAULT_TIMEOUT}s). "
             f"Output beyond {DEFAULT_MAX_OUTPUT // 1024}KB is truncated."

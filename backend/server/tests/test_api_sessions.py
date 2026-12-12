@@ -223,3 +223,83 @@ async def test_legacy_chat_path_gone(session_factory, tmp_path):
     async with _client(app) as client:
         resp = await client.post(f"/api/v1/agents/{agent.id}/chat", json={"messages": []})
         assert resp.status_code == 404
+
+
+# Local Session 创建、列表/详情返回 mode 与 workspace_dir、续聊忽略入参覆盖保持锁定、移除配置目录后旧会话仍可续聊
+async def test_local_session_api_create_resume_and_mode_lock(session_factory, tmp_path):
+    import os
+
+    project = tmp_path / "repo"
+    project.mkdir()
+    real_project = os.path.realpath(str(project))
+    llm = FakeLLM([
+        [TextDelta("r1"), Finish(reason="stop")],
+        [TextDelta("r2"), Finish(reason="stop")],
+        [TextDelta("r3"), Finish(reason="stop")],
+    ])
+    app, _user, agent = await _app(session_factory, llm, tmp_path)
+    async with _client(app) as client:
+        assert (await client.patch(f"/api/v1/agents/{agent.id}", json={"local_dirs": [str(project)]})).status_code == 200
+
+        # 默认建 Sandbox 会话
+        sbx = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "hello sbx"})
+        assert sbx.status_code == 200
+        sbx_sid = sbx.headers["x-session-id"]
+        sbx_detail = (await client.get(f"/api/v1/sessions/{sbx_sid}")).json()
+        assert sbx_detail["mode"] == "sandbox" and sbx_detail["workspace_dir"] is None
+
+        # 建 Local 会话
+        loc = await client.post(
+            f"/api/v1/agents/{agent.id}/runs",
+            json={"content": "hello local", "mode": "local", "workspace_dir": str(project)},
+        )
+        assert loc.status_code == 200
+        loc_sid = loc.headers["x-session-id"]
+
+        listed = {s["id"]: s for s in (await client.get("/api/v1/sessions")).json()}
+        assert listed[loc_sid]["mode"] == "local"
+        assert listed[loc_sid]["workspace_dir"] == real_project
+
+        # Agent 移除该目录后,已有 Local 会话仍可续聊且忽略试图改成 sandbox 的入参
+        assert (await client.patch(f"/api/v1/agents/{agent.id}", json={"local_dirs": []})).status_code == 200
+        resumed = await client.post(
+            f"/api/v1/agents/{agent.id}/runs",
+            json={"session_id": loc_sid, "content": "follow up", "mode": "sandbox", "workspace_dir": "/tmp"},
+        )
+        assert resumed.status_code == 200
+        loc_detail = (await client.get(f"/api/v1/sessions/{loc_sid}")).json()
+        assert loc_detail["mode"] == "local" and loc_detail["workspace_dir"] == real_project
+
+
+# Local Session 校验错误:缺 workspace_dir 400、未在 agent.local_dirs 配置 400、目录在磁盘消失 503
+async def test_local_session_api_errors_400_and_503(session_factory, tmp_path):
+    import shutil
+
+    configured = tmp_path / "configured"
+    unconfigured = tmp_path / "unconfigured"
+    configured.mkdir()
+    unconfigured.mkdir()
+
+    app, _user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with _client(app) as client:
+        assert (await client.patch(f"/api/v1/agents/{agent.id}", json={"local_dirs": [str(configured)]})).status_code == 200
+
+        # 缺 workspace_dir → 400
+        r1 = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "hi", "mode": "local"})
+        assert r1.status_code == 400
+
+        # 未配置的目录 → 400
+        r2 = await client.post(
+            f"/api/v1/agents/{agent.id}/runs",
+            json={"content": "hi", "mode": "local", "workspace_dir": str(unconfigured)},
+        )
+        assert r2.status_code == 400
+
+        # 已配置但从磁盘被删 → 503
+        shutil.rmtree(configured)
+        r3 = await client.post(
+            f"/api/v1/agents/{agent.id}/runs",
+            json={"content": "hi", "mode": "local", "workspace_dir": str(configured)},
+        )
+        assert r3.status_code == 503
+

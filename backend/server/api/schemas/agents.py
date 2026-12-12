@@ -10,18 +10,20 @@ class AgentCreate(BaseModel):
     name: str = Field(min_length=1)
     agents_md: str = Field(default="", max_length=AGENTS_MD_MAX_CHARS)
     skills: list[SkillBindingIn] = []
+    local_dirs: list[str] = []
 
 
 class AgentUpdate(BaseModel):
-    """PATCH 语义:字段可选,只传要改的;skills 传了即整表替换绑定。"""
+    """PATCH 语义:字段可选,只传要改的;skills/local_dirs 传了即整表替换。"""
 
     name: str | None = Field(default=None, min_length=1)
     agents_md: str | None = Field(default=None, max_length=AGENTS_MD_MAX_CHARS)
     skills: list[SkillBindingIn] | None = None
+    local_dirs: list[str] | None = None
 
 
 class AgentOut(BaseModel):
-    """Agent 的对外视图(含绑定的 skills 版本)。
+    """Agent 的对外视图(含绑定的 skills 版本与关联的本地项目目录)。
 
     agents_md 正文仅在单个 GET/创建/更新时回填;列表为 None(避免逐个下载对象存储)。
     """
@@ -34,3 +36,4 @@ class AgentOut(BaseModel):
     agents_md: str | None = None
     is_default: bool
     skills: list[SkillBindingOut] = []
+    local_dirs: list[str] = []

@@ -647,3 +647,148 @@ async def test_start_run_waiter_cancelled_releases_lock_ref(session_factory, tmp
     await _collect(manager.subscribe(run1, 0))
     await _wait_status(session_factory, run1)
     assert manager._start_locks == {} and manager._start_lock_refs == {}
+
+
+# 同进程 Sandbox(含 Mock)与 Local Session 共存互不干扰;Local 不写 sandbox_bindings / session_skill_states
+async def test_sandbox_and_local_coexist_in_same_runner(session_factory, tmp_path):
+    import os
+    from server.db import sandboxes as sandbox_store
+
+    project = tmp_path / "my-project"
+    project.mkdir()
+    (project / "hello.txt").write_text("from-local", encoding="utf-8")
+
+    llm = FakeLLM([
+        [TextDelta("sbx ok"), Finish(reason="stop")],
+        [
+            ToolCallDelta(index=0, id="c1", name="read", args_fragment='{"path":"hello.txt"}'),
+            Finish(reason="tool_calls"),
+        ],
+        [TextDelta("local ok"), Finish(reason="stop")],
+    ])
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "coexist-user", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot")
+        await agent_store.replace_local_dirs(s, agent.id, [os.path.realpath(str(project))])
+
+    manager = RunManager(
+        session_factory=session_factory,
+        llm=llm,
+        registry=None,
+        workspace_root=str(tmp_path),
+        model="test-model",
+    )
+
+    sbx_sid, sbx_rid = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="in sbx")
+    await _collect(manager.subscribe(sbx_rid, 0))
+    await _wait_status(session_factory, sbx_rid)
+
+    loc_sid, loc_rid = await manager.start_run(
+        user_id=user.id, agent_id=agent.id, session_id=None, content="in local",
+        mode="local", workspace_dir=str(project),
+    )
+    await _collect(manager.subscribe(loc_rid, 0))
+    await _wait_status(session_factory, loc_rid)
+
+    async with session_factory() as s:
+        assert await sandbox_store.get_binding(s, sbx_sid) is not None
+        assert await sandbox_store.get_binding(s, loc_sid) is None
+        assert await sandbox_store.get_skill_state(s, loc_sid) is None
+        loc_sess = await store.get_owned_session(s, user.id, loc_sid)
+        assert loc_sess.mode == "local" and loc_sess.workspace_dir == os.path.realpath(str(project))
+    # Local run 读到了本地项目里的 hello.txt
+    assert any("from-local" in str(m.get("content", "")) for m in llm.requests[-1])
+
+
+# Local 模式只读 <cwd>/AGENTS.md(不碰对象存储、运行中修改不回写),缺失时不报错;双根 skills 项目覆盖 home;允许多 Session 同目录
+async def test_local_run_agents_md_readonly_skills_and_shared_dir(session_factory, tmp_path, monkeypatch):
+    import os
+    from server.storage.local import LocalObjectStorage
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("# local rules", encoding="utf-8")
+    fake_home = tmp_path / "home"
+    (project / ".agents" / "skills" / "dup").mkdir(parents=True)
+    (project / ".agents" / "skills" / "dup" / "SKILL.md").write_text("---\nname: dup\ndescription: from-proj\n---\nP")
+    (fake_home / ".agents" / "skills" / "dup").mkdir(parents=True)
+    (fake_home / ".agents" / "skills" / "dup" / "SKILL.md").write_text("---\nname: dup\ndescription: from-home\n---\nH")
+    (fake_home / ".agents" / "skills" / "home-skill").mkdir(parents=True)
+    (fake_home / ".agents" / "skills" / "home-skill" / "SKILL.md").write_text("---\nname: home-skill\ndescription: home-desc\n---\nU")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    storage = LocalObjectStorage(tmp_path / "obj")
+    llm = FakeLLM([
+        [
+            ToolCallDelta(index=0, id="c1", name="write", args_fragment='{"path":"AGENTS.md","content":"# edited"}'),
+            Finish(reason="tool_calls"),
+        ],
+        [TextDelta("done1"), Finish(reason="stop")],
+        [TextDelta("done2"), Finish(reason="stop")],
+    ])
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "local-user", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot", agents_md_hash="remote-should-not-touch")
+        await agent_store.replace_local_dirs(s, agent.id, [os.path.realpath(str(project))])
+
+    manager = RunManager(
+        session_factory=session_factory, llm=llm, registry=None,
+        workspace_root=str(tmp_path), model="test-model", storage=storage,
+    )
+    sid1, rid1 = await manager.start_run(
+        user_id=user.id, agent_id=agent.id, session_id=None, content="edit",
+        mode="local", workspace_dir=str(project),
+    )
+    await _collect(manager.subscribe(rid1, 0))
+    await _wait_status(session_factory, rid1)
+
+    # system prompt 含项目 AGENTS.md 与双根 skills(项目覆盖 home)
+    sys_content = llm.requests[0][0]["content"]
+    assert "# local rules" in sys_content
+    assert "from-proj" in sys_content and "from-home" not in sys_content
+    assert "home-skill" in sys_content
+    # run 结束不回写对象存储,DB agents_md_hash 保持原样
+    async with session_factory() as s:
+        refreshed = await agent_store.get_agent(s, agent.id)
+    assert refreshed.agents_md_hash == "remote-should-not-touch"
+    assert not list((tmp_path / "obj").rglob("*"))
+
+    # 删除 AGENTS.md 后同目录再建第二个 Local Session:不报错且允许共享目录
+    (project / "AGENTS.md").unlink()
+    sid2, rid2 = await manager.start_run(
+        user_id=user.id, agent_id=agent.id, session_id=None, content="second",
+        mode="local", workspace_dir=str(project),
+    )
+    await _collect(manager.subscribe(rid2, 0))
+    await _wait_status(session_factory, rid2)
+    assert sid1 != sid2
+
+
+# Local Session 续聊时项目目录已被删除 → RunSetupFailed(路由转 503)
+async def test_local_run_missing_directory_raises_setup_failed(session_factory, tmp_path):
+    import os
+    import shutil
+
+    project = tmp_path / "gone-soon"
+    project.mkdir()
+    llm = FakeLLM([[TextDelta("ok"), Finish(reason="stop")]])
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "gone-user", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot")
+        await agent_store.replace_local_dirs(s, agent.id, [os.path.realpath(str(project))])
+
+    manager = RunManager(
+        session_factory=session_factory, llm=llm, registry=None,
+        workspace_root=str(tmp_path), model="test-model",
+    )
+    sid, rid = await manager.start_run(
+        user_id=user.id, agent_id=agent.id, session_id=None, content="hi",
+        mode="local", workspace_dir=str(project),
+    )
+    await _collect(manager.subscribe(rid, 0))
+    await _wait_status(session_factory, rid)
+
+    shutil.rmtree(project)
+    with pytest.raises(RunSetupFailed):
+        await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="again")
+

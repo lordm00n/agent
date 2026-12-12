@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
+from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace, Workspace
 from server.skills.loader import SkillCatalog
 
 from .bash import make_bash_tool
@@ -22,7 +22,7 @@ def _get_current_time(args: dict) -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def build_registry(workspace: SandboxWorkspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
+def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
     """组装一个 run 的 registry:get_current_time 宿主无状态,其余绑 workspace。"""
     dispatcher = ToolDispatcher(context or ExecutionContext(workspace=workspace))
     reg = ToolRegistry(dispatcher)

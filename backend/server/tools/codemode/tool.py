@@ -8,23 +8,26 @@
 
 import asyncio
 import json
+import logging
 import secrets
+import shlex
 import time
 from pathlib import Path
 
 from websockets.asyncio.client import connect as ws_connect
 
-from server.sandbox.workspace import SandboxWorkspace
+from server.sandbox.workspace import Workspace
 from server.tools.dispatcher import Tool, ToolDispatcher
 
 from .declarations import render_declarations, tool_specs
+
+logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64 * 1024
 MAX_FRAME = 16 * 1024 * 1024
 RUNNER_SOURCE = Path(__file__).with_name("runner.py").read_text(encoding="utf-8")
 
-_DESCRIPTION_HEAD = """Run Python code that orchestrates the other tools inside the sandbox workspace.
-The code is the body of an async function: top-level `await` and `return` work; do not define an entry point or call asyncio.run().
+_DESCRIPTION_BODY = """The code is the body of an async function: top-level `await` and `return` work; do not define an entry point or call asyncio.run().
 - `await tools.<name>(...)` calls a tool asynchronously; use asyncio.gather(tools.<name>(...), ...) for concurrent calls.
 - `tools_sync.<name>(...)` has the same signature and return value but blocks; use it for sequential steps and plain helper functions.
 - Tool failures raise ToolError (catchable with try/except). print() output is collected; `return` a JSON-serializable value as the result.
@@ -55,9 +58,14 @@ def _output_text(state: dict) -> str:
     return text + "\n[output truncated]" if state["truncated"] else text
 
 
-def make_codemode_tool(workspace: SandboxWorkspace, dispatcher: ToolDispatcher, callable_tools: list[Tool]) -> Tool:
+def make_codemode_tool(workspace: Workspace, dispatcher: ToolDispatcher, callable_tools: list[Tool]) -> Tool:
     specs = tool_specs(callable_tools)
-    description = _DESCRIPTION_HEAD + "\n```python\n" + render_declarations(callable_tools) + "\n```"
+    head = (
+        f"Run Python code that orchestrates the other tools locally in {workspace.root}.\n"
+        if workspace.mode == "local"
+        else "Run Python code that orchestrates the other tools inside the sandbox workspace.\n"
+    )
+    description = head + _DESCRIPTION_BODY + "\n```python\n" + render_declarations(callable_tools) + "\n```"
     run_lock = asyncio.Lock()  # per-run 一把:同 run 同时只跑一个脚本
 
     async def fn(args: dict) -> dict:
@@ -122,16 +130,17 @@ async def _attempt(workspace, dispatcher, specs, code: str, state: dict) -> dict
     exec_id = secrets.token_hex(6)
     token = secrets.token_urlsafe(24)
     port = 20000 + secrets.randbelow(20000)
-    base = f".codemode/{exec_id}"
+    base = workspace.scratch_dir(exec_id)
+    runner_path = f"{base}/runner.py"
     handle = None
     conn = None
     tasks: set[asyncio.Task] = set()
     send_lock = asyncio.Lock()
     try:
-        await workspace.write_text(f"{base}/runner.py", RUNNER_SOURCE)
+        await workspace.write_text(runner_path, RUNNER_SOURCE)
         await workspace.write_text(f"{base}/script.py", code)
         await workspace.write_text(f"{base}/tools.json", json.dumps({"tools": specs}, ensure_ascii=False))
-        handle = await workspace.start_background(f"python3 {base}/runner.py --port {port} --token {token}")
+        handle = await workspace.start_background(f"python3 {shlex.quote(runner_path)} --port {port} --token {token}")
         endpoint = await workspace.endpoint(port)
         conn = await _connect(workspace, handle, endpoint)
         await conn.send(json.dumps({"v": 1, "type": "hello", "token": token}))
@@ -183,7 +192,7 @@ async def _attempt(workspace, dispatcher, specs, code: str, state: dict) -> dict
         try:
             await workspace.delete_dir(base)
         except Exception:
-            pass
+            logger.warning("failed to clean up codemode scratch dir %s", base, exc_info=True)
 
 
 async def _connect(workspace, handle, endpoint):

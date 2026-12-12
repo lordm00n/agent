@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.events import to_sse
-from server.agent.runner import RunConflict, RunNotFound, RunSetupFailed
+from server.agent.runner import RunBadRequest, RunConflict, RunNotFound, RunSetupFailed
 from server.api.deps import get_current_user, get_session
 from server.api.schemas.sessions import (
     CreateRunIn,
@@ -69,8 +69,15 @@ async def start_run(
     manager = request.app.state.run_manager
     try:
         session_id, run_id = await manager.start_run(
-            user_id=user.id, agent_id=agent_id, session_id=req.session_id, content=req.content
+            user_id=user.id,
+            agent_id=agent_id,
+            session_id=req.session_id,
+            content=req.content,
+            mode=req.mode,
+            workspace_dir=req.workspace_dir,
         )
+    except RunBadRequest as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     except RunNotFound as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
     except RunConflict as e:
@@ -94,6 +101,7 @@ async def list_sessions(
     return [
         SessionSummaryOut(
             id=sess.id, agent_id=sess.agent_id, title=sess.title,
+            mode=sess.mode, workspace_dir=sess.workspace_dir,
             created_at=sess.created_at, updated_at=sess.updated_at,
             latest_run_status=latest.status if latest is not None else None,
             active_run_id=active_id,
@@ -116,6 +124,7 @@ async def get_session_detail(
     grouped = msg_store.messages_by_run(await msg_store.list_session_messages(session, session_id))
     return SessionDetailOut(
         id=sess.id, agent_id=sess.agent_id, title=sess.title,
+        mode=sess.mode, workspace_dir=sess.workspace_dir,
         created_at=sess.created_at, updated_at=sess.updated_at,
         runs=[
             RunOut(

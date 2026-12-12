@@ -3,7 +3,7 @@
 
 import posixpath
 
-from server.sandbox.workspace import SandboxWorkspace
+from server.sandbox.workspace import Workspace
 from server.tools.registry import Tool
 
 from .expand import substitute_arguments
@@ -20,7 +20,7 @@ def _resolve_resource(skill: Skill, resource: str) -> str:
     return target
 
 
-def make_skill_tool(workspace: SandboxWorkspace, catalog: SkillCatalog, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
+def make_skill_tool(workspace: Workspace, catalog: SkillCatalog, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
     async def fn(args: dict) -> dict:
         skill = catalog.by_name(args["name"])
         if skill is None:

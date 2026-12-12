@@ -5,8 +5,10 @@
 同时供库导入的严格校验复用;运行时扫描宽容跳过坏 skill。
 """
 
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 _NAME_RE = re.compile(r"^[a-z0-9-]+$")
 MAX_NAME_LENGTH = 64
@@ -90,30 +92,56 @@ def validate_skill_text(text: str, fallback_name: str = "") -> Skill:
     return Skill(name=name, description=description, body=body, root="")
 
 
-async def scan_workspace_catalog(workspace, skills_root: str = SKILLS_REL_ROOT) -> SkillCatalog:
-    """扫描沙箱 skills 目录:含 SKILL.md 的目录即 skill,不再深入;隐藏目录跳过;同名先到先得。"""
-    files = await workspace.list_files(skills_root)
-    skill_files = sorted(f for f in files if f.endswith("/SKILL.md") or f == "SKILL.md")
-    found: dict[str, Skill] = {}
+async def _scan_root(workspace, root_path: str, found: dict[str, Skill]) -> None:
+    """扫描单个 skills 根目录,把未见过的合法 skill 写入 found(先到先得)。"""
+    root_resolved = workspace.resolve(root_path).rstrip("/")
+    prefix = root_resolved + "/"
+    files = await workspace.list_files(root_path)
+    candidates: list[tuple[str, str]] = []
+    for f in files:
+        full = workspace.resolve(f)
+        if not full.startswith(prefix):
+            continue
+        rel = full[len(prefix):]
+        if rel == "SKILL.md" or rel.endswith("/SKILL.md"):
+            candidates.append((rel, full))
+    candidates.sort(key=lambda item: item[0])
+
     skill_dirs: list[str] = []
-    for rel in skill_files:
-        parent_dir = rel.rsplit('/', 1)[0] if '/' in rel else ''
+    for rel, full in candidates:
+        parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
         # 含 SKILL.md 的目录即叶:其子目录里的 SKILL.md 是资源,不是独立 skill
-        if any(parent_dir == d or parent_dir.startswith(d + '/') for d in skill_dirs):
+        if any(parent_dir == d or (d and parent_dir.startswith(d + "/")) for d in skill_dirs):
+            continue
+        parts = rel.split("/")
+        if any(p.startswith(".") for p in parts[:-1]):
             continue
         skill_dirs.append(parent_dir)
-        # rel 相对 workspace 根:.agents/skills/<...>/SKILL.md
-        parts = rel.split("/")
-        if any(p.startswith(".") and p not in (".agents",) for p in parts[:-1]):
-            continue
         dir_name = parts[-2] if len(parts) >= 2 else ""
         try:
-            text = await workspace.read_text(rel)
+            text = await workspace.read_text(full)
         except Exception:
             continue
         parsed = parse_skill_text(text, fallback_name=dir_name)
         if parsed is None or parsed.name in found:
             continue
-        root = f"{workspace.root}/{rel.rsplit('/', 1)[0]}" if "/" in rel else workspace.root
-        found[parsed.name] = Skill(name=parsed.name, description=parsed.description, body=parsed.body, root=root)
+        skill_root = full.rsplit("/", 1)[0] if "/" in full else root_resolved
+        found[parsed.name] = Skill(name=parsed.name, description=parsed.description, body=parsed.body, root=skill_root)
+
+
+async def scan_workspace_catalog(workspace, skills_root: str = SKILLS_REL_ROOT) -> SkillCatalog:
+    """扫描沙箱 skills 目录:含 SKILL.md 的目录即 skill,不再深入;隐藏目录跳过;同名先到先得。"""
+    found: dict[str, Skill] = {}
+    await _scan_root(workspace, skills_root, found)
+    return SkillCatalog(skills=list(found.values()))
+
+
+async def scan_local_catalog(workspace, home_dir: str | None = None) -> SkillCatalog:
+    """Local 模式双根扫描:先项目 <cwd>/.agents/skills,再 ~/.agents/skills(同名项目优先)。"""
+    found: dict[str, Skill] = {}
+    project_skills = workspace.resolve(SKILLS_REL_ROOT)
+    user_skills = os.path.normpath(os.path.join(home_dir or str(Path.home()), SKILLS_REL_ROOT))
+    await _scan_root(workspace, project_skills, found)
+    if os.path.realpath(user_skills) != os.path.realpath(project_skills):
+        await _scan_root(workspace, user_skills, found)
     return SkillCatalog(skills=list(found.values()))

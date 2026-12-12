@@ -12,6 +12,7 @@ from server.api.schemas.skills import SkillBindingOut
 from server.db import agents as store
 from server.db import skills as skill_store
 from server.db.models import Agent
+from server.local.directories import validate_local_dirs
 from server.storage.base import StorageError
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def _storage(request: Request, required: bool = True):
 
 async def _out(session: AsyncSession, agent, agents_md: str | None = None) -> AgentOut:
     bindings = await skill_store.list_agent_skills(session, agent.id)
+    local_dirs = await store.list_local_dirs(session, agent.id)
     return AgentOut(
         id=agent.id, name=agent.name, agents_md_hash=agent.agents_md_hash, agents_md=agents_md,
         is_default=agent.is_default,
@@ -36,6 +38,7 @@ async def _out(session: AsyncSession, agent, agents_md: str | None = None) -> Ag
                             version_id=version.id, version_no=version.version_no, content_hash=version.content_hash)
             for _b, skill, version in bindings
         ],
+        local_dirs=local_dirs,
     )
 
 
@@ -55,6 +58,10 @@ async def create_agent(req: AgentCreate, request: Request, session: AsyncSession
             await skill_store.validate_bindings(session, [s.model_dump() for s in req.skills])
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
+    try:
+        local_dirs = validate_local_dirs(req.local_dirs)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     # 先发布对象再建行:对象哈希寻址,建行失败只留无害孤儿;反序会留下指向空对象的指针
     agent_id = Agent.new_id()
     agents_md_hash = ""
@@ -66,6 +73,8 @@ async def create_agent(req: AgentCreate, request: Request, session: AsyncSession
     agent = await store.create_agent(session, req.name, agents_md_hash=agents_md_hash, agent_id=agent_id)
     if req.skills:
         await _apply_skills(session, agent.id, req.skills)
+    if local_dirs:
+        await store.replace_local_dirs(session, agent.id, local_dirs)
     return await _out(session, agent, agents_md=req.agents_md or None)
 
 
@@ -96,9 +105,16 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
     fields = req.model_dump(exclude_unset=True)
     skills = fields.pop("skills", None)
     agents_md = fields.pop("agents_md", None)
+    raw_local_dirs = fields.pop("local_dirs", None)
     if skills is not None:
         try:
             await skill_store.validate_bindings(session, skills)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+    local_dirs = None
+    if raw_local_dirs is not None:
+        try:
+            local_dirs = validate_local_dirs(raw_local_dirs)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
     old_hash = existing.agents_md_hash
@@ -115,6 +131,8 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
     agent = await store.update_agent(session, agent_id, **fields) if fields else existing
     if skills is not None:
         await _apply_skills(session, agent_id, req.skills or [])
+    if local_dirs is not None:
+        await store.replace_local_dirs(session, agent_id, local_dirs)
     if agents_md is not None and old_hash and old_hash != new_hash:
         try:
             await delete_agents_md_object(_storage(request, required=False), agent_id, old_hash)

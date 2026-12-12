@@ -8,11 +8,13 @@ Runner 管「活着的 run」:每个活跃 run 一份 RunState(后台 task + 带
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from server.agent import compaction as comp
+from server.agent.agents_md import MAX_CHARS as AGENTS_MD_MAX_CHARS
 from server.agent.agents_md import sync_down as sync_agents_md_down
 from server.agent.agents_md import sync_up as sync_agents_md_up
 from server.agent.context import repair_run_messages, system_message, user_message
@@ -34,9 +36,10 @@ from server.db import sessions as store
 from server.db import skills as skill_store
 from server.db.models import ChatSession
 from server.llm.openai_client import Finish, TextDelta
+from server.local.workspace import LocalWorkspace
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
 from server.skills.expand import expand_skill_commands
-from server.skills.loader import scan_workspace_catalog
+from server.skills.loader import scan_local_catalog, scan_workspace_catalog
 from server.skills.prompt import render_skills_section
 from server.skills.sync import manifest_hash, sync_skills
 from server.tools.builtin import build_registry
@@ -49,12 +52,16 @@ class RunNotFound(Exception):
     """agent/session/run 不存在或不属于该用户 —— 路由统一转 404。"""
 
 
+class RunBadRequest(Exception):
+    """请求参数违反业务约束(如 Local 模式缺 workspace_dir 或未配置在 Agent 上)—— 路由转 400。"""
+
+
 class RunConflict(Exception):
     """同一 session 已有 running 的 run —— 路由转 409。"""
 
 
 class RunSetupFailed(Exception):
-    """沙箱创建或 skill 同步失败:路由转 503;此时不建正式记录、不调模型、不回退本地。"""
+    """沙箱/本地目录准备或 skill 同步失败:路由转 503;此时不建正式记录、不调模型、不回退本地。"""
 
 
 def derive_title(prompt: str) -> str:
@@ -132,10 +139,18 @@ class RunManager:
         if self._start_locks.get(session_id) is lock:
             del self._start_locks[session_id]
 
-    async def start_run(self, user_id: str, agent_id: str, session_id: str | None, content: str):
-        """校验归属/串行 → ensure 沙箱 → 同步 skills → 扫描/展开 → 建 run → 后台 task。
+    async def start_run(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str | None,
+        content: str,
+        mode: str = "sandbox",
+        workspace_dir: str | None = None,
+    ):
+        """校验归属/串行 → 准备工作区(Sandbox 或 Local) → 扫描/展开 → 建 run → 后台 task。
 
-        沙箱或同步失败抛 RunSetupFailed:此时不建 session/run/消息、不调模型(spec §2)。
+        准备失败抛 RunSetupFailed(503);参数约束失败抛 RunBadRequest(400)。
         返回 (session_id, run_id)。
         """
         # 锁 key 进锁前定:已有 session 用传入 id,新 session 预生成 id(随机 id 天然无争用)
@@ -146,13 +161,23 @@ class RunManager:
                 return await self._start_run_locked(
                     user_id=user_id, agent_id=agent_id, session_id=session_id,
                     out_session_id=out_session_id, content=content,
+                    mode=mode, workspace_dir=workspace_dir,
                 )
         finally:
             # 等待中被取消时锁未到手,也必须还引用,故放外层 finally
             self._release_start_lock(out_session_id, lock)
 
-    async def _start_run_locked(self, user_id: str, agent_id: str, session_id: str | None, out_session_id: str, content: str):
-        # 1) 先验归属与串行(新 session 已预生成 id,沙箱 ensure 要用它作稳定身份)
+    async def _start_run_locked(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str | None,
+        out_session_id: str,
+        content: str,
+        mode: str = "sandbox",
+        workspace_dir: str | None = None,
+    ):
+        # 1) 先验归属、模式与串行(新 session 已预生成 id,沙箱 ensure 要用它作稳定身份)
         async with self._factory() as s:
             agent = await agent_store.get_agent(s, agent_id)
             if agent is None:
@@ -167,34 +192,78 @@ class RunManager:
                 if session_id in self._active_by_session or await store.has_running_run(s, session_id):
                     raise RunConflict("session already has a running run")
                 history, history_seqs, latest = await self._history_view(s, session_id)
-            bindings = await skill_store.list_agent_skills(s, agent_id)
-            binding_pairs = [(skill, version) for _b, skill, version in bindings]
-            existing_binding = await sandbox_store.get_binding(s, out_session_id)
-            provider_id = existing_binding.provider_sandbox_id if existing_binding else None
-        # 2) ensure + 同步 + 扫描:任一步失败在建正式记录前收敛
-        try:
-            handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
-            async with self._factory() as s:
-                await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
-            if binding_pairs and self._storage is None:
-                raise RunSetupFailed("object storage is not configured for skill sync")
-            if self._storage is not None:
-                manifest = await sync_skills(handle.workspace, self._storage, binding_pairs)
+                effective_mode = sess_obj.mode
+                effective_dir = sess_obj.workspace_dir
+            else:
+                effective_mode = mode
+                if effective_mode == "local":
+                    if not workspace_dir or not workspace_dir.strip():
+                        raise RunBadRequest("workspace_dir is required for local mode")
+                    raw_dir = workspace_dir.strip()
+                    if not os.path.isabs(raw_dir):
+                        raise RunBadRequest(f"workspace_dir must be an absolute path: {raw_dir}")
+                    configured = await agent_store.list_local_dirs(s, agent_id)
+                    real_dir = os.path.realpath(raw_dir)
+                    if real_dir in configured:
+                        effective_dir = real_dir
+                    elif raw_dir in configured:
+                        effective_dir = raw_dir
+                    else:
+                        raise RunBadRequest(f"workspace_dir is not configured on agent: {raw_dir}")
+                else:
+                    effective_dir = None
+            if effective_mode == "sandbox":
+                bindings = await skill_store.list_agent_skills(s, agent_id)
+                binding_pairs = [(skill, version) for _b, skill, version in bindings]
+                existing_binding = await sandbox_store.get_binding(s, out_session_id)
+                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
+            else:
+                binding_pairs, provider_id = [], None
+
+        # 2) 按 session mode 分流准备工作区:任一步失败在建正式记录前收敛
+        agents_md_workspace = None
+        agents_md_base = ""
+        agents_md_remote = ""
+        if effective_mode == "local":
+            if not effective_dir or not os.path.isabs(effective_dir) or not os.path.isdir(effective_dir):
+                raise RunSetupFailed(f"local workspace directory does not exist: {effective_dir}")
+            try:
+                workspace = LocalWorkspace(effective_dir)
+                agents_md_text = (
+                    (await workspace.read_text("AGENTS.md"))[:AGENTS_MD_MAX_CHARS]
+                    if await workspace.exists("AGENTS.md")
+                    else ""
+                )
+                catalog = await scan_local_catalog(workspace)
+            except Exception as e:
+                raise RunSetupFailed(f"local workspace setup failed: {e}") from e
+        else:
+            try:
+                handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
+                workspace = handle.workspace
                 async with self._factory() as s:
-                    await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
-            catalog = await scan_workspace_catalog(handle.workspace)
-            if agents_md_hash and self._storage is None:
-                raise RunSetupFailed("object storage is not configured for AGENTS.md")
-            agents_md_text, agents_md_base = await sync_agents_md_down(
-                handle.workspace, self._storage, self._factory, agent_id
-            )
-            async with self._factory() as s:
-                refreshed = await agent_store.get_agent(s, agent_id)
-            agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
-        except RunSetupFailed:
-            raise
-        except Exception as e:
-            raise RunSetupFailed(f"sandbox setup failed: {e}") from e
+                    await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
+                if binding_pairs and self._storage is None:
+                    raise RunSetupFailed("object storage is not configured for skill sync")
+                if self._storage is not None:
+                    manifest = await sync_skills(workspace, self._storage, binding_pairs)
+                    async with self._factory() as s:
+                        await sandbox_store.upsert_skill_state(s, out_session_id, manifest, manifest_hash(manifest))
+                catalog = await scan_workspace_catalog(workspace)
+                if agents_md_hash and self._storage is None:
+                    raise RunSetupFailed("object storage is not configured for AGENTS.md")
+                agents_md_text, agents_md_base = await sync_agents_md_down(
+                    workspace, self._storage, self._factory, agent_id
+                )
+                async with self._factory() as s:
+                    refreshed = await agent_store.get_agent(s, agent_id)
+                agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
+                agents_md_workspace = workspace
+            except RunSetupFailed:
+                raise
+            except Exception as e:
+                raise RunSetupFailed(f"sandbox setup failed: {e}") from e
+
         # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
         expanded = expand_skill_commands(content, catalog)
         sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
@@ -217,17 +286,18 @@ class RunManager:
                 sess_obj, run = await store.create_session_and_run(
                     s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
                     title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
+                    mode=effective_mode, workspace_dir=effective_dir,
                 )
                 rows = await msg_store.list_session_messages(s, out_session_id)
             seqs = [None] * len(prefix) + [r.seq for r in rows]
         registry = self._registry or build_registry(
-            handle.workspace, catalog,
-            ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=handle.workspace),
+            workspace, catalog,
+            ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=workspace),
         )
         state = RunState(
             run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
             agent_id=agent_id, prompt=content, messages=messages,
-            agents_md_workspace=handle.workspace, agents_md_agent_id=agent_id,
+            agents_md_workspace=agents_md_workspace, agents_md_agent_id=agent_id,
             agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
         )
         if latest is not None:

@@ -10,14 +10,31 @@ from server.db import sandboxes as sandbox_store
 from server.db.models import ChatSession, Compaction, Message, Run
 
 
-async def create_session_and_run(session: AsyncSession, user_id: str, agent_id: str, title: str, prompt: str, initial_messages: list, session_id: str | None = None):
+async def create_session_and_run(
+    session: AsyncSession,
+    user_id: str,
+    agent_id: str,
+    title: str,
+    prompt: str,
+    initial_messages: list,
+    session_id: str | None = None,
+    mode: str = "sandbox",
+    workspace_dir: str | None = None,
+):
     """同事务建 session + 首个 run(seq=1, running) + 初始消息(按序逐条)。
 
     prompt 存用户原文(展示/标题),initial_messages 是实际发 LLM 的初始消息
     (新 session 时可含 hook 注入的 context 与首条 user)。
     session_id 可由调用方预生成(run 前要先按它 ensure 沙箱,见 runner)。
     """
-    sess = ChatSession(id=session_id or ChatSession.new_id(), user_id=user_id, agent_id=agent_id, title=title)
+    sess = ChatSession(
+        id=session_id or ChatSession.new_id(),
+        user_id=user_id,
+        agent_id=agent_id,
+        title=title,
+        mode=mode,
+        workspace_dir=workspace_dir,
+    )
     run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
     session.add_all([sess, run])
     await session.flush()

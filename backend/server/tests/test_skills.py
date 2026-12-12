@@ -299,3 +299,52 @@ async def test_skill_tool_registered_and_fenced(tmp_path):
     assert "skill" in {t.name for t in reg._tools.values()}
     result = json.loads(await reg.execute("skill", {"name": "ghost"}))
     assert "error" in result
+
+
+# ---------- Local 模式双根扫描 ----------
+
+# Local 双根扫描:同时发现 <project>/.agents/skills 与 ~/.agents/skills,同名 skill 项目目录优先覆盖 home;忽略隐藏子目录
+async def test_local_loader_scans_project_and_home_project_overrides(tmp_path, monkeypatch):
+    from server.local.workspace import LocalWorkspace
+    from server.skills.loader import scan_local_catalog
+
+    project = tmp_path / ".dotparent" / "project"
+    fake_home = tmp_path / "home"
+    _make_skill(project / ".agents" / "skills", "shared", "from project", "project body")
+    _make_skill(project / ".agents" / "skills", "proj-only", "project skill", "p")
+    _make_skill(project / ".agents" / "skills" / ".hidden", "secret", "hidden", "h")
+    _make_skill(fake_home / ".agents" / "skills", "shared", "from home", "home body")
+    _make_skill(fake_home / ".agents" / "skills", "home-only", "home skill", "u")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    catalog = await scan_local_catalog(LocalWorkspace(str(project)))
+    by_name = {s.name: s for s in catalog.skills}
+    assert set(by_name) == {"shared", "proj-only", "home-only"}
+    assert by_name["shared"].description == "from project"
+    assert by_name["shared"].body == "project body"
+    assert by_name["home-only"].description == "home skill"
+
+
+# Local 模式 skill 工具:可分别读取项目与 ~/.agents/skills 内的 resource,且仍拒绝 ../ 逃出 skill 目录
+async def test_local_skill_tool_reads_both_roots_and_blocks_escape(tmp_path, monkeypatch):
+    from server.local.workspace import LocalWorkspace
+    from server.skills.loader import scan_local_catalog
+
+    project = tmp_path / "project"
+    fake_home = tmp_path / "home"
+    p_dir = _make_skill(project / ".agents" / "skills", "proj-skill", "proj", "body")
+    (p_dir / "ref.txt").write_text("proj-ref", encoding="utf-8")
+    h_dir = _make_skill(fake_home / ".agents" / "skills", "home-skill", "home", "body")
+    (h_dir / "ref.txt").write_text("home-ref", encoding="utf-8")
+    (fake_home / ".agents" / "skills" / "leak.txt").write_text("secret", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    ws = LocalWorkspace(str(project))
+    catalog = await scan_local_catalog(ws)
+    tool = make_skill_tool(ws, catalog)
+
+    assert (await tool.fn({"name": "proj-skill", "resource": "ref.txt"}))["content"] == "proj-ref"
+    assert (await tool.fn({"name": "home-skill", "resource": "ref.txt"}))["content"] == "home-ref"
+    with pytest.raises(ValueError, match="outside"):
+        await tool.fn({"name": "home-skill", "resource": "../leak.txt"})
+

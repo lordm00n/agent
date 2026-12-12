@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKeyConstraint, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from server.db.base import Base
@@ -29,6 +29,8 @@ class ChatSession(Base):
     user_id: Mapped[str] = mapped_column(String(36), nullable=False)
     agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="sandbox")
+    workspace_dir: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -221,6 +223,26 @@ class Agent(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    @staticmethod
+    def new_id() -> str:
+        return str(uuid.uuid4())
+
+
+class AgentLocalDir(Base):
+    """Agent 关联的本机项目目录(无 FK,删除 Agent 时同步清理,与 agent_skills 风格一致)。"""
+
+    __tablename__ = "agent_local_dirs"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "path", name="uq_agent_local_dirs_agent_path"),
+        Index("idx_agent_local_dirs_agent_pos", "agent_id", "position"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    path: Mapped[str] = mapped_column(String(512), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     @staticmethod
     def new_id() -> str:

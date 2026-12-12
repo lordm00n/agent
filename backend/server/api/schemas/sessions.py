@@ -1,13 +1,18 @@
 """sessions/runs 接口 schemas(spec §5)。"""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
+
+SessionMode = Literal["sandbox", "local"]
 
 
 class CreateRunIn(BaseModel):
     session_id: str | None = None
     content: str
+    mode: SessionMode = "sandbox"
+    workspace_dir: str | None = None
 
     @field_validator("content")
     @classmethod
@@ -23,6 +28,8 @@ class SessionSummaryOut(BaseModel):
     id: str
     agent_id: str
     title: str
+    mode: SessionMode = "sandbox"
+    workspace_dir: str | None = None
     created_at: datetime
     updated_at: datetime
     latest_run_status: str | None = None
@@ -49,6 +56,8 @@ class SessionDetailOut(BaseModel):
     id: str
     agent_id: str
     title: str
+    mode: SessionMode = "sandbox"
+    workspace_dir: str | None = None
     created_at: datetime
     updated_at: datetime
     runs: list[RunOut] = []

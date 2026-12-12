@@ -117,3 +117,60 @@ async def test_create_agents_md_without_storage_503(session_factory):
         assert resp.status_code == 503
         resp = await c.post("/api/v1/agents", json={"name": "a"})
         assert resp.status_code == 201
+
+
+# local_dirs 创建/去重规范化/PATCH 缺省保留与传列表整表替换/删除联动清理
+async def test_agent_local_dirs_lifecycle(client, session_factory, tmp_path):
+    import os
+    from sqlalchemy import select
+    from server.db.models import AgentLocalDir
+
+    d1 = tmp_path / "proj-a"
+    d2 = tmp_path / "proj-b"
+    d1.mkdir()
+    d2.mkdir()
+    link = tmp_path / "proj-a-link"
+    link.symlink_to(d1)
+
+    resp = await client.post(
+        "/api/v1/agents",
+        json={"name": "local-bot", "local_dirs": [str(d1), str(link), str(d2)]},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    expected = [os.path.realpath(str(d1)), os.path.realpath(str(d2))]
+    assert body["local_dirs"] == expected
+
+    # PATCH 不传 local_dirs 时保持不变
+    patched_name = await client.patch(f"/api/v1/agents/{body['id']}", json={"name": "renamed"})
+    assert patched_name.status_code == 200
+    assert patched_name.json()["local_dirs"] == expected
+
+    # PATCH 传列表时整表替换
+    patched_dirs = await client.patch(f"/api/v1/agents/{body['id']}", json={"local_dirs": [str(d2)]})
+    assert patched_dirs.status_code == 200
+    assert patched_dirs.json()["local_dirs"] == [os.path.realpath(str(d2))]
+
+    # 列表与详情均带 local_dirs
+    listed = (await client.get("/api/v1/agents")).json()
+    assert listed[0]["local_dirs"] == [os.path.realpath(str(d2))]
+
+    # 删除 Agent 同步清理 agent_local_dirs
+    assert (await client.delete(f"/api/v1/agents/{body['id']}")).status_code == 204
+    async with session_factory() as s:
+        left = list((await s.execute(select(AgentLocalDir))).scalars())
+    assert left == []
+
+
+# local_dirs 非绝对路径 / ~ / 不存在目录 → 创建与更新均返回 400 并附具体路径错误
+async def test_agent_local_dirs_rejects_invalid_paths(client, tmp_path):
+    for bad in ("rel/path", "~/code", str(tmp_path / "missing")):
+        resp = await client.post("/api/v1/agents", json={"name": "bad", "local_dirs": [bad]})
+        assert resp.status_code == 400
+        assert bad in resp.json()["detail"]
+
+    created = (await client.post("/api/v1/agents", json={"name": "ok"})).json()
+    resp = await client.patch(f"/api/v1/agents/{created['id']}", json={"local_dirs": ["~/nope"]})
+    assert resp.status_code == 400
+    assert "~/nope" in resp.json()["detail"]
+

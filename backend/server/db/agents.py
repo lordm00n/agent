@@ -1,9 +1,9 @@
 """agents 表的存取层(store):唯一碰 SQL 的地方,模块级 async 函数,session 由调用方传入。"""
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import Agent
+from server.db.models import Agent, AgentLocalDir
 
 # 默认 agent 用固定 id,seed 幂等 + 客户端可硬编码依赖
 DEFAULT_AGENT_ID = "00000000-0000-0000-0000-000000000001"
@@ -47,10 +47,27 @@ async def update_agent(session: AsyncSession, agent_id: str, **fields) -> Agent 
     return agent
 
 
+async def list_local_dirs(session: AsyncSession, agent_id: str) -> list[str]:
+    result = await session.execute(
+        select(AgentLocalDir.path)
+        .where(AgentLocalDir.agent_id == agent_id)
+        .order_by(AgentLocalDir.position, AgentLocalDir.id)
+    )
+    return list(result.scalars())
+
+
+async def replace_local_dirs(session: AsyncSession, agent_id: str, paths: list[str]) -> None:
+    await session.execute(delete(AgentLocalDir).where(AgentLocalDir.agent_id == agent_id))
+    for idx, path in enumerate(paths):
+        session.add(AgentLocalDir(id=AgentLocalDir.new_id(), agent_id=agent_id, path=path, position=idx))
+    await session.commit()
+
+
 async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
     agent = await get_agent(session, agent_id)
     if agent is None:
         return False
+    await session.execute(delete(AgentLocalDir).where(AgentLocalDir.agent_id == agent_id))
     await session.delete(agent)
     await session.commit()
     return True

@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
-from server.api.routes import agents, auth, sessions, skills
+from server.api.routes import agents, auth, local, sessions, skills
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.llm.openai_client import OpenAIClient
@@ -68,4 +68,5 @@ def create_app(
     app.include_router(agents.router)
     app.include_router(sessions.router)
     app.include_router(skills.router)
+    app.include_router(local.router)
     return app
