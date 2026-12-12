@@ -9,6 +9,7 @@
 
 import asyncio
 import posixpath
+import shlex
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -295,11 +296,9 @@ class OpenSandboxBackend:
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     async def exists(self, path: str) -> bool:
-        try:
-            info = await self._sandbox.files.get_file_info([path])
-            return path in (info or {})
-        except Exception:
-            return False
+        # 用 test -e 替代 get_file_info:文件不存在时 execd 返回 404 会导致 SDK 打印误导性 ERROR 堆栈
+        exit_code, _ = await self.run(f"test -e {shlex.quote(path)}", 10)
+        return exit_code == 0
 
     async def run(self, command: str, timeout_seconds: float) -> tuple[int | None, str]:
         from datetime import timedelta

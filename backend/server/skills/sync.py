@@ -36,8 +36,11 @@ def manifest_hash(manifest: dict) -> str:
 
 
 async def _read_managed(workspace) -> dict:
+    path = f"{SKILLS_REL_ROOT}/{MANIFEST_NAME}"
+    if not await workspace.exists(path):
+        return {"skills": {}}
     try:
-        raw = await workspace.read_text(f"{SKILLS_REL_ROOT}/{MANIFEST_NAME}")
+        raw = await workspace.read_text(path)
         data = json.loads(raw)
         return data if isinstance(data, dict) and isinstance(data.get("skills"), dict) else {"skills": {}}
     except Exception:

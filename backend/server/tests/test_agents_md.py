@@ -274,3 +274,22 @@ async def test_runner_writes_back_agent_edit(session_factory, tmp_path):
     new_hash = await _db_hash(session_factory, agent.id)
     assert new_hash == _sha("# edited")
     assert await fetch_agents_md(storage, agent.id, new_hash) == "# edited"
+
+
+# 缺失日志:未配置 AGENTS.md 且沙箱无文件时打印说明原因的 INFO;已配置仅首次注入前无文件时不打印
+async def test_sync_down_logs_missing_reason_only_when_unconfigured(session_factory, tmp_path, caplog):
+    import logging
+    storage = _CountingStorage(tmp_path / "obj")
+
+    unconfigured = await _agent(session_factory)
+    with caplog.at_level(logging.INFO, logger="server.agent.agents_md"):
+        assert await sync_down(_ws(tmp_path, "ws1"), storage, session_factory, unconfigured.id) == ("", "")
+    assert any("AGENTS.md not found" in r.message and "not configured" in r.message for r in caplog.records)
+
+    caplog.clear()
+    configured = await _agent(session_factory, "# configured", storage)
+    with caplog.at_level(logging.INFO, logger="server.agent.agents_md"):
+        text, _ = await sync_down(_ws(tmp_path, "ws2"), storage, session_factory, configured.id)
+    assert text == "# configured"
+    assert not any("not found" in r.message for r in caplog.records)
+

@@ -64,6 +64,8 @@ async def delete_agents_md_object(storage, agent_id: str, content_hash: str) -> 
 
 async def _read_marker(workspace) -> str | None:
     """marker 里记的已同步 hash;缺失/损坏/属主不符返回 None(视为未受管)。"""
+    if not await workspace.exists(MARKER):
+        return None
     try:
         data = json.loads(await workspace.read_text(MARKER))
         return data["content_hash"] if isinstance(data, dict) and isinstance(data.get("content_hash"), str) else None
@@ -124,6 +126,7 @@ async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple
 
     if not remote:
         if local is None:
+            logger.info("AGENTS.md not found for agent %s: not configured on agent and absent in workspace", agent_id)
             return "", ""
         try:
             return local.decode("utf-8"), local_hash

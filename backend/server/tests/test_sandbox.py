@@ -2,7 +2,7 @@
 
 import pytest
 
-from server.sandbox.manager import SandboxManager, SandboxUnavailable, local_sandbox_manager
+from server.sandbox.manager import SandboxHandle, SandboxManager, SandboxUnavailable, local_sandbox_manager
 from server.sandbox.workspace import LocalWorkspaceBackend, OpenSandboxBackend, SandboxWorkspace
 from server.settings import Settings
 
@@ -181,3 +181,76 @@ async def test_opensandbox_backend_maps_sdk(tmp_path):
     assert await ws.read_bytes("x.bin") == b"\x00\x01"
     code, out = await ws.run("whatever", 5)
     assert code == 7 and out == "outerr"
+
+
+# OpenSandbox exists:走 test -e 命令而不调 get_file_info,避免文件不存在时 SDK 刷 404 ERROR 日志
+async def test_opensandbox_exists_uses_test_command():
+    existing = {"/workspace/AGENTS.md"}
+    ran = []
+
+    class FakeFiles:
+        async def get_file_info(self, paths):
+            raise AssertionError("exists() must not call get_file_info")
+
+    class FakeCommands:
+        async def run(self, command, opts=None):
+            ran.append(command)
+            class Logs:
+                stdout = []
+                stderr = []
+            class Exec:
+                logs = Logs()
+                exit_code = 0 if any(p in command for p in existing) else 1
+                error = None
+            return Exec()
+
+    class FakeSandbox:
+        files = FakeFiles()
+        commands = FakeCommands()
+
+    ws = SandboxWorkspace(OpenSandboxBackend(FakeSandbox()))
+    assert await ws.exists("AGENTS.md") is True
+    assert await ws.exists("missing.md") is False
+    assert ran == ["test -e /workspace/AGENTS.md", "test -e /workspace/missing.md"]
+
+
+# 缓存健康检查:健康时复用缓存;不健康或检查异常时驱逐缓存、关闭旧句柄并跳过失效 id 重建
+async def test_manager_ensure_recreates_unhealthy_cached_sandbox(tmp_path):
+    created = []
+    closed = []
+
+    class FakeSandbox:
+        def __init__(self, sid, healthy=True):
+            self.id = sid
+            self.healthy = healthy
+        async def is_healthy(self):
+            if isinstance(self.healthy, Exception):
+                raise self.healthy
+            return self.healthy
+        async def close(self):
+            closed.append(self.id)
+
+    async def factory(session_id, host_path, provider_id, metadata):
+        idx = len(created) + 1
+        created.append(provider_id)
+        sb = FakeSandbox(f"sb-{idx}", healthy=True)
+        return SandboxHandle(session_id=session_id, provider_sandbox_id=sb.id, host_path=host_path, workspace=_ws(tmp_path), sandbox=sb)
+
+    manager = SandboxManager(_settings(tmp_path), sandbox_factory=factory)
+    h1 = await manager.ensure("s1", provider_sandbox_id=None)
+    assert await manager.ensure("s1", provider_sandbox_id="sb-1") is h1
+    assert len(created) == 1
+
+    # 模拟容器被外部销毁:健康检查失败 → 驱逐缓存并重建,不再传已确认失效的 sb-1
+    h1.sandbox.healthy = False
+    h2 = await manager.ensure("s1", provider_sandbox_id="sb-1")
+    assert h2.provider_sandbox_id == "sb-2"
+    assert closed == ["sb-1"]
+    assert created == [None, None]
+
+    # 模拟健康检查抛异常:同样视为不健康并重建
+    h2.sandbox.healthy = RuntimeError("connection refused")
+    h3 = await manager.ensure("s1", provider_sandbox_id="sb-2")
+    assert h3.provider_sandbox_id == "sb-3"
+    assert closed == ["sb-1", "sb-2"]
+

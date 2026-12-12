@@ -43,9 +43,33 @@ class SandboxManager:
         root = getattr(self._settings, "sandbox_host_root", "/tmp/opensandbox")
         return os.path.join(root, "sessions", session_id)
 
+    @staticmethod
+    async def _is_sandbox_healthy(sandbox) -> bool:
+        try:
+            return bool(await sandbox.is_healthy())
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _close_sandbox(sandbox) -> None:
+        close = getattr(sandbox, "close", None)
+        if callable(close):
+            try:
+                await close()
+            except Exception:
+                logger.debug("failed to close unhealthy sandbox client", exc_info=True)
+
     async def ensure(self, session_id: str, user_id: str = "", agent_id: str = "", provider_sandbox_id: str | None = None) -> SandboxHandle:
-        if session_id in self._handles:
-            return self._handles[session_id]
+        cached = self._handles.get(session_id)
+        if cached is not None:
+            if cached.sandbox is None or await self._is_sandbox_healthy(cached.sandbox):
+                return cached
+            logger.warning("cached sandbox %s for session %s unhealthy, recreating", cached.provider_sandbox_id, session_id)
+            self._handles.pop(session_id, None)
+            await self._close_sandbox(cached.sandbox)
+            # 已知刚失效的是同一个 id 时置空,避免下面重复 connect 一次
+            if provider_sandbox_id == cached.provider_sandbox_id:
+                provider_sandbox_id = None
         host_path = self.host_path_for(session_id)
         if self._factory is None:
             os.makedirs(host_path, exist_ok=True)  # 真实挂载前宿主机目录必须先存在;注入 factory 自行建目录
