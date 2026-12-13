@@ -5,7 +5,7 @@ local_dirs,为空时提供跳转编辑 Agent 入口);落库后切换为只读标
 */
 
 import { useRef, useState } from 'react'
-import { ArrowUp, Box, Check, Folder, Square } from 'lucide-react'
+import { ArrowUp, Box, Check, Folder, LoaderCircle, Square } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { BackgroundTasksBar } from './BackgroundTasksBar'
@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 export function Composer({
   agentName,
   streaming,
+  stopping = false,
   isDraft,
   mode,
   workspaceDir,
@@ -34,6 +35,7 @@ export function Composer({
 }: {
   agentName: string
   streaming: boolean
+  stopping?: boolean
   isDraft: boolean
   mode: SessionMode
   workspaceDir: string | null
@@ -93,11 +95,16 @@ export function Composer({
           <Button
             type="button"
             size="icon"
-            aria-label="停止生成"
+            aria-label={stopping ? '正在停止' : '停止生成'}
+            disabled={stopping}
             className="rounded-full"
             onClick={onStop}
           >
-            <Square className="size-3.5 fill-current" />
+            {stopping ? (
+              <LoaderCircle className="size-3.5 animate-spin" />
+            ) : (
+              <Square className="size-3.5 fill-current" />
+            )}
           </Button>
         ) : (
           <Button

@@ -107,6 +107,7 @@ export function ChatPage({
         <Composer
           agentName={active ? m.agentName(active.agentId) : 'Agent'}
           streaming={active?.phase === 'streaming'}
+          stopping={active ? Boolean(m.stoppingIds[active.id]) : false}
           isDraft={active?.isDraft ?? true}
           mode={active?.mode ?? 'sandbox'}
           workspaceDir={active?.workspaceDir ?? null}

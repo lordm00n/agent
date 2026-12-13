@@ -39,9 +39,12 @@ export function useSessionManager(tabActive: boolean) {
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [agentFilter, setAgentFilter] = useState('all')
-  // 订阅表与 run 登记不进渲染状态:runId → 本地订阅 controller;sessionId → 当前 runId
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({})
+  // 订阅表与 run 登记不进渲染状态:runId → 本地订阅 controller;sessionId → 当前 runId;
+  // startControllers 仅存尚未拿到 X-Run-Id 的发起中请求,支持准备阶段点停止立即中止
   const subs = useRef(new Map<string, AbortController>())
   const runBySession = useRef(new Map<string, string>())
+  const startControllers = useRef(new Map<string, AbortController>())
   const booted = useRef(false)
 
   const update = useCallback((id: string, fn: (c: Conversation) => Conversation) => {
@@ -259,6 +262,9 @@ export function useSessionManager(tabActive: boolean) {
     if (!canSendInConversation(conv).ok) return
     const localId = conv.id
     let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
+    let sawTerminal = false
+    const startController = new AbortController()
+    startControllers.current.set(localId, startController)
     update(localId, (c) => ({
       ...c,
       title: c.title ?? deriveTitle(text),
@@ -277,6 +283,7 @@ export function useSessionManager(tabActive: boolean) {
           (event) => {
             update(boundId, (c) => applyEvent(c, event))
             if (isTerminal(event)) {
+              sawTerminal = true
               runBySession.current.delete(boundId)
               void refreshList()
               void loadDetail(boundId)
@@ -285,8 +292,10 @@ export function useSessionManager(tabActive: boolean) {
           {
             mode: conv.isDraft ? conv.mode : undefined,
             workspaceDir: conv.isDraft && conv.mode === 'local' ? conv.workspaceDir : undefined,
+            signal: startController.signal,
             onStart: (sessionId, runId) => {
               boundId = sessionId
+              startControllers.current.delete(localId)
               runBySession.current.set(sessionId, runId)
               setConversations((prev) =>
                 prev.map((c) =>
@@ -299,7 +308,27 @@ export function useSessionManager(tabActive: boolean) {
             },
           },
         )
+        // SSE 流在未收到终局事件的情况下意外结束:回 DB 对齐(若仍在跑则重挂订阅)
+        if (!sawTerminal) {
+          void refreshList()
+          if (boundId !== localId || !conv.isDraft) void openSession(boundId)
+        }
       } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          // 准备阶段(拿到 X-Run-Id 前)用户点击停止
+          update(boundId, (c) => ({
+            ...c,
+            phase: 'interrupted',
+            runStatus: c.isDraft ? null : 'cancelled',
+            activeRunId: null,
+            entries: [
+              ...c.entries,
+              { kind: 'notice', id: crypto.randomUUID(), tone: 'stopped' as const, content: '已停止生成' },
+            ],
+          }))
+          void refreshList()
+          return
+        }
         // 流开始前的 HTTP 错误(400 未配置目录 / 404 agent 已删 / 409 并发 / 503 目录缺失):notice 明示,不吞错
         const message = err instanceof Error ? err.message : '请求失败'
         update(boundId, (c) => ({
@@ -312,25 +341,61 @@ export function useSessionManager(tabActive: boolean) {
           ],
         }))
         void refreshList()
+      } finally {
+        startControllers.current.delete(localId)
       }
     })()
   }
 
   const stop = () => {
     const conv = conversations.find((c) => c.id === activeId)
-    if (!conv) return
+    if (!conv || stoppingIds[conv.id]) return
     const runId = conv.activeRunId ?? runBySession.current.get(conv.id)
-    if (!runId) return
-    // 停止走显式 cancel 接口;cancelled 事件会经现有订阅回流收尾,这里不本地伪造终局
-    void cancelRun(runId).catch(() => {
-      void refreshList()
-      if (!conv.isDraft) void loadDetail(conv.id)
-    })
+    if (!runId) {
+      // 尚未拿到 X-Run-Id(沙箱/工作区准备中):中止发起中的 POST 请求;无句柄时回 DB 对齐
+      const controller = startControllers.current.get(conv.id)
+      if (controller) {
+        controller.abort()
+      } else {
+        void refreshList()
+        if (!conv.isDraft) void loadDetail(conv.id)
+      }
+      return
+    }
+    const targetId = conv.id
+    const isDraft = conv.isDraft
+    setStoppingIds((prev) => ({ ...prev, [targetId]: true }))
+    // 停止走显式 cancel 接口;SSE 若已丢失终局事件则按 cancel 返回与 DB 兜底收敛
+    void cancelRun(runId)
+      .then((res) => {
+        if (res.status !== 'running' && runBySession.current.get(targetId) === runId) {
+          runBySession.current.delete(targetId)
+          void refreshList()
+          if (!isDraft) void loadDetail(targetId)
+        } else if (res.status === 'running') {
+          void refreshList()
+          if (!isDraft) void loadDetail(targetId)
+        }
+      })
+      .catch(() => {
+        void refreshList()
+        if (!isDraft) void loadDetail(targetId)
+      })
+      .finally(() => {
+        setStoppingIds((prev) => {
+          if (!(targetId in prev)) return prev
+          const next = { ...prev }
+          delete next[targetId]
+          return next
+        })
+      })
   }
 
   const removeConversation = (id: string) => {
     const target = conversations.find((c) => c.id === id)
     if (!target) return
+    startControllers.current.get(id)?.abort()
+    startControllers.current.delete(id)
     const runId = target.activeRunId ?? runBySession.current.get(id)
     if (runId) {
       subs.current.get(runId)?.abort() // 只断本地订阅;后端 run 由 DELETE 接口取消
@@ -434,6 +499,7 @@ export function useSessionManager(tabActive: boolean) {
     onDelete: removeConversation,
     onSend: send,
     onStop: stop,
+    stoppingIds,
     onCancelTask: cancelTask,
   }
 }

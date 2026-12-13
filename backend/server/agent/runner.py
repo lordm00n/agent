@@ -80,8 +80,9 @@ class RunState:
     messages: list = field(default_factory=list)  # 与 _execute 的 messages 同一列表引用(run_done 快照用)
     buffer: list = field(default_factory=list)  # [(seq, event)],seq 从 1 递增
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
-    finish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task | None = None
+    finish_task: asyncio.Task | None = None  # 独立终局收尾任务,避免重复 cancel 打断落库与广播
+    cancel_requested: bool = False
     finished: bool = False
     final_status: str | None = None
     seqs: list = field(default_factory=list)  # 与 loop 的 messages 平行:真实消息的 DB seq,system/摘要/占位为 None
@@ -558,23 +559,39 @@ class RunManager:
 
     async def cancel(self, user_id: str, run_id: str) -> str:
         """取消运行中的 run 并等终局落定;已终局幂等返回当前状态(第一终局者胜)。"""
-        async with self._factory() as s:
-            owned = await store.get_owned_run(s, user_id, run_id)
-            if owned is None:
-                raise RunNotFound("run not found")
-            db_status = owned[0].status
         state = self._runs.get(run_id)
         if state is None:
-            return db_status
+            async with self._factory() as s:
+                owned = await store.get_owned_run(s, user_id, run_id)
+                if owned is None:
+                    raise RunNotFound("run not found")
+                return owned[0].status
+        if state.user_id != user_id:
+            raise RunNotFound("run not found")
         if state.task is not None and not state.task.done():
-            state.task.cancel()
+            # 取消只投递一次:重复 cancel 仅等待同一次终局落定,避免二次打断收尾中的落库与广播
+            if not state.cancel_requested:
+                state.cancel_requested = True
+                state.task.cancel()
             try:
-                await state.task
+                await asyncio.shield(state.task)
             except asyncio.CancelledError:
-                pass  # task 包装层一般已吞掉,这里兜底
+                if not state.task.done():
+                    raise
+        if state.finish_task is not None and not state.finish_task.done():
+            try:
+                await asyncio.shield(state.finish_task)
+            except asyncio.CancelledError:
+                if not state.finish_task.done():
+                    raise
+        elif not state.finished:
+            # 兜底:task 在进入 try 前即被取消等极端情况,补做终局避免僵尸 RunState 永驻
+            await self._finish_and_publish(state, "cancelled", CancelledEvent())
+        if state.final_status is not None:
+            return state.final_status
         async with self._factory() as s:
             run = await store.get_run(s, run_id)
-        return run.status if run is not None else db_status
+        return run.status if run is not None else "cancelled"
 
     # 删除 session 前的收尾与 cancel 同语义,单独命名供路由表达意图
     async def cancel_and_wait(self, user_id: str, run_id: str, *, suppress_idle_wakeup: bool = False) -> str:
@@ -601,7 +618,7 @@ class RunManager:
                 await self._publish(state, event)
         except asyncio.CancelledError:
             # CancelledError 是 BaseException,不会被 loop 的 except Exception 吞掉;
-            # 在此按 cancelled 终局,落库 await 安全(取消只投递一次)。吞掉异常让 task 正常结束。
+            # 终局走独立 shielded finish_task,即使外部再次 cancel 也不会打断落库与广播。
             await self._finish_and_publish(state, "cancelled", CancelledEvent())
         except Exception as e:  # agent_loop 通常已把异常转 ErrorEvent,这里是最后防线
             await self._finish_and_publish(
@@ -614,10 +631,17 @@ class RunManager:
             state.condition.notify_all()
 
     async def _finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
-        """终局:per-run 锁串行化 + store 条件更新(仅状态),第一终局者胜;落后从注册表移除。"""
-        async with state.finish_lock:
-            if state.finished:
-                return
+        """终局入口:同一 run 只创建一次独立收尾 task 并 shield 等待(第一终局者胜)。"""
+        if state.finish_task is None:
+            state.finish_task = asyncio.create_task(
+                self._do_finish_and_publish(state, status, event, error)
+            )
+        await asyncio.shield(state.finish_task)
+
+    async def _do_finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
+        """终局执行体:回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
+        published = False
+        try:
             # AGENTS.md 回写必须在翻状态/摘注册表前完成,避免下一 run 在旧回写落定前启动;
             # sync_up 内部已吞失败留脏待补交,这里兜底保证终局不被回写拖死
             if state.agents_md_workspace is not None:
@@ -644,12 +668,19 @@ class RunManager:
             state.finished = True
             state.final_status = status
             await self._publish(state, event)
+            published = True
+        finally:
+            if not published:
+                # 落库/hook 意外失败时也要唤醒订阅者并摘表,避免订阅端死等转圈
+                async with state.condition:
+                    state.finished = True
+                    state.condition.notify_all()
             # 已连接的订阅者持有 state 引用仍能读完尾部;新订阅走 DB 合成终局
             self._runs.pop(state.run_id, None)
             if self._active_by_session.get(state.session_id) == state.run_id:
                 self._active_by_session.pop(state.session_id, None)
-            if self._task_manager is not None and not state.suppress_idle_wakeup:
-                asyncio.create_task(self._task_manager.on_session_idle(state.session_id))
+        if self._task_manager is not None and not state.suppress_idle_wakeup:
+            asyncio.create_task(self._task_manager.on_session_idle(state.session_id))
 
     @staticmethod
     def _synthetic(run) -> AgentEvent:

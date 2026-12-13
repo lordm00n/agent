@@ -792,3 +792,89 @@ async def test_local_run_missing_directory_raises_setup_failed(session_factory, 
     with pytest.raises(RunSetupFailed):
         await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="again")
 
+
+# 并发多次 cancel(含收尾期间二次到达)不打断 _finish_and_publish:全返回 cancelled、落库并广播终局且清注册表
+async def test_concurrent_cancel_does_not_leave_zombie_running(session_factory, tmp_path, monkeypatch):
+    from server.agent import runner as runner_mod
+
+    sync_entered = asyncio.Event()
+    release_sync = asyncio.Event()
+
+    async def slow_sync_up(*args, **kwargs):
+        sync_entered.set()
+        await release_sync.wait()
+        return ""
+
+    monkeypatch.setattr(runner_mod, "sync_agents_md_up", slow_sync_up)
+
+    llm = GatedLLM()
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    sub = manager.subscribe(run_id, 0)
+    await anext(sub)
+
+    c1 = asyncio.create_task(manager.cancel(user_id=user.id, run_id=run_id))
+    await sync_entered.wait()  # 第 1 次 cancel 已进入 _finish_and_publish
+    c2 = asyncio.create_task(manager.cancel(user_id=user.id, run_id=run_id))
+    c3 = asyncio.create_task(manager.cancel(user_id=user.id, run_id=run_id))
+    await asyncio.sleep(0)
+    release_sync.set()
+
+    statuses = await asyncio.gather(c1, c2, c3)
+    assert statuses == ["cancelled", "cancelled", "cancelled"]
+    assert run_id not in manager._runs
+    assert session_id not in manager._active_by_session
+    tail = await _collect(sub)
+    assert [type(ev).__name__ for _, ev in tail] == ["CancelledEvent"]
+    async with session_factory() as s:
+        run = await store.get_run(s, run_id)
+    assert run is not None and run.status == "cancelled"
+
+
+# cancel 调用方中途断开(被取消)时 shield 保护收尾不被打断,run 仍正常落 cancelled 并广播终局
+async def test_cancel_caller_disconnect_does_not_abort_finish(session_factory, tmp_path, monkeypatch):
+    from server.agent import runner as runner_mod
+
+    sync_entered = asyncio.Event()
+    release_sync = asyncio.Event()
+
+    async def slow_sync_up(*args, **kwargs):
+        sync_entered.set()
+        await release_sync.wait()
+        return ""
+
+    monkeypatch.setattr(runner_mod, "sync_agents_md_up", slow_sync_up)
+
+    llm = GatedLLM()
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    _, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    sub = manager.subscribe(run_id, 0)
+    await anext(sub)
+
+    caller = asyncio.create_task(manager.cancel(user_id=user.id, run_id=run_id))
+    await sync_entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    release_sync.set()
+    tail = await _collect(sub)
+    assert [type(ev).__name__ for _, ev in tail] == ["CancelledEvent"]
+    run = await _wait_status(session_factory, run_id, "cancelled")
+    assert run.status == "cancelled" and run_id not in manager._runs
+
+
+# start_run 后立刻 cancel(甚至在 _execute 进入 try 之前)仍兜底落 cancelled,不残留僵尸 RunState
+async def test_immediate_cancel_before_execute_starts(session_factory, tmp_path):
+    llm = GatedLLM()
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    session_id, run_id = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    status = await manager.cancel(user_id=user.id, run_id=run_id)
+    assert status == "cancelled"
+    assert run_id not in manager._runs
+    assert session_id not in manager._active_by_session
+    async with session_factory() as s:
+        run = await store.get_run(s, run_id)
+    assert run is not None and run.status == "cancelled"
+
+
