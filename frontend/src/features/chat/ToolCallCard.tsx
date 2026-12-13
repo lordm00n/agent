@@ -1,20 +1,51 @@
 /*
 Tool Call 卡片(设计组件 INNBz 的实例化):折叠时头部一行(工具图标、mono 工具名、
-单行摘要、状态、chevron),展开看参数 JSON 与结果,各自白底 pre 限高滚动。
-状态色:成功绿、失败红、运行中 spinner、已中断灰。
+单行摘要、可选「后台」徽标 O948vD、五态状态、chevron),展开看参数 JSON 与结果。
+状态色对齐 PFSwB 区块 2:运行中黑 spinner、成功绿、已终止灰停、失败红、已中断灰警。
 */
 
-import { Check, ChevronDown, LoaderCircle, Wrench, X } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  Code,
+  LoaderCircle,
+  OctagonPause,
+  Terminal,
+  TriangleAlert,
+  Wrench,
+  X,
+} from 'lucide-react'
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { cn } from '@/lib/utils'
 import type { ToolStatus } from '@/lib/types'
 
-const STATUS: Record<ToolStatus, { label: string; node: React.ReactNode }> = {
-  running: { label: '运行中', node: <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" /> },
-  success: { label: '成功', node: <Check className="size-3.5 text-green-600" /> },
-  error: { label: '失败', node: <X className="size-3.5 text-destructive" /> },
-  interrupted: { label: '已中断', node: <X className="size-3.5 text-neutral-400" /> },
+const STATUS: Record<ToolStatus, { label: string; textClass: string; node: React.ReactNode }> = {
+  running: {
+    label: '运行中',
+    textClass: 'text-foreground',
+    node: <LoaderCircle className="size-3.5 animate-spin text-foreground" />,
+  },
+  success: {
+    label: '成功',
+    textClass: 'text-muted-foreground',
+    node: <Check className="size-3.5 text-green-600" />,
+  },
+  cancelled: {
+    label: '已终止',
+    textClass: 'text-neutral-400',
+    node: <OctagonPause className="size-3.5 text-neutral-400" />,
+  },
+  error: {
+    label: '失败',
+    textClass: 'text-destructive',
+    node: <X className="size-3.5 text-destructive" />,
+  },
+  interrupted: {
+    label: '已中断',
+    textClass: 'text-neutral-400',
+    node: <TriangleAlert className="size-3.5 text-neutral-400" />,
+  },
 }
 
 /** 折叠态单行摘要:取第一个字符串参数值,否则序列化整个 args。 */
@@ -25,27 +56,40 @@ function summarizeArgs(args: Record<string, unknown>): string {
   return JSON.stringify(args)
 }
 
+function ToolGlyph({ name }: { name: string }) {
+  if (name === 'bash') return <Terminal className="size-4 shrink-0 text-neutral-600" />
+  if (name === 'codemode') return <Code className="size-4 shrink-0 text-neutral-600" />
+  return <Wrench className="size-4 shrink-0 text-muted-foreground" />
+}
+
 export function ToolCallCard({
   name,
   args,
   result,
   status,
+  background,
 }: {
   name: string
   args: Record<string, unknown>
   result?: string
   status: ToolStatus
+  background?: boolean
 }) {
   const s = STATUS[status]
   return (
     <Collapsible>
-      <CollapsibleTrigger className="group flex w-full items-center gap-2.5 rounded-lg bg-muted px-3.5 py-2.5 text-left">
-        <Wrench className="size-4 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 font-mono text-sm text-foreground">{name}</span>
-        <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+      <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-xl border bg-muted px-3 py-2.5 text-left">
+        <ToolGlyph name={name} />
+        <span className="shrink-0 font-mono text-[13px] font-semibold text-foreground">{name}</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
           {summarizeArgs(args)}
         </span>
-        <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+        {background && (
+          <span className="shrink-0 rounded-full border border-neutral-300 bg-card px-2 py-0.5 text-[11px] font-medium text-neutral-600">
+            后台
+          </span>
+        )}
+        <span className={cn('flex shrink-0 items-center gap-1 text-xs', s.textClass)}>
           {s.node}
           {s.label}
         </span>

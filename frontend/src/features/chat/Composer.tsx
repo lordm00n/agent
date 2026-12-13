@@ -8,10 +8,11 @@ import { useRef, useState } from 'react'
 import { ArrowUp, Box, Check, Folder, Square } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
+import { BackgroundTasksBar } from './BackgroundTasksBar'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { dirBasename } from '@/lib/chat-state'
-import type { SessionMode } from '@/lib/types'
+import type { BackgroundTask, SessionMode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function Composer({
@@ -23,6 +24,8 @@ export function Composer({
   agentLocalDirs,
   canSend,
   sendDisabledReason,
+  runningTasks,
+  onCancelTask,
   onModeChange,
   onWorkspaceDirChange,
   onEditAgent,
@@ -37,6 +40,8 @@ export function Composer({
   agentLocalDirs: string[]
   canSend: boolean
   sendDisabledReason?: string
+  runningTasks: BackgroundTask[]
+  onCancelTask: (taskId: string) => Promise<void>
   onModeChange: (mode: SessionMode) => void
   onWorkspaceDirChange: (dir: string) => void
   onEditAgent: () => void
@@ -64,7 +69,8 @@ export function Composer({
   }
 
   return (
-    <div className="mx-auto w-full max-w-[768px] px-6 pb-5">
+    <div className="mx-auto w-full max-w-[768px] space-y-2 px-6 pt-3 pb-5">
+      <BackgroundTasksBar tasks={runningTasks} onCancelTask={onCancelTask} />
       <div className="flex items-end gap-2 rounded-2xl border bg-card px-3 py-2">
         <Textarea
           ref={textareaRef}

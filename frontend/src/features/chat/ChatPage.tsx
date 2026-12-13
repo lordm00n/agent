@@ -113,6 +113,8 @@ export function ChatPage({
           agentLocalDirs={activeAgent?.local_dirs ?? []}
           canSend={sendCheck.ok}
           sendDisabledReason={sendCheck.reason}
+          runningTasks={active?.backgroundTasks.filter((t) => t.status === 'running') ?? []}
+          onCancelTask={m.onCancelTask}
           onModeChange={(nextMode) =>
             m.onDraftEnvChange(nextMode, nextMode === 'local' ? (active?.workspaceDir ?? null) : null)
           }

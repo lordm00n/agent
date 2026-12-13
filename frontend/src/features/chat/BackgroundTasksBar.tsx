@@ -1,0 +1,210 @@
+/*
+运行中后台任务栏(设计组件 D3ZNrv 展开态 + CBCIH 折叠态 + PFSwB 区块 1 交互态):
+贴靠在对话输入框正上方、与输入框等宽(768px),仅在存在 running 任务时显示,0 任务自动隐藏。
+支持展开/单行折叠切换、实时 MM:SS 计时、单独终止(防连点禁用态「终止中…」)与失败行内报错恢复(无静默失败)。
+*/
+
+import { useEffect, useState } from 'react'
+import {
+  ChevronDown,
+  ChevronUp,
+  CircleAlert,
+  Code,
+  LoaderCircle,
+  Square,
+  Terminal,
+  Wrench,
+} from 'lucide-react'
+
+import { formatElapsed } from '@/lib/chat-state'
+import type { BackgroundTask } from '@/lib/types'
+import { cn } from '@/lib/utils'
+
+function summarizeTaskArgs(args: Record<string, unknown>): string {
+  for (const key of ['command', 'code', 'path', 'query']) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return val.replace(/\s+/g, ' ').trim()
+  }
+  for (const val of Object.values(args)) {
+    if (typeof val === 'string' && val.trim()) return val.replace(/\s+/g, ' ').trim()
+  }
+  return JSON.stringify(args)
+}
+
+function ToolIcon({ name }: { name: string }) {
+  if (name === 'bash') return <Terminal className="size-3.5 shrink-0 text-neutral-600" />
+  if (name === 'codemode') return <Code className="size-3.5 shrink-0 text-neutral-600" />
+  return <Wrench className="size-3.5 shrink-0 text-neutral-600" />
+}
+
+export function BackgroundTasksBar({
+  tasks,
+  onCancelTask,
+}: {
+  tasks: BackgroundTask[]
+  onCancelTask: (taskId: string) => Promise<void>
+}) {
+  const [collapsed, setCollapsed] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({})
+  const [errors, setErrors] = useState<Record<string, string>>({})
+
+  useEffect(() => {
+    if (tasks.length === 0) return
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [tasks.length])
+
+  if (tasks.length === 0) return null
+
+  const handleCancel = async (taskId: string) => {
+    if (cancellingIds[taskId]) return
+    setCancellingIds((prev) => ({ ...prev, [taskId]: true }))
+    setErrors((prev) => {
+      if (!(taskId in prev)) return prev
+      const next = { ...prev }
+      delete next[taskId]
+      return next
+    })
+    try {
+      await onCancelTask(taskId)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '请求失败'
+      setErrors((prev) => ({
+        ...prev,
+        [taskId]: `终止失败：${msg}，按钮已恢复可重试`,
+      }))
+    } finally {
+      setCancellingIds((prev) => {
+        const next = { ...prev }
+        delete next[taskId]
+        return next
+      })
+    }
+  }
+
+  // 折叠态(CBCIH):单行紧凑摘要,点击整行或「展开」向上展开任务列表
+  if (collapsed) {
+    const first = tasks[0]
+    const firstSummary = `${first.tool_name} · ${summarizeTaskArgs(first.args)}${tasks.length > 1 ? ' 等' : ''}`
+    return (
+      <button
+        type="button"
+        onClick={() => setCollapsed(false)}
+        aria-expanded={false}
+        className="flex w-full items-center justify-between gap-2.5 rounded-[10px] border bg-muted px-3 py-2 text-left transition-colors hover:bg-muted/80"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground" />
+          <span className="shrink-0 text-xs font-semibold text-foreground">
+            后台运行中 · {tasks.length} 个任务
+          </span>
+          <span className="shrink-0 text-xs text-neutral-300">|</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+            {firstSummary}
+          </span>
+          <span className="shrink-0 font-mono text-xs text-neutral-400">
+            {formatElapsed(first.created_at, nowMs)}
+          </span>
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-neutral-600">
+          展开
+          <ChevronUp className="size-3.5" />
+        </span>
+      </button>
+    )
+  }
+
+  // 展开态(D3ZNrv / PFSwB):顶行计数提示 + 收起按钮 + 逐行任务卡片
+  return (
+    <div className="flex w-full flex-col gap-2 rounded-xl border bg-muted px-3.5 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground" />
+          <span className="text-xs font-semibold text-foreground">
+            后台运行中 · {tasks.length} 个任务
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <span className="hidden text-[11px] text-neutral-400 sm:inline">
+            完成后自动唤醒，可继续发送
+          </span>
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            aria-expanded={true}
+            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-neutral-600 hover:text-foreground"
+          >
+            收起
+            <ChevronDown className="size-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        {tasks.map((task) => {
+          const isCancelling = Boolean(cancellingIds[task.id])
+          const errorMsg = errors[task.id]
+          const summary = summarizeTaskArgs(task.args)
+          return (
+            <div
+              key={task.id}
+              className={cn(
+                'flex flex-col gap-1.5 rounded-lg border bg-card px-2.5 py-2',
+                errorMsg ? 'border-destructive' : 'border-border',
+              )}
+            >
+              <div className="flex items-center gap-2">
+                <ToolIcon name={task.tool_name} />
+                <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
+                  {task.tool_name}
+                </span>
+                <span
+                  className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+                  title={summary}
+                >
+                  {summary}
+                </span>
+                <span className="shrink-0 font-mono text-xs text-neutral-400">
+                  {formatElapsed(task.created_at, nowMs)}
+                </span>
+                <button
+                  type="button"
+                  disabled={isCancelling}
+                  onClick={() => void handleCancel(task.id)}
+                  className={cn(
+                    'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                    isCancelling
+                      ? 'cursor-not-allowed border-border bg-muted text-neutral-400'
+                      : 'border-neutral-300 bg-card text-neutral-600 hover:border-foreground hover:text-foreground',
+                  )}
+                >
+                  {isCancelling ? (
+                    <>
+                      <LoaderCircle className="size-3 animate-spin" />
+                      终止中…
+                    </>
+                  ) : (
+                    <>
+                      <Square className="size-2.5 fill-current" />
+                      终止
+                    </>
+                  )}
+                </button>
+              </div>
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-1.5 pl-5 text-xs text-destructive"
+                >
+                  <CircleAlert className="size-3 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}

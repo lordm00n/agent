@@ -9,16 +9,19 @@ import { expect, it } from 'vitest'
 
 import {
   applyEvent,
+  applySessionEvent,
   canSendInConversation,
   createConversation,
   deriveTitle,
   dirBasename,
   entriesFromRuns,
+  formatDurationMs,
   formatRelativeTime,
+  formatTaskResultSummary,
   groupConversations,
   resolveAgentForNew,
 } from './chat-state'
-import type { Conversation, RunRecord } from './types'
+import type { BackgroundTask, Conversation, RunRecord } from './types'
 
 const conv = (): Conversation => createConversation('agt_1')
 
@@ -284,4 +287,273 @@ it('validates whether active conversation can send messages', () => {
   expect(canSendInConversation(localNoDir).reason).toContain('目录')
   const localWithDir = createConversation('a1', { mode: 'local', workspaceDir: '/work/proj' })
   expect(canSendInConversation(localWithDir)).toEqual({ ok: true })
+})
+
+// 场景 17:tool_end 携带 status="backgrounded" —— 卡片标 background=true、记 taskId 且保持 running(不误判 success)
+it('keeps backgrounded tool card running with background flag and taskId', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'tool_start', seq: 1, id: 'call_bg', name: 'bash', args: { command: 'pytest' } })
+  c = applyEvent(c, {
+    type: 'tool_end',
+    seq: 2,
+    id: 'call_bg',
+    result: JSON.stringify({ status: 'backgrounded', task_id: 'task_1', tool: 'bash', message: 'running' }),
+  })
+  expect(c.entries[0]).toMatchObject({
+    kind: 'tool',
+    id: 'call_bg',
+    status: 'running',
+    background: true,
+    taskId: 'task_1',
+  })
+})
+
+// 场景 18:会话级 SSE 事件(task_started/finished/cancelled)更新任务列表、运行中计数并原地刷新 ToolCallCard 终局态
+it('updates background tasks, runningTaskCount and tool card status on session events', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'tool_start', seq: 1, id: 'call_1', name: 'bash', args: { command: 'pytest' } })
+  c = applyEvent(c, {
+    type: 'tool_end',
+    seq: 2,
+    id: 'call_1',
+    result: JSON.stringify({ status: 'backgrounded', task_id: 't1', tool: 'bash' }),
+  })
+  const baseTask: BackgroundTask = {
+    id: 't1',
+    session_id: c.id,
+    origin_run_id: 'r1',
+    tool_call_id: 'call_1',
+    tool_name: 'bash',
+    args: { command: 'pytest' },
+    status: 'running',
+    result: null,
+    error: null,
+    wakeup_run_id: null,
+    notice_delivered: false,
+    created_at: '2026-12-12T10:00:00Z',
+    finished_at: null,
+  }
+  c = applySessionEvent(c, { type: 'task_started', task: baseTask })
+  expect(c.runningTaskCount).toBe(1)
+  expect(c.backgroundTasks).toHaveLength(1)
+
+  // 完成 -> 卡片原地刷新为 success + 终局 result,运行中计数归零
+  c = applySessionEvent(c, {
+    type: 'task_finished',
+    task: { ...baseTask, status: 'completed', result: '{"exit_code":0}', finished_at: '2026-12-12T10:00:38Z' },
+  })
+  expect(c.runningTaskCount).toBe(0)
+  expect(c.entries[0]).toMatchObject({ kind: 'tool', status: 'success', background: true, result: '{"exit_code":0}' })
+
+  // 取消 -> 卡片原地刷新为 cancelled
+  c = applySessionEvent(c, {
+    type: 'task_cancelled',
+    task: { ...baseTask, status: 'cancelled', error: 'cancelled by user' },
+  })
+  expect(c.entries[0]).toMatchObject({ kind: 'tool', status: 'cancelled', background: true })
+})
+
+// 场景 19:wakeup_run_started 进入唤醒流式态,后续 assistant 回复带 wakeup=true,done 后清除标记
+it('marks streaming wakeup assistant replies and clears wakeup flag on done', () => {
+  let c = conv()
+  c = applySessionEvent(c, { type: 'wakeup_run_started', session_id: c.id, run_id: 'run_wake' })
+  expect(c.phase).toBe('streaming')
+  expect(c.activeRunId).toBe('run_wake')
+  expect(c.streamingWakeup).toBe(true)
+
+  c = applyEvent(c, { type: 'text_delta', seq: 1, content: 'pytest 已完成' })
+  expect(c.entries[0]).toMatchObject({ kind: 'assistant', content: 'pytest 已完成', wakeup: true })
+  c = applyEvent(c, { type: 'done', seq: 2, status: 'completed' })
+  expect(c.streamingWakeup).toBe(false)
+})
+
+// 场景 20:entriesFromRuns 渲染 task_result 分隔条(非用户气泡)、保留运行中后台卡片、标注唤醒回复与静默前置顺序
+it('rebuilds task_result dividers, background tool states, and wakeup replies from run history', () => {
+  const bgTasks: BackgroundTask[] = [
+    {
+      id: 't_run', session_id: 's1', origin_run_id: 'r1', tool_call_id: 'c_run',
+      tool_name: 'bash', args: { command: 'pytest' }, status: 'running',
+      result: null, error: null, wakeup_run_id: null, notice_delivered: false,
+      created_at: '2026-12-12T10:00:00Z', finished_at: null,
+    },
+    {
+      id: 't_cancel', session_id: 's1', origin_run_id: 'r1', tool_call_id: 'c_cancel',
+      tool_name: 'codemode', args: { code: 'x' }, status: 'cancelled',
+      result: null, error: 'cancelled by user', wakeup_run_id: 'r2', notice_delivered: true,
+      created_at: '2026-12-12T10:00:00Z', finished_at: '2026-12-12T10:00:09Z',
+    },
+  ]
+  const runs: RunRecord[] = [
+    {
+      id: 'r1', session_id: 's1', seq: 1, trigger: 'user', prompt: '跑测试和分析', status: 'completed', error: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', content: '跑测试和分析' },
+        {
+          role: 'assistant', content: null,
+          tool_calls: [
+            { id: 'c_run', type: 'function', function: { name: 'bash', arguments: '{"command":"pytest"}' } },
+            { id: 'c_cancel', type: 'function', function: { name: 'codemode', arguments: '{"code":"x"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c_run', content: JSON.stringify({ status: 'backgrounded', task_id: 't_run', tool: 'bash' }) },
+        { role: 'tool', tool_call_id: 'c_cancel', content: JSON.stringify({ status: 'backgrounded', task_id: 't_cancel', tool: 'codemode' }) },
+        { role: 'assistant', content: '都转后台了' },
+      ],
+    },
+    {
+      id: 'r2', session_id: 's1', seq: 2, trigger: 'user', prompt: '分析不跑了', status: 'completed', error: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', subtype: 'task_result', content: JSON.stringify({ tasks: [{ task_id: 't_cancel', tool: 'codemode', tool_call_id: 'c_cancel', status: 'cancelled' }] }) },
+        { role: 'user', content: '分析不跑了' },
+        { role: 'assistant', content: '明白' },
+      ],
+    },
+    {
+      id: 'r3', session_id: 's1', seq: 3, trigger: 'task_wakeup', prompt: '', status: 'completed', error: null,
+      created_at: '', finished_at: '',
+      messages: [
+        { role: 'user', subtype: 'task_result', content: JSON.stringify({ tasks: [{ task_id: 't_done', tool: 'bash', tool_call_id: 'c_done', status: 'completed', duration_ms: 38000 }] }) },
+        { role: 'assistant', content: 'pytest 已完成' },
+      ],
+    },
+  ]
+
+  const entries = entriesFromRuns(runs, bgTasks)
+  expect(entries.map((e) => e.kind)).toEqual([
+    'user', 'tool', 'tool', 'assistant',
+    'task_result', 'user', 'assistant',
+    'task_result', 'assistant',
+  ])
+  // r1 已 completed,但后台仍在跑的 c_run 必须维持 running + background=true,c_cancel 显 cancelled
+  expect(entries[1]).toMatchObject({ kind: 'tool', id: 'c_run', status: 'running', background: true })
+  expect(entries[2]).toMatchObject({ kind: 'tool', id: 'c_cancel', status: 'cancelled', background: true })
+  // r2 静默前置 task_result(wakeup=false) 在用户气泡之前
+  expect(entries[4]).toMatchObject({ kind: 'task_result', wakeup: false })
+  expect(entries[5]).toMatchObject({ kind: 'user', content: '分析不跑了' })
+  // r3 唤醒 run 无空用户气泡,task_result(wakeup=true) + assistant(wakeup=true)
+  expect(entries[7]).toMatchObject({ kind: 'task_result', wakeup: true })
+  expect(entries[8]).toMatchObject({ kind: 'assistant', content: 'pytest 已完成', wakeup: true })
+})
+
+// 场景 21:task_result 回执分隔条四态文案与 MM:SS 计时格式化(对齐 PFSwB 设计规范)
+it('formats task_result divider copy across all four states and MM:SS durations', () => {
+  expect(formatDurationMs(38_000)).toBe('00:38')
+  expect(formatDurationMs(72_000)).toBe('01:12')
+
+  const singleDone = formatTaskResultSummary(
+    [{ task_id: '1', tool: 'bash', tool_call_id: 'c1', status: 'completed', duration_ms: 38_000 }],
+    true,
+  )
+  expect(singleDone).toMatchObject({ icon: 'check', text: '后台任务已完成 · bash (00:38) · 已自动唤醒 Agent' })
+
+  const merged = formatTaskResultSummary(
+    [
+      { task_id: '1', tool: 'bash', tool_call_id: 'c1', status: 'completed' },
+      { task_id: '2', tool: 'codemode', tool_call_id: 'c2', status: 'failed' },
+    ],
+    true,
+  )
+  expect(merged.text).toBe('2 个后台任务已结束（1 成功 · 1 失败）· 已合并唤醒 Agent')
+
+  const cancelled = formatTaskResultSummary(
+    [{ task_id: '1', tool: 'codemode', tool_call_id: 'c1', status: 'cancelled' }],
+    false,
+  )
+  expect(cancelled).toMatchObject({
+    icon: 'cancelled',
+    muted: true,
+    text: '后台任务已手动终止 · codemode · 已同步至本轮上下文',
+  })
+
+  const interrupted = formatTaskResultSummary(
+    [{ task_id: '1', tool: 'bash', tool_call_id: 'c1', status: 'interrupted' }],
+    false,
+  )
+  expect(interrupted).toMatchObject({
+    icon: 'interrupted',
+    muted: true,
+    text: '服务重启中断后台任务 · bash · 已同步至本轮上下文',
+  })
+})
+
+// 场景 22:单一事实源 —— 只要 background_tasks 存在匹配 tool_call_id 的记录,状态与结果始终以 background_tasks 为准(不受 messages.content 文案或缺失影响)
+it('uses background_tasks as the single source of truth for matching tool_call_id', () => {
+  const bgTasks: BackgroundTask[] = [
+    {
+      id: 't_ok',
+      session_id: 's1',
+      origin_run_id: 'r1',
+      tool_call_id: 'c_1',
+      tool_name: 'bash',
+      args: { command: 'sleep 6 && echo hi' },
+      status: 'completed',
+      result: '{"exit_code":0,"output":"hi\\n"}',
+      error: null,
+      wakeup_run_id: 'r2',
+      notice_delivered: true,
+      created_at: '2026-12-12T10:00:00Z',
+      finished_at: '2026-12-12T10:00:06Z',
+    },
+    {
+      id: 't_no_msg',
+      session_id: 's1',
+      origin_run_id: 'r1',
+      tool_call_id: 'c_2',
+      tool_name: 'bash',
+      args: { command: 'sleep 6' },
+      status: 'running',
+      result: null,
+      error: null,
+      wakeup_run_id: null,
+      notice_delivered: false,
+      created_at: '2026-12-12T10:00:00Z',
+      finished_at: null,
+    },
+  ]
+  const runs: RunRecord[] = [
+    {
+      id: 'r1',
+      session_id: 's1',
+      seq: 1,
+      trigger: 'user',
+      prompt: '跑一下',
+      status: 'cancelled',
+      error: null,
+      created_at: '',
+      finished_at: '',
+      messages: [
+        { role: 'user', content: '跑一下' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'c_1', type: 'function', function: { name: 'bash', arguments: '{"command":"sleep 6 && echo hi"}' } },
+            { id: 'c_2', type: 'function', function: { name: 'bash', arguments: '{"command":"sleep 6"}' } },
+          ],
+        },
+        // 即使 messages.content 不是 backgrounded 占位(例如历史脏数据 error),也必须以 background_tasks.status/result 为准
+        { role: 'tool', tool_call_id: 'c_1', content: '{"error": "legacy error"}' },
+        // c_2 甚至没有 role=tool 消息,仍应由 background_tasks 驱动为 background + running
+      ],
+    },
+  ]
+
+  const entries = entriesFromRuns(runs, bgTasks)
+  expect(entries[1]).toMatchObject({
+    kind: 'tool',
+    id: 'c_1',
+    background: true,
+    taskId: 't_ok',
+    status: 'success',
+    result: '{"exit_code":0,"output":"hi\\n"}',
+  })
+  expect(entries[2]).toMatchObject({
+    kind: 'tool',
+    id: 'c_2',
+    background: true,
+    taskId: 't_no_msg',
+    status: 'running',
+  })
 })

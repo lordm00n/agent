@@ -9,6 +9,7 @@ AbortController,只断本地订阅不代表取消;停止走 cancel 接口)。
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import {
+  cancelBackgroundTask,
   cancelRun,
   deleteSession,
   fetchAgents,
@@ -16,9 +17,11 @@ import {
   fetchSessions,
   startRun,
   subscribeRunEvents,
+  subscribeSessionEvents,
 } from '@/lib/api'
 import {
   applyEvent,
+  applySessionEvent,
   canSendInConversation,
   createConversation,
   deriveTitle,
@@ -70,6 +73,9 @@ export function useSessionManager(tabActive: boolean) {
             activeRunId: s.active_run_id,
             lastSeq: 0,
             compacting: false,
+            backgroundTasks: [],
+            runningTaskCount: s.running_task_count ?? 0,
+            streamingWakeup: false,
           }
         }
         return {
@@ -81,6 +87,7 @@ export function useSessionManager(tabActive: boolean) {
           updatedAt: Date.parse(s.updated_at),
           runStatus: s.latest_run_status,
           activeRunId: s.active_run_id,
+          runningTaskCount: s.running_task_count ?? old.runningTaskCount,
           // 本地还在流式但后端已终局(终局事件没赶上):按后端状态收尾
           phase:
             old.phase === 'streaming' && s.latest_run_status !== 'running'
@@ -106,16 +113,20 @@ export function useSessionManager(tabActive: boolean) {
       }
       const latest = detail.runs[detail.runs.length - 1]
       const running = latest?.status === 'running'
+      const bgTasks = detail.background_tasks ?? []
       update(sessionId, (c) => ({
         ...c,
         agentId: detail.agent_id,
         title: detail.title,
         mode: detail.mode ?? c.mode,
         workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
-        entries: entriesFromRuns(detail.runs),
+        entries: entriesFromRuns(detail.runs, bgTasks),
+        backgroundTasks: bgTasks,
+        runningTaskCount: bgTasks.filter((t) => t.status === 'running').length,
         loaded: true,
         runStatus: latest?.status ?? null,
         activeRunId: running ? latest.id : null,
+        streamingWakeup: running && latest?.trigger === 'task_wakeup',
         // 要重放当前 run 的事件流时 seq 从头计;否则保留已应用进度
         lastSeq: running ? 0 : c.lastSeq,
         phase: running
@@ -352,6 +363,57 @@ export function useSessionManager(tabActive: boolean) {
   }
 
   const active = conversations.find((c) => c.id === activeId) ?? null
+  const activeSessionId = active && !active.isDraft ? active.id : null
+
+  // 为当前打开的非草稿会话维持轻量会话级 SSE,实时接收后台任务变更与免刷新自动唤醒
+  useEffect(() => {
+    if (!tabActive || !activeSessionId) return
+    const controller = new AbortController()
+    let stopped = false
+
+    const connect = async () => {
+      while (!stopped && !controller.signal.aborted) {
+        try {
+          await subscribeSessionEvents(
+            activeSessionId,
+            (event) => {
+              update(activeSessionId, (c) => applySessionEvent(c, event))
+              if (event.type === 'wakeup_run_started') {
+                void openSession(activeSessionId)
+                void refreshList()
+              } else {
+                void refreshList()
+              }
+            },
+            controller.signal,
+          )
+        } catch (err) {
+          if (stopped || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return
+          }
+          // 网络抖动时短暂退避重连
+          await new Promise((r) => setTimeout(r, 1500))
+        }
+      }
+    }
+    void connect()
+    return () => {
+      stopped = true
+      controller.abort()
+    }
+  }, [tabActive, activeSessionId, openSession, refreshList, update])
+
+  const cancelTask = useCallback(
+    async (taskId: string) => {
+      const updated = await cancelBackgroundTask(taskId)
+      update(updated.session_id, (c) =>
+        applySessionEvent(c, { type: 'task_cancelled', task: updated }),
+      )
+      void refreshList()
+    },
+    [refreshList, update],
+  )
+
   const visible = conversations
     .filter((c) => agentFilter === 'all' || c.agentId === agentFilter)
     .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -372,5 +434,6 @@ export function useSessionManager(tabActive: boolean) {
     onDelete: removeConversation,
     onSend: send,
     onStop: stop,
+    onCancelTask: cancelTask,
   }
 }

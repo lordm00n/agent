@@ -6,12 +6,16 @@ entries 有两个来源且只在终局对齐:进行中由带 seq 的 SSE 事件�
 
 import type {
   Agent,
+  BackgroundTask,
+  BackgroundTaskStatus,
   Conversation,
   Entry,
   RunRecord,
   RunStatus,
   SessionMode,
+  SessionSseEvent,
   SseEvent,
+  TaskResultItem,
   ToolStatus,
 } from './types'
 
@@ -49,6 +53,9 @@ export function createConversation(
     activeRunId: null,
     lastSeq: 0,
     compacting: false,
+    backgroundTasks: [],
+    runningTaskCount: 0,
+    streamingWakeup: false,
   }
 }
 
@@ -143,10 +150,71 @@ function toolStatusFromResult(result: string): ToolStatus {
   return 'success'
 }
 
-/** 终局收尾共用:running 卡片置 interrupted 并追加 notice。 */
+/** 识别转后台占位 JSON:status === "backgrounded" 且带 task_id。 */
+export function parseBackgroundedResult(result: string | undefined): { taskId: string; tool?: string } | null {
+  if (!result) return null
+  try {
+    const parsed = JSON.parse(result)
+    const obj = parsed?.status === 'backgrounded' ? parsed : parsed?.result?.status === 'backgrounded' ? parsed.result : null
+    if (obj && typeof obj.task_id === 'string') {
+      return { taskId: obj.task_id, tool: typeof obj.tool === 'string' ? obj.tool : undefined }
+    }
+  } catch {
+    // 非 JSON 忽略
+  }
+  return null
+}
+
+/** BackgroundTask 状态 → ToolCallCard 五态映射。 */
+export function toolStatusFromTask(status: BackgroundTaskStatus): ToolStatus {
+  switch (status) {
+    case 'running':
+      return 'running'
+    case 'completed':
+      return 'success'
+    case 'failed':
+      return 'error'
+    case 'cancelled':
+      return 'cancelled'
+    case 'interrupted':
+      return 'interrupted'
+  }
+}
+
+function parseTaskResultContent(content: string | null | undefined): TaskResultItem[] {
+  if (!content) return []
+  try {
+    const parsed = JSON.parse(content)
+    if (Array.isArray(parsed?.tasks)) return parsed.tasks as TaskResultItem[]
+  } catch {
+    // 解析失败返回空数组,不炸渲染
+  }
+  return []
+}
+
+/** 以 background_tasks 为单一事实源覆写 ToolCallCard 状态与结果(运行中保留占位,终局展示 result/error)。 */
+function overlayBackgroundTask(
+  tool: Extract<Entry, { kind: 'tool' }>,
+  task: BackgroundTask,
+  fallbackResult?: string,
+): Extract<Entry, { kind: 'tool' }> {
+  return {
+    ...tool,
+    background: true,
+    taskId: task.id,
+    status: toolStatusFromTask(task.status),
+    result:
+      task.result ??
+      (task.error ? JSON.stringify({ error: task.error }) : (fallbackResult ?? tool.result)),
+  }
+}
+
+/** 终局收尾共用:非后台运行中卡片置 interrupted 并追加 notice。 */
 function finishEntries(entries: Entry[], tone: 'error' | 'stopped', content: string): Entry[] {
   const next = entries.map((e) =>
-    e.kind === 'tool' && e.status === 'running' ? { ...e, status: 'interrupted' as const } : e,
+    e.kind === 'tool' && e.status === 'running' && !e.background
+      ? { ...e, status: 'interrupted' as const }
+      : e,
   )
   next.push({ kind: 'notice', id: nextId(), tone, content })
   return next
@@ -164,7 +232,12 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       if (last?.kind === 'assistant') {
         entries[entries.length - 1] = { ...last, content: last.content + event.content }
       } else {
-        entries.push({ kind: 'assistant', id: nextId(), content: event.content })
+        entries.push({
+          kind: 'assistant',
+          id: nextId(),
+          content: event.content,
+          ...(conv.streamingWakeup ? { wakeup: true } : {}),
+        })
       }
       break
     }
@@ -182,10 +255,26 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       const i = entries.findIndex((e) => e.kind === 'tool' && e.id === event.id)
       if (i !== -1) {
         const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
-        entries[i] = {
-          ...tool,
-          result: event.result,
-          status: tool.status === 'running' ? toolStatusFromResult(event.result) : tool.status,
+        const bg = parseBackgroundedResult(event.result)
+        const linked = conv.backgroundTasks.find(
+          (t) => t.tool_call_id === event.id || (bg && t.id === bg.taskId),
+        )
+        if (linked) {
+          entries[i] = overlayBackgroundTask(tool, linked, event.result)
+        } else if (bg) {
+          entries[i] = {
+            ...tool,
+            result: event.result,
+            status: 'running',
+            background: true,
+            taskId: bg.taskId,
+          }
+        } else {
+          entries[i] = {
+            ...tool,
+            result: event.result,
+            status: tool.status === 'running' ? toolStatusFromResult(event.result) : tool.status,
+          }
         }
       }
       break
@@ -203,6 +292,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       next.phase = 'idle'
       next.runStatus = 'completed'
       next.activeRunId = null
+      next.streamingWakeup = false
       next.updatedAt = Date.now()
       break
     }
@@ -211,6 +301,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       next.phase = 'interrupted'
       next.runStatus = 'failed'
       next.activeRunId = null
+      next.streamingWakeup = false
       next.entries = finishEntries(entries, 'error', event.message)
       break
     }
@@ -219,11 +310,44 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       next.phase = 'interrupted'
       next.runStatus = 'cancelled'
       next.activeRunId = null
+      next.streamingWakeup = false
       next.entries = finishEntries(entries, 'stopped', '已停止生成')
       break
     }
   }
   return next
+}
+
+/** 会话级 SSE 事件 → 更新 backgroundTasks / runningTaskCount / 对应 ToolCallCard 原地状态与唤醒流式态。 */
+export function applySessionEvent(conv: Conversation, event: SessionSseEvent): Conversation {
+  if (event.type === 'wakeup_run_started') {
+    return {
+      ...conv,
+      activeRunId: event.run_id,
+      phase: 'streaming',
+      runStatus: 'running',
+      streamingWakeup: true,
+      lastSeq: 0,
+    }
+  }
+  const task = event.task
+  const idx = conv.backgroundTasks.findIndex((t) => t.id === task.id)
+  const nextTasks =
+    idx === -1
+      ? [...conv.backgroundTasks, task]
+      : conv.backgroundTasks.map((t, i) => (i === idx ? task : t))
+  const nextRunningCount = nextTasks.filter((t) => t.status === 'running').length
+  const nextEntries = conv.entries.map((e) => {
+    if (e.kind !== 'tool') return e
+    if (e.taskId !== task.id && e.id !== task.tool_call_id) return e
+    return overlayBackgroundTask(e, task)
+  })
+  return {
+    ...conv,
+    backgroundTasks: nextTasks,
+    runningTaskCount: nextRunningCount,
+    entries: nextEntries,
+  }
 }
 
 const RUN_NOTICE: Record<Exclude<RunStatus, 'completed' | 'running'>, { tone: 'error' | 'stopped'; fallback: string }> = {
@@ -232,20 +356,64 @@ const RUN_NOTICE: Record<Exclude<RunStatus, 'completed' | 'running'>, { tone: 'e
   interrupted: { tone: 'error', fallback: '已中断(服务重启)' },
 }
 
-/** 从落库的 run 历史重建 entries:用户气泡用 prompt 原文;已落库的 messages 跳过首条 user
- * 还原 assistant 文本与工具卡片(未完成 run 同样渲染);未完成 run 末尾再跟状态 notice。
- * running 的 run 只画 prompt —— 其内容由 SSE 重放重建,避免与详情重复。 */
-export function entriesFromRuns(runs: RunRecord[]): Entry[] {
+/** 从落库的 run 历史与 backgroundTasks 重建 entries:
+ * - subtype="task_result" 渲染为回执分隔条(绝不画用户气泡)
+ * - trigger="task_wakeup" 的 run 不画用户气泡,assistant 带 wakeup 标记
+ * - backgrounded 工具卡片结合 backgroundTasks 呈现五态(含 run 已结束但后台仍在跑的 running 态) */
+export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTask[] = []): Entry[] {
+  const taskById = new Map(backgroundTasks.map((t) => [t.id, t]))
+  const taskByCallId = new Map(backgroundTasks.map((t) => [t.tool_call_id, t]))
   const entries: Entry[] = []
+
   for (const run of runs) {
-    entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
-    if (run.status !== 'running' && run.messages) {
-      for (const msg of run.messages.slice(1)) {
-        // hook 注入的背景上下文不渲染成气泡:显式跳过,不靠"只渲染 assistant/tool"顺带忽略
+    const isWakeup = run.trigger === 'task_wakeup'
+    const msgs = run.messages ?? []
+    let bodyStart = 0
+
+    // 提取 run 开头的 context(跳过)与前置 task_result(画分隔条),用户 run 随后画 prompt 气泡
+    while (bodyStart < msgs.length) {
+      const m = msgs[bodyStart]
+      if (m.role === 'user' && m.subtype === 'context') {
+        bodyStart++
+        continue
+      }
+      if (m.role === 'user' && m.subtype === 'task_result') {
+        const items = parseTaskResultContent(m.content)
+        if (items.length > 0) {
+          entries.push({ kind: 'task_result', id: `${run.id}:tr${bodyStart}`, tasks: items, wakeup: isWakeup })
+        }
+        bodyStart++
+        continue
+      }
+      if (!isWakeup && m.role === 'user' && !m.subtype) {
+        bodyStart++
+      }
+      break
+    }
+
+    if (!isWakeup) {
+      entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
+    }
+
+    const runEntryStart = entries.length
+    if (run.status !== 'running' && msgs.length > bodyStart) {
+      for (const msg of msgs.slice(bodyStart)) {
         if (msg.subtype === 'context') continue
+        if (msg.role === 'user' && msg.subtype === 'task_result') {
+          const items = parseTaskResultContent(msg.content)
+          if (items.length > 0) {
+            entries.push({ kind: 'task_result', id: `${run.id}:tr${entries.length}`, tasks: items, wakeup: isWakeup })
+          }
+          continue
+        }
         if (msg.role === 'assistant') {
           if (msg.content) {
-            entries.push({ kind: 'assistant', id: `${run.id}:a${entries.length}`, content: msg.content })
+            entries.push({
+              kind: 'assistant',
+              id: `${run.id}:a${entries.length}`,
+              content: msg.content,
+              ...(isWakeup ? { wakeup: true } : {}),
+            })
           }
           for (const tc of msg.tool_calls ?? []) {
             let args: Record<string, unknown> = {}
@@ -254,21 +422,46 @@ export function entriesFromRuns(runs: RunRecord[]): Entry[] {
             } catch {
               // 参数 JSON 损坏时以空对象建卡,结果仍可看
             }
-            entries.push({ kind: 'tool', id: tc.id, name: tc.function.name, args, status: 'running' })
+            const baseTool: Extract<Entry, { kind: 'tool' }> = {
+              kind: 'tool',
+              id: tc.id,
+              name: tc.function.name,
+              args,
+              status: 'running',
+            }
+            const linked = taskByCallId.get(tc.id)
+            entries.push(linked ? overlayBackgroundTask(baseTool, linked) : baseTool)
           }
         } else if (msg.role === 'tool') {
           const i = entries.findIndex((e) => e.kind === 'tool' && e.id === msg.tool_call_id)
           if (i !== -1) {
             const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
             const result = msg.content ?? ''
-            entries[i] = { ...tool, result, status: toolStatusFromResult(result) }
+            const bg = parseBackgroundedResult(result)
+            const linked = taskByCallId.get(tool.id) ?? (bg ? taskById.get(bg.taskId) : undefined)
+            if (linked) {
+              entries[i] = overlayBackgroundTask(tool, linked, result)
+            } else if (bg) {
+              entries[i] = {
+                ...tool,
+                background: true,
+                taskId: bg.taskId,
+                status: 'running',
+                result,
+              }
+            } else {
+              entries[i] = { ...tool, result, status: toolStatusFromResult(result) }
+            }
           }
         }
       }
-      // 没等到结果的卡片不应停在 running:completed 兜底 success,未完成置 interrupted
+      // 没等到结果的普通卡片不应停在 running;仍在后台执行的 background 卡片保持 running
       const settled = run.status === 'completed' ? 'success' : 'interrupted'
-      for (const [i, e] of entries.entries()) {
-        if (e.kind === 'tool' && e.status === 'running') entries[i] = { ...e, status: settled }
+      for (let i = runEntryStart; i < entries.length; i++) {
+        const e = entries[i]
+        if (e.kind === 'tool' && e.status === 'running' && !e.background) {
+          entries[i] = { ...e, status: settled }
+        }
       }
     }
     if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted') {
@@ -282,6 +475,63 @@ export function entriesFromRuns(runs: RunRecord[]): Entry[] {
     }
   }
   return entries
+}
+
+/** 毫秒时长格式化为 MM:SS(如 00:38 / 01:12)。 */
+export function formatDurationMs(ms: number): string {
+  const totalSecs = Math.max(0, Math.floor(ms / 1000))
+  const mins = Math.floor(totalSecs / 60)
+  const secs = totalSecs % 60
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+/** 根据 created_at ISO 字符串计算实时已运行耗时 MM:SS。 */
+export function formatElapsed(createdAtIso: string, nowMs = Date.now()): string {
+  const started = Date.parse(createdAtIso)
+  if (Number.isNaN(started)) return '00:00'
+  return formatDurationMs(Math.max(0, nowMs - started))
+}
+
+/** 后台任务回执分隔条四态文案与图标语义(对齐设计规范 PFSwB / jfezy)。 */
+export function formatTaskResultSummary(
+  tasks: TaskResultItem[],
+  wakeup: boolean,
+): { icon: 'check' | 'error' | 'cancelled' | 'interrupted'; text: string; muted: boolean } {
+  const suffix = wakeup ? '已自动唤醒 Agent' : '已同步至本轮上下文'
+  if (tasks.length === 1) {
+    const t = tasks[0]
+    const dur = typeof t.duration_ms === 'number' ? ` (${formatDurationMs(t.duration_ms)})` : ''
+    if (t.status === 'completed') {
+      return { icon: 'check', text: `后台任务已完成 · ${t.tool}${dur} · ${suffix}`, muted: false }
+    }
+    if (t.status === 'failed') {
+      return { icon: 'error', text: `后台任务失败 · ${t.tool}${dur} · ${suffix}`, muted: false }
+    }
+    if (t.status === 'cancelled') {
+      return { icon: 'cancelled', text: `后台任务已手动终止 · ${t.tool} · 已同步至本轮上下文`, muted: true }
+    }
+    return { icon: 'interrupted', text: `服务重启中断后台任务 · ${t.tool} · 已同步至本轮上下文`, muted: true }
+  }
+
+  const counts = { completed: 0, failed: 0, cancelled: 0, interrupted: 0 }
+  for (const t of tasks) {
+    if (t.status in counts) counts[t.status as keyof typeof counts]++
+  }
+  const parts: string[] = []
+  if (counts.completed) parts.push(`${counts.completed} 成功`)
+  if (counts.failed) parts.push(`${counts.failed} 失败`)
+  if (counts.cancelled) parts.push(`${counts.cancelled} 已终止`)
+  if (counts.interrupted) parts.push(`${counts.interrupted} 已中断`)
+  const multiSuffix = wakeup ? '已合并唤醒 Agent' : '已同步至本轮上下文'
+  const hasSuccess = counts.completed > 0
+  const hasFailed = counts.failed > 0
+  const icon = hasSuccess ? 'check' : hasFailed ? 'error' : counts.cancelled > 0 ? 'cancelled' : 'interrupted'
+  const muted = !hasSuccess && !hasFailed
+  return {
+    icon,
+    text: `${tasks.length} 个后台任务已结束（${parts.join(' · ')}）· ${multiSuffix}`,
+    muted,
+  }
 }
 
 /** 相对时间:刚刚 / N 分钟前 / N 小时前 / 昨天 / N 天前 / 回退日期。 */

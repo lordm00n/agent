@@ -58,8 +58,14 @@ export function ConversationListItem({
             {agentName}
           </span>
         </div>
-        <div className="mt-0.5 text-xs text-muted-foreground/70">
-          {formatRelativeTime(conversation.updatedAt)}
+        <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground/70">
+          <span>{formatRelativeTime(conversation.updatedAt)}</span>
+          {conversation.runningTaskCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-neutral-300 bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+              <LoaderCircle className="size-2.5 animate-spin" />
+              后台 {conversation.runningTaskCount}
+            </span>
+          )}
         </div>
       </div>
       <button

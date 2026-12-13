@@ -8,10 +8,12 @@ import { authedFetch } from './auth'
 
 import type {
   Agent,
+  BackgroundTask,
   LocalDirectoriesResponse,
   RunStatusResult,
   SessionDetail,
   SessionMode,
+  SessionSseEvent,
   SessionSummary,
   SkillBindingInput,
   SkillDetail,
@@ -67,7 +69,7 @@ async function errorMessage(res: Response): Promise<string> {
 }
 
 /** 流式消费一个已 ok 的 SSE 响应:逐帧回调事件,直到服务端关闭。 */
-async function readSse(res: Response, onEvent: (event: SseEvent) => void): Promise<void> {
+async function readSse<T>(res: Response, onEvent: (event: T) => void): Promise<void> {
   const reader = res.body!.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -77,7 +79,7 @@ async function readSse(res: Response, onEvent: (event: SseEvent) => void): Promi
     buffer += decoder.decode(value, { stream: true })
     const { events, rest } = consumeSseChunk(buffer)
     buffer = rest
-    for (const event of events) onEvent(event)
+    for (const event of events) onEvent(event as unknown as T)
   }
 }
 
@@ -158,6 +160,27 @@ export async function cancelRun(runId: string): Promise<RunStatusResult> {
   const res = await authedFetch(`/api/v1/runs/${runId}/cancel`, { method: 'POST' })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
+}
+
+/** POST /api/v1/tasks/{taskId}/cancel:手动终止后台任务(幂等,失败抛后端 detail)。 */
+export async function cancelBackgroundTask(taskId: string): Promise<BackgroundTask> {
+  const res = await authedFetch(`/api/v1/tasks/${taskId}/cancel`, { method: 'POST' })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  return res.json()
+}
+
+/** GET /api/v1/sessions/{sessionId}/events:会话级后台任务与自动唤醒 SSE 订阅。 */
+export async function subscribeSessionEvents(
+  sessionId: string,
+  onEvent: (event: SessionSseEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await authedFetch(`/api/v1/sessions/${sessionId}/events`, {
+    method: 'GET',
+    signal,
+  })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  await readSse<SessionSseEvent>(res, onEvent)
 }
 
 /** DELETE /api/v1/sessions/{id}:后端会先取消其 running 的 run 再删行。 */

@@ -5,9 +5,10 @@ tool call 卡片、notice 居中提示。自动滚底只对流式中/刚发送�
 */
 
 import { useEffect, useRef } from 'react'
-import { Bot, CircleAlert, OctagonPause } from 'lucide-react'
+import { Bot, Check, CircleAlert, OctagonPause, TriangleAlert, X } from 'lucide-react'
 
 import { ToolCallCard } from './ToolCallCard'
+import { formatTaskResultSummary } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
 import type { Conversation, Entry } from '@/lib/types'
 
@@ -36,8 +37,17 @@ function EntryView({ entry }: { entry: Entry }) {
       return (
         <div className="flex gap-3">
           <AgentAvatar />
-          <div className="min-w-0 flex-1 pt-1 text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-            {entry.content}
+          <div className="min-w-0 flex-1 pt-0.5">
+            {entry.wakeup && (
+              <div className="mb-1.5">
+                <span className="inline-flex items-center rounded-full border bg-muted px-2 py-0.5 text-[11px] font-medium text-neutral-600">
+                  后台唤醒
+                </span>
+              </div>
+            )}
+            <div className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+              {entry.content}
+            </div>
           </div>
         </div>
       )
@@ -46,10 +56,41 @@ function EntryView({ entry }: { entry: Entry }) {
         <div className="flex gap-3">
           <AgentAvatar />
           <div className="min-w-0 flex-1">
-            <ToolCallCard name={entry.name} args={entry.args} result={entry.result} status={entry.status} />
+            <ToolCallCard
+              name={entry.name}
+              args={entry.args}
+              result={entry.result}
+              status={entry.status}
+              background={entry.background}
+            />
           </div>
         </div>
       )
+    case 'task_result': {
+      const summary = formatTaskResultSummary(entry.tasks, entry.wakeup)
+      const icon =
+        summary.icon === 'check' ? (
+          <Check className="size-3.5 shrink-0 text-green-600" />
+        ) : summary.icon === 'error' ? (
+          <X className="size-3.5 shrink-0 text-destructive" />
+        ) : summary.icon === 'cancelled' ? (
+          <OctagonPause className="size-3.5 shrink-0 text-neutral-400" />
+        ) : (
+          <TriangleAlert className="size-3.5 shrink-0 text-neutral-400" />
+        )
+      return (
+        <div className="flex w-full items-center gap-3">
+          <div className="h-px flex-1 bg-border" />
+          <div className="inline-flex max-w-full items-center gap-1.5 rounded-full border bg-muted px-3 py-1 text-xs font-medium">
+            {icon}
+            <span className={cn('truncate', summary.muted ? 'text-muted-foreground' : 'text-neutral-600')}>
+              {summary.text}
+            </span>
+          </div>
+          <div className="h-px flex-1 bg-border" />
+        </div>
+      )
+    }
     case 'notice': {
       const error = entry.tone === 'error'
       return (

@@ -108,11 +108,39 @@ export interface SkillFiles {
   files: SkillFile[]
 }
 
-export type ToolStatus = 'running' | 'success' | 'error' | 'interrupted'
+export type ToolStatus = 'running' | 'success' | 'error' | 'cancelled' | 'interrupted'
+
+export type BackgroundTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+
+export interface BackgroundTask {
+  id: string
+  session_id: string
+  origin_run_id: string
+  tool_call_id: string
+  tool_name: string
+  args: Record<string, unknown>
+  status: BackgroundTaskStatus
+  result: string | null
+  error: string | null
+  wakeup_run_id: string | null
+  notice_delivered: boolean
+  created_at: string
+  finished_at: string | null
+}
+
+export interface TaskResultItem {
+  task_id: string
+  tool: string
+  tool_call_id: string
+  status: BackgroundTaskStatus
+  result?: string | null
+  error?: string | null
+  duration_ms?: number | null
+}
 
 export type Entry =
   | { kind: 'user'; id: string; content: string }
-  | { kind: 'assistant'; id: string; content: string }
+  | { kind: 'assistant'; id: string; content: string; wakeup?: boolean }
   | {
       kind: 'tool'
       id: string
@@ -120,12 +148,16 @@ export type Entry =
       args: Record<string, unknown>
       result?: string
       status: ToolStatus
+      background?: boolean
+      taskId?: string
     }
+  | { kind: 'task_result'; id: string; tasks: TaskResultItem[]; wakeup: boolean }
   | { kind: 'notice'; id: string; tone: 'error' | 'stopped'; content: string }
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+export type RunTrigger = 'user' | 'task_wakeup'
 
-/** GET /sessions 的列表摘要;latest_run_status/active_run_id 驱动状态 icon。 */
+/** GET /sessions 的列表摘要;latest_run_status/active_run_id/running_task_count 驱动状态与后台徽标。 */
 export interface SessionSummary {
   id: string
   agent_id: string
@@ -136,6 +168,7 @@ export interface SessionSummary {
   updated_at: string
   latest_run_status: RunStatus | null
   active_run_id: string | null
+  running_task_count?: number
 }
 
 /** run 已落库的原始消息(OpenAI 形态),全部状态都带;前端只读它重建 entries。 */
@@ -155,6 +188,7 @@ export interface RunRecord {
   id: string
   session_id: string
   seq: number
+  trigger?: RunTrigger
   prompt: string
   messages: ChatMessage[] | null
   status: RunStatus
@@ -172,6 +206,7 @@ export interface SessionDetail {
   created_at: string
   updated_at: string
   runs: RunRecord[]
+  background_tasks?: BackgroundTask[]
 }
 
 export interface RunStatusResult {
@@ -197,7 +232,16 @@ export interface Conversation {
   activeRunId: string | null
   lastSeq: number // 已应用的最大 SSE seq,重放去重用
   compacting: boolean // 正在压缩上下文(临时提示,不进 entries/历史)
+  backgroundTasks: BackgroundTask[]
+  runningTaskCount: number
+  streamingWakeup?: boolean
 }
+
+export type SessionSseEvent =
+  | { type: 'task_started'; task: BackgroundTask }
+  | { type: 'task_finished'; task: BackgroundTask }
+  | { type: 'task_cancelled'; task: BackgroundTask }
+  | { type: 'wakeup_run_started'; session_id: string; run_id: string }
 
 export type SseEvent =
   | { type: 'text_delta'; seq: number; content: string }
