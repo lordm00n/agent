@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
+from server.db import tasks as task_store
 from server.db.models import ChatSession, Compaction, Message, Run
 
 
@@ -44,14 +45,24 @@ async def create_session_and_run(
     return sess, run
 
 
-async def create_run(session: AsyncSession, sess: ChatSession, prompt: str, initial_messages: list) -> Run:
-    """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息。"""
+async def create_run(
+    session: AsyncSession,
+    sess: ChatSession,
+    prompt: str,
+    initial_messages: list,
+    *,
+    trigger: str = "user",
+    deliver_task_ids: list[str] | None = None,
+) -> Run:
+    """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
     max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
-    run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, prompt=prompt, status="running")
+    run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, trigger=trigger, prompt=prompt, status="running")
     session.add(run)
     await session.flush()
     for message in initial_messages:
         await msg_store.stage_message(session, sess.id, run.id, message)
+    if deliver_task_ids:
+        await task_store.stage_mark_delivered(session, deliver_task_ids, run.id)
     await session.commit()
     return run
 
@@ -82,17 +93,19 @@ async def list_runs(session: AsyncSession, session_id: str) -> list[Run]:
 
 
 async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | None = None):
-    """返回 [(session, latest_run, active_run_id)],按 updated_at 倒序。"""
+    """返回 [(session, latest_run, active_run_id, running_task_count)],按 updated_at 倒序。"""
     stmt = select(ChatSession).where(ChatSession.user_id == user_id)
     if agent_id:
         stmt = stmt.where(ChatSession.agent_id == agent_id)
     result = await session.execute(stmt.order_by(ChatSession.updated_at.desc(), ChatSession.id))
+    sessions = list(result.scalars())
+    running_counts = await task_store.count_running_by_session(session, [s.id for s in sessions])
     rows = []
-    for sess in result.scalars():
+    for sess in sessions:
         runs = await list_runs(session, sess.id)
         latest = runs[-1] if runs else None
         active_id = latest.id if latest is not None and latest.status == "running" else None
-        rows.append((sess, latest, active_id))
+        rows.append((sess, latest, active_id, running_counts.get(sess.id, 0)))
     return rows
 
 
@@ -137,6 +150,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
     if sess is None:
         return False
     await sandbox_store.delete_session_records(session, session_id)
+    await task_store.stage_delete_session_tasks(session, session_id)
     await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
     await session.execute(delete(Message).where(Message.session_id == session_id))
     await session.execute(delete(Run).where(Run.session_id == session_id))

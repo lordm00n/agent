@@ -36,9 +36,11 @@ class ToolRegistry:
         """OpenAI `tools` parameter format."""
         return self._dispatcher.schemas()
 
-    async def execute(self, name: str, args: dict) -> str:
+    async def execute(self, name: str, args: dict, *, tool_call_id: str | None = None) -> str:
         """Run a tool via dispatcher; every failure becomes an error JSON string for the model."""
-        outcome = await self._dispatcher.dispatch(name, args)
+        outcome = await self._dispatcher.dispatch(name, args, tool_call_id=tool_call_id)
         if not outcome.ok:
             return _error(outcome.error or f"tool {name} failed")
+        if outcome.backgrounded:
+            return json.dumps(outcome.value, ensure_ascii=False)
         return json.dumps({"result": outcome.value}, ensure_ascii=False)

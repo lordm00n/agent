@@ -1,12 +1,16 @@
 """App factory:装配路由与依赖,不含业务逻辑。"""
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
-from server.api.routes import agents, auth, local, sessions, skills
+from server.agent.tasks import BackgroundTaskManager
+from server.api.routes import agents, auth, local, sessions, skills, tasks
 from server.auth.sessions import RedisSessionStore
+from server.db import tasks as task_store
 from server.db.base import make_engine, make_session_factory
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
@@ -42,13 +46,23 @@ def create_app(
     settings = settings or load_settings()
     if session_factory is None:
         session_factory = make_session_factory(make_engine(settings.database_url))
-    app = FastAPI(title="agent")
+    @asynccontextmanager
+    async def _lifespan(app_inst: FastAPI):
+        async with app_inst.state.session_factory() as s:
+            await task_store.interrupt_stale_tasks(s)
+        try:
+            yield
+        finally:
+            await app_inst.state.task_manager.shutdown()
+
+    app = FastAPI(title="agent", lifespan=_lifespan)
     app.state.llm = llm or OpenAIClient(settings)
     app.state.registry = registry
     app.state.session_factory = session_factory
     app.state.storage = storage if storage is not None else _default_storage(settings)
     app.state.settings = settings
     app.state.hook_registry = hook_registry if hook_registry is not None else HookRegistry()
+    app.state.task_manager = BackgroundTaskManager(session_factory=session_factory)
     # RunManager 管活着的 run:每 run 现建绑沙箱的 registry(注入 registry 时固定用它);第一版不注册任何 hook handler
     app.state.run_manager = RunManager(
         session_factory=session_factory,
@@ -61,12 +75,14 @@ def create_app(
         storage=app.state.storage,
         settings=settings,
         hooks=app.state.hook_registry,
+        task_manager=app.state.task_manager,
     )
     app.state.sessions = sessions_store or RedisSessionStore.from_url(settings.redis_url)
     app.state.workspace_root = settings.workspace_root
     app.include_router(auth.router)
     app.include_router(agents.router)
     app.include_router(sessions.router)
+    app.include_router(tasks.router)
     app.include_router(skills.router)
     app.include_router(local.router)
     return app

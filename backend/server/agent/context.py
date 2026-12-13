@@ -23,6 +23,40 @@ def context_message(content: str) -> dict:
     return {"role": "user", "subtype": "context", "content": content}
 
 
+def backgrounded_placeholder(task_id: str, tool_name: str) -> dict:
+    """工具超 5 秒转后台后的标准闭合占位 payload(进 role=tool)。"""
+    return {
+        "status": "backgrounded",
+        "task_id": task_id,
+        "tool": tool_name,
+        "message": "Tool is still running in the background. Do not poll; you will be woken when it finishes.",
+    }
+
+
+def task_result_message(tasks: list) -> dict:
+    """把一条或多条终局后台任务打包为 subtype=task_result 回执消息。"""
+    items = []
+    for t in tasks:
+        item: dict = {
+            "task_id": t.id,
+            "tool": t.tool_name,
+            "tool_call_id": t.tool_call_id,
+            "status": t.status,
+        }
+        if t.result is not None:
+            item["result"] = t.result
+        if t.error is not None:
+            item["error"] = t.error
+        if t.created_at is not None and t.finished_at is not None:
+            item["duration_ms"] = max(0, int((t.finished_at - t.created_at).total_seconds() * 1000))
+        items.append(item)
+    return {
+        "role": "user",
+        "subtype": "task_result",
+        "content": json.dumps({"tasks": items}, ensure_ascii=False),
+    }
+
+
 def assistant_message(content: str | None, tool_calls: list[ToolCall]) -> dict:
     """Assistant message; tool call arguments are JSON-encoded for the API."""
     msg = {"role": "assistant", "content": content}

@@ -8,9 +8,11 @@
 """
 
 import asyncio
+import os
 import posixpath
 import shlex
 import shutil
+import signal
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
@@ -168,6 +170,17 @@ class SandboxWorkspace:
         return await self._backend.endpoint(port)
 
 
+def _kill_process_group(proc) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        proc.kill()
+
+
 class LocalWorkspaceBackend:
     """本地目录后端:把 workspace 根映射到宿主机一个目录(仅测试/模拟挂载)。"""
 
@@ -237,12 +250,20 @@ class LocalWorkspaceBackend:
         proc = await asyncio.create_subprocess_shell(
             command, cwd=str(self._root),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout_seconds)
             return proc.returncode, out.decode("utf-8", errors="replace")
+        except asyncio.CancelledError:
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except BaseException:
+                pass
+            raise
         except asyncio.TimeoutError:
-            proc.kill()
+            _kill_process_group(proc)
             out, _ = await proc.communicate()
             text = out.decode("utf-8", errors="replace")
             return proc.returncode, text + f"\n[command timed out after {timeout_seconds}s and was killed]"

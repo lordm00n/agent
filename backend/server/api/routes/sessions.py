@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -20,8 +21,10 @@ from server.api.schemas.sessions import (
     SessionDetailOut,
     SessionSummaryOut,
 )
+from server.api.schemas.tasks import BackgroundTaskOut
 from server.db import messages as msg_store
 from server.db import sessions as store
+from server.db import tasks as task_store
 from server.db.models import User
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(get_current_user)])
@@ -50,6 +53,34 @@ async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIte
             yield to_sse(event, seq)
     finally:
         # 先等 pending 的 anext 真正停下再关生成器,否则 aclose 会撞 already running
+        if pending is not None:
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+        await agen.aclose()
+
+
+async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterator[str]:
+    """把会话级后台任务事件流转成 SSE 文本;等待超时发注释心跳。"""
+    agen = request.app.state.task_manager.subscribe_session(session_id)
+    pending = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(agen))
+            done, _ = await asyncio.wait({pending}, timeout=_HEARTBEAT_SECS)
+            if not done:
+                yield ": ping\n\n"
+                continue
+            task, pending = pending, None
+            try:
+                event = task.result()
+            except StopAsyncIteration:
+                return
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    finally:
         if pending is not None:
             pending.cancel()
             try:
@@ -105,8 +136,9 @@ async def list_sessions(
             created_at=sess.created_at, updated_at=sess.updated_at,
             latest_run_status=latest.status if latest is not None else None,
             active_run_id=active_id,
+            running_task_count=running_tasks,
         )
-        for sess, latest, active_id in rows
+        for sess, latest, active_id, running_tasks in rows
     ]
 
 
@@ -122,19 +154,33 @@ async def get_session_detail(
     runs = await store.list_runs(session, session_id)
     # 消息在 messages 表:按 run 分组组装回 runs[].messages(全部状态都带已落库消息)
     grouped = msg_store.messages_by_run(await msg_store.list_session_messages(session, session_id))
+    bg_tasks = await task_store.list_session_tasks(session, session_id)
     return SessionDetailOut(
         id=sess.id, agent_id=sess.agent_id, title=sess.title,
         mode=sess.mode, workspace_dir=sess.workspace_dir,
         created_at=sess.created_at, updated_at=sess.updated_at,
         runs=[
             RunOut(
-                id=r.id, session_id=r.session_id, seq=r.seq, prompt=r.prompt,
+                id=r.id, session_id=r.session_id, seq=r.seq, trigger=r.trigger, prompt=r.prompt,
                 messages=grouped.get(r.id, []), status=r.status, error=r.error,
                 created_at=r.created_at, finished_at=r.finished_at,
             )
             for r in runs
         ],
+        background_tasks=[BackgroundTaskOut.model_validate(t) for t in bg_tasks],
     )
+
+
+@router.get("/sessions/{session_id}/events")
+async def subscribe_session_events(
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> StreamingResponse:
+    if await store.get_owned_session(session, user.id, session_id) is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return StreamingResponse(_session_sse_stream(request, session_id), media_type="text/event-stream")
 
 
 @router.get("/runs/{run_id}/events")
@@ -178,9 +224,10 @@ async def delete_session(
     sess = await store.get_owned_session(session, user.id, session_id)
     if sess is None:
         raise HTTPException(status_code=404, detail="session not found")
-    # 有 running 的 run 先取消并等终局落定,再删行(终局条件更新对已删行天然无操作)
+    # 先取消并等待活跃 run(抑制唤醒)与全部 running 后台任务,再删行
     manager = request.app.state.run_manager
     for run in await store.list_runs(session, session_id):
         if run.status == "running":
-            await manager.cancel_and_wait(user_id=user.id, run_id=run.id)
+            await manager.cancel_and_wait(user_id=user.id, run_id=run.id, suppress_idle_wakeup=True)
+    await request.app.state.task_manager.cancel_session_tasks(session_id)
     await store.delete_session(session, user.id, session_id)

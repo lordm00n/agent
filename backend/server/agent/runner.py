@@ -17,7 +17,7 @@ from server.agent import compaction as comp
 from server.agent.agents_md import MAX_CHARS as AGENTS_MD_MAX_CHARS
 from server.agent.agents_md import sync_down as sync_agents_md_down
 from server.agent.agents_md import sync_up as sync_agents_md_up
-from server.agent.context import repair_run_messages, system_message, user_message
+from server.agent.context import repair_run_messages, system_message, task_result_message, user_message
 from server.agent.hooks import BeforeSessionStartContext, HookEvent, HookRegistry, RunDoneContext
 from server.agent.events import (
     AgentEvent,
@@ -34,6 +34,7 @@ from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import skills as skill_store
+from server.db import tasks as task_store
 from server.db.models import ChatSession
 from server.llm.openai_client import Finish, TextDelta
 from server.local.workspace import LocalWorkspace
@@ -92,15 +93,19 @@ class RunState:
     agents_md_agent_id: str = ""
     agents_md_base_hash: str = ""  # run 开始同步后的本地基线 hash
     agents_md_remote_hash: str = ""  # run 开始时的 DB 指针(CAS 期望值)
+    suppress_idle_wakeup: bool = False  # 删 session 取消时置 True,防终局回调误触唤醒
 
 
 class RunManager:
     """进程内单例(挂 app.state);多 worker 部署即失效,spec 已明确单进程假设。"""
 
-    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None):
+    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None):
         self._factory = session_factory
         self._llm = llm
         self._hooks = hooks if hooks is not None else HookRegistry()
+        self._task_manager = task_manager
+        if task_manager is not None:
+            task_manager.bind_wakeup(self.start_wakeup_run)
         # registry 非空 = 调用方注入的固定 registry(测试);生产为 None,每 run 现建
         self._registry = registry
         self._workspace_root = workspace_root
@@ -221,6 +226,160 @@ class RunManager:
                 binding_pairs, provider_id = [], None
 
         # 2) 按 session mode 分流准备工作区:任一步失败在建正式记录前收敛
+        workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote = (
+            await self._prepare_workspace(
+                effective_mode, effective_dir, out_session_id, user_id, agent_id,
+                binding_pairs, provider_id, agents_md_hash,
+            )
+        )
+
+        # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
+        expanded = expand_skill_commands(content, catalog)
+        sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
+        system = "\n\n".join(sections)
+        prefix = [system_message(system)] if system else []
+        first_user = user_message(expanded)
+        if sess_obj is not None:
+            async with self._factory() as s:
+                undelivered = await task_store.list_undelivered_terminal_tasks(s, out_session_id)
+                initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
+                run = await store.create_run(
+                    s, sess_obj, prompt=content, initial_messages=initial_msgs,
+                    trigger="user", deliver_task_ids=[t.id for t in undelivered] or None,
+                )
+                rows = await msg_store.list_session_messages(s, out_session_id)
+            messages = prefix + history + initial_msgs
+            seqs = [None] * len(prefix) + history_seqs + [r.seq for r in rows[-len(initial_msgs):]]
+        else:
+            messages = prefix + [first_user]
+            # hook 只改内存;与 session 同事务落库,session 行本身即"只注入一次"标记
+            await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
+                user_id=user_id, agent_id=agent_id, session_id=out_session_id, prompt=content, messages=messages,
+            ))
+            async with self._factory() as s:
+                sess_obj, run = await store.create_session_and_run(
+                    s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
+                    title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
+                    mode=effective_mode, workspace_dir=effective_dir,
+                )
+                rows = await msg_store.list_session_messages(s, out_session_id)
+            seqs = [None] * len(prefix) + [r.seq for r in rows]
+        registry = self._registry or build_registry(
+            workspace, catalog,
+            ExecutionContext(
+                user_id=user_id, agent_id=agent_id, session_id=out_session_id,
+                run_id=run.id, workspace=workspace, task_manager=self._task_manager,
+            ),
+        )
+        state = RunState(
+            run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
+            agent_id=agent_id, prompt=content, messages=messages,
+            agents_md_workspace=agents_md_workspace, agents_md_agent_id=agent_id,
+            agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
+        )
+        if latest is not None:
+            state.boundary_seq = latest.boundary_seq
+            state.summary = latest.summary
+            state.compaction_created_at = latest.created_at
+        self._runs[run.id] = state
+        self._active_by_session[out_session_id] = run.id
+        state.task = asyncio.create_task(self._execute(state, messages, seqs))
+        return out_session_id, run.id
+
+    async def start_wakeup_run(self, session_id: str) -> str | None:
+        """后台任务完成/失败后按 session_id 串行唤醒 Agent;忙或无未投递完成/失败任务直接空返。"""
+        lock = self._retain_start_lock(session_id)
+        try:
+            async with lock:
+                return await self._start_wakeup_run_locked(session_id)
+        finally:
+            self._release_start_lock(session_id, lock)
+
+    async def _start_wakeup_run_locked(self, session_id: str) -> str | None:
+        if session_id in self._active_by_session:
+            return None
+        async with self._factory() as s:
+            sess_obj = await s.get(ChatSession, session_id)
+            if sess_obj is None:
+                return None
+            agent = await agent_store.get_agent(s, sess_obj.agent_id)
+            if agent is None:
+                return None
+            if await store.has_running_run(s, session_id):
+                return None
+            undelivered = await task_store.list_undelivered_terminal_tasks(s, session_id)
+            # cancelled / interrupted 不主动唤醒,至少有一条 completed/failed 才启动 wakeup run
+            if not any(t.status in ("completed", "failed") for t in undelivered):
+                return None
+            history, history_seqs, latest = await self._history_view(s, session_id)
+            agents_md_hash = agent.agents_md_hash
+            if sess_obj.mode == "sandbox":
+                bindings = await skill_store.list_agent_skills(s, sess_obj.agent_id)
+                binding_pairs = [(skill, version) for _b, skill, version in bindings]
+                existing_binding = await sandbox_store.get_binding(s, session_id)
+                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
+            else:
+                binding_pairs, provider_id = [], None
+
+        workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote = (
+            await self._prepare_workspace(
+                sess_obj.mode, sess_obj.workspace_dir, session_id, sess_obj.user_id, sess_obj.agent_id,
+                binding_pairs, provider_id, agents_md_hash,
+            )
+        )
+        sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
+        system = "\n\n".join(sections)
+        prefix = [system_message(system)] if system else []
+
+        # 同事务再次捞未投递(合并 workspace 准备期间刚完成的任务)→ 建 task_wakeup run → 标已投递
+        async with self._factory() as s:
+            if session_id in self._active_by_session or await store.has_running_run(s, session_id):
+                return None
+            undelivered = await task_store.list_undelivered_terminal_tasks(s, session_id)
+            if not any(t.status in ("completed", "failed") for t in undelivered):
+                return None
+            tr_msg = task_result_message(undelivered)
+            run = await store.create_run(
+                s, sess_obj, prompt="", initial_messages=[tr_msg],
+                trigger="task_wakeup", deliver_task_ids=[t.id for t in undelivered],
+            )
+            rows = await msg_store.list_session_messages(s, session_id)
+
+        messages = prefix + history + [tr_msg]
+        seqs = [None] * len(prefix) + history_seqs + [rows[-1].seq]
+        registry = self._registry or build_registry(
+            workspace, catalog,
+            ExecutionContext(
+                user_id=sess_obj.user_id, agent_id=sess_obj.agent_id, session_id=session_id,
+                run_id=run.id, workspace=workspace, task_manager=self._task_manager,
+            ),
+        )
+        state = RunState(
+            run_id=run.id, session_id=session_id, user_id=sess_obj.user_id, registry=registry,
+            agent_id=sess_obj.agent_id, prompt="", messages=messages,
+            agents_md_workspace=agents_md_workspace, agents_md_agent_id=sess_obj.agent_id,
+            agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
+        )
+        if latest is not None:
+            state.boundary_seq = latest.boundary_seq
+            state.summary = latest.summary
+            state.compaction_created_at = latest.created_at
+        self._runs[run.id] = state
+        self._active_by_session[session_id] = run.id
+        state.task = asyncio.create_task(self._execute(state, messages, seqs))
+        return run.id
+
+    async def _prepare_workspace(
+        self,
+        effective_mode: str,
+        effective_dir: str | None,
+        out_session_id: str,
+        user_id: str,
+        agent_id: str,
+        binding_pairs: list,
+        provider_id: str | None,
+        agents_md_hash: str,
+    ):
         agents_md_workspace = None
         agents_md_base = ""
         agents_md_remote = ""
@@ -263,51 +422,7 @@ class RunManager:
                 raise
             except Exception as e:
                 raise RunSetupFailed(f"sandbox setup failed: {e}") from e
-
-        # 3) 展开与 system 拼装都消费本 run 的 catalog 快照;messages 先拼好,新 session 落库前过 hook
-        expanded = expand_skill_commands(content, catalog)
-        sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
-        system = "\n\n".join(sections)
-        prefix = [system_message(system)] if system else []
-        first_user = user_message(expanded)
-        if sess_obj is not None:
-            messages = prefix + history + [first_user]
-            async with self._factory() as s:
-                run = await store.create_run(s, sess_obj, prompt=content, initial_messages=[first_user])
-                rows = await msg_store.list_session_messages(s, out_session_id)
-            seqs = [None] * len(prefix) + history_seqs + [rows[-1].seq]
-        else:
-            messages = prefix + [first_user]
-            # hook 只改内存;与 session 同事务落库,session 行本身即"只注入一次"标记
-            await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
-                user_id=user_id, agent_id=agent_id, session_id=out_session_id, prompt=content, messages=messages,
-            ))
-            async with self._factory() as s:
-                sess_obj, run = await store.create_session_and_run(
-                    s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
-                    title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
-                    mode=effective_mode, workspace_dir=effective_dir,
-                )
-                rows = await msg_store.list_session_messages(s, out_session_id)
-            seqs = [None] * len(prefix) + [r.seq for r in rows]
-        registry = self._registry or build_registry(
-            workspace, catalog,
-            ExecutionContext(user_id=user_id, agent_id=agent_id, session_id=out_session_id, run_id=run.id, workspace=workspace),
-        )
-        state = RunState(
-            run_id=run.id, session_id=out_session_id, user_id=user_id, registry=registry,
-            agent_id=agent_id, prompt=content, messages=messages,
-            agents_md_workspace=agents_md_workspace, agents_md_agent_id=agent_id,
-            agents_md_base_hash=agents_md_base, agents_md_remote_hash=agents_md_remote,
-        )
-        if latest is not None:
-            state.boundary_seq = latest.boundary_seq
-            state.summary = latest.summary
-            state.compaction_created_at = latest.created_at
-        self._runs[run.id] = state
-        self._active_by_session[out_session_id] = run.id
-        state.task = asyncio.create_task(self._execute(state, messages, seqs))
-        return out_session_id, run.id
+        return workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote
 
     async def _history_view(self, s, session_id: str):
         """拼历史视图:最新检查点之后的已落库消息按 run 分组修补。
@@ -462,7 +577,9 @@ class RunManager:
         return run.status if run is not None else db_status
 
     # 删除 session 前的收尾与 cancel 同语义,单独命名供路由表达意图
-    async def cancel_and_wait(self, user_id: str, run_id: str) -> str:
+    async def cancel_and_wait(self, user_id: str, run_id: str, *, suppress_idle_wakeup: bool = False) -> str:
+        if suppress_idle_wakeup and run_id in self._runs:
+            self._runs[run_id].suppress_idle_wakeup = True
         return await self.cancel(user_id, run_id)
 
     async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
@@ -531,6 +648,8 @@ class RunManager:
             self._runs.pop(state.run_id, None)
             if self._active_by_session.get(state.session_id) == state.run_id:
                 self._active_by_session.pop(state.session_id, None)
+            if self._task_manager is not None and not state.suppress_idle_wakeup:
+                asyncio.create_task(self._task_manager.on_session_idle(state.session_id))
 
     @staticmethod
     def _synthetic(run) -> AgentEvent:

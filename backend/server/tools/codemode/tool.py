@@ -92,6 +92,7 @@ def make_codemode_tool(workspace: Workspace, dispatcher: ToolDispatcher, callabl
         },
         fn=fn,
         execution_mode="parallel",  # 不能 sequential:脚本全程持有会让嵌套 sequential 工具自锁
+        backgroundable=True,
     )
 
 
@@ -108,7 +109,7 @@ async def _execute(workspace, dispatcher, specs, code: str, state: dict) -> dict
 
 async def _dispatch_and_reply(conn, dispatcher, state: dict, msg: dict, send_lock: asyncio.Lock) -> None:
     started = time.monotonic()
-    outcome = await dispatcher.dispatch(msg.get("name", ""), msg.get("args") or {})
+    outcome = await dispatcher.dispatch(msg.get("name", ""), msg.get("args") or {}, source="codemode")
     state["calls"].append({
         "name": msg.get("name", ""),
         "status": "ok" if outcome.ok else "error",

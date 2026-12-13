@@ -77,13 +77,13 @@ async def test_has_running_run(session):
     assert await store.has_running_run(session, sess.id) is False
 
 
-# 列表摘要:按 updated_at 倒序,带最新 run 状态与 active_run_id(仅 running)
+# 列表摘要:按 updated_at 倒序,带最新 run 状态、active_run_id(仅 running)与 running_task_count
 async def test_list_sessions_summary(session):
     sess, run = await store.create_session_and_run(session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}])
     rows = await store.list_sessions(session, "u1")
     assert len(rows) == 1
-    s, latest, active_id = rows[0]
-    assert s.id == sess.id and latest.status == "running" and active_id == run.id
+    s, latest, active_id, running_tasks = rows[0]
+    assert s.id == sess.id and latest.status == "running" and active_id == run.id and running_tasks == 0
     await store.finish_run(session, run.id, "completed")
     rows = await store.list_sessions(session, "u1")
     assert rows[0][1].status == "completed" and rows[0][2] is None

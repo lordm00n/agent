@@ -10,6 +10,8 @@ import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
+from server.agent.context import backgrounded_placeholder
+
 ExecutionMode = Literal["parallel", "sequential"]
 
 
@@ -23,6 +25,9 @@ class Tool:
     execution_mode: ExecutionMode = "sequential"
     # 仅供 codemode 生成 Python 返回类型声明,不进 LLM schemas、不做运行时校验
     output_schema: dict | None = None
+    # 白名单耗时工具(bash/codemode)开启原地转后台;默认关闭防文件并发写坏
+    backgroundable: bool = False
+    background_timeout: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,8 @@ class ExecutionContext:
     session_id: str = ""
     run_id: str = ""
     workspace: object = None  # Workspace | None
-    source: str = "llm"  # llm | codemode(预留,本期不实现 codemode)
+    source: str = "llm"  # llm | codemode
+    task_manager: object = None  # BackgroundTaskManager | None
 
 
 @dataclass
@@ -40,6 +46,7 @@ class ToolOutcome:
     ok: bool
     value: Any = None
     error: str | None = None
+    backgrounded: bool = False
 
 
 _TYPE_CHECKS = {
@@ -90,7 +97,14 @@ class ToolDispatcher:
             for t in self._tools.values()
         ]
 
-    async def dispatch(self, name: str, args: dict) -> ToolOutcome:
+    async def dispatch(
+        self,
+        name: str,
+        args: dict,
+        *,
+        tool_call_id: str | None = None,
+        source: str | None = None,
+    ) -> ToolOutcome:
         """结构化分发:所有失败收敛为 ToolOutcome(ok=False),不抛给调用方。"""
         tool = self._tools.get(name)
         if tool is None:
@@ -98,13 +112,60 @@ class ToolDispatcher:
         problem = validate_args(args, tool.parameters)
         if problem:
             return ToolOutcome(ok=False, error=problem)
+        effective_source = source if source is not None else self.context.source
+        should_bg = (
+            tool.backgroundable
+            and effective_source == "llm"
+            and self.context.task_manager is not None
+            and bool(self.context.session_id)
+        )
         try:
             if tool.execution_mode == "sequential":
                 async with self._sequential_lock:
-                    return ToolOutcome(ok=True, value=await _call(tool, args))
-            return ToolOutcome(ok=True, value=await _call(tool, args))
+                    return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id)
+            return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id)
         except Exception as e:
             return ToolOutcome(ok=False, error=f"tool {name} failed: {e}")
+
+    async def _invoke(self, tool: Tool, args: dict, *, should_bg: bool, tool_call_id: str | None) -> ToolOutcome:
+        if not should_bg:
+            return ToolOutcome(ok=True, value=await _call(tool, args))
+        coro_task = asyncio.create_task(_call(tool, args))
+        try:
+            # 严禁用 wait_for:超时不得取消原协程,原地移交 BackgroundTaskManager
+            done, _ = await asyncio.wait({coro_task}, timeout=tool.background_timeout)
+        except asyncio.CancelledError:
+            coro_task.cancel()
+            try:
+                await coro_task
+            except BaseException:
+                pass
+            raise
+        if done:
+            return ToolOutcome(ok=True, value=coro_task.result())
+        try:
+            task_id = await self.context.task_manager.adopt(
+                coro_task=coro_task,
+                session_id=self.context.session_id,
+                user_id=self.context.user_id,
+                agent_id=self.context.agent_id,
+                origin_run_id=self.context.run_id,
+                tool_call_id=tool_call_id or "",
+                tool_name=tool.name,
+                args=args,
+            )
+        except BaseException:
+            coro_task.cancel()
+            try:
+                await coro_task
+            except BaseException:
+                pass
+            raise
+        return ToolOutcome(
+            ok=True,
+            value=backgrounded_placeholder(task_id, tool.name),
+            backgrounded=True,
+        )
 
 
 async def _call(tool: Tool, args: dict):

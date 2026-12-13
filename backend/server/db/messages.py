@@ -16,7 +16,7 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens:
     tool_calls = message.get("tool_calls")
     tool_call_id = message.get("tool_call_id")
     subtype = message.get("subtype")
-    if subtype is not None and (role != "user" or subtype != "context"):
+    if subtype is not None and (role != "user" or subtype not in ("context", "task_result")):
         raise ValueError(f"invalid subtype {subtype!r} for role {role!r}: {message!r}")
     if role == "user":
         ok = isinstance(content, str) and bool(content) and tool_calls is None and tool_call_id is None

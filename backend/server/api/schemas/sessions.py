@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from server.api.schemas.tasks import BackgroundTaskOut
+
 SessionMode = Literal["sandbox", "local"]
 
 
@@ -34,6 +36,7 @@ class SessionSummaryOut(BaseModel):
     updated_at: datetime
     latest_run_status: str | None = None
     active_run_id: str | None = None
+    running_task_count: int = 0
 
 
 class RunOut(BaseModel):
@@ -42,6 +45,7 @@ class RunOut(BaseModel):
     id: str
     session_id: str
     seq: int
+    trigger: str = "user"
     prompt: str
     messages: list | None = None
     status: str
@@ -61,6 +65,7 @@ class SessionDetailOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     runs: list[RunOut] = []
+    background_tasks: list[BackgroundTaskOut] = []
 
 
 class RunStatusOut(BaseModel):

@@ -50,4 +50,5 @@ def make_bash_tool(workspace: Workspace, timeout: float = DEFAULT_TIMEOUT, max_o
         },
         fn=fn,
         execution_mode="sequential",  # 任意副作用
+        backgroundable=True,
     )

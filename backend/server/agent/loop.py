@@ -127,7 +127,7 @@ async def agent_loop(
 
             truncated = finish_reason == "length"
 
-            async def _result(name, args, problem):
+            async def _result(call_id, name, args, problem):
                 """单个调用的结果 JSON 字符串;三个失败分支都产出 error JSON 而不是抛异常:
                 1. truncated —— 输出被截断,参数不可信,不执行
                 2. problem  —— 参数 JSON 解析失败,让模型重发
@@ -136,7 +136,7 @@ async def agent_loop(
                     return json.dumps({"error": TRUNCATED_ERROR})
                 if problem:
                     return json.dumps({"error": problem}, ensure_ascii=False)
-                return await registry.execute(name, args)
+                return await registry.execute(name, args, tool_call_id=call_id)
 
             # 执行模式分流(抄 pi 的整批降级策略):全局 parallel 且批内
             # 无任何 sequential 工具时才并发;否则整批串行。
@@ -154,7 +154,7 @@ async def agent_loop(
                 for id, name, _raw, args, _problem in pending:
                     yield ToolStartEvent(id=id, name=name, args=args or {})
                 async def _run(index, id, name, args, problem):
-                    return index, id, await _result(name, args, problem)
+                    return index, id, await _result(id, name, args, problem)
 
                 tasks = [
                     _run(i, id, name, args, problem)
@@ -174,7 +174,7 @@ async def agent_loop(
             else:
                 for id, name, _raw, args, problem in pending:
                     yield ToolStartEvent(id=id, name=name, args=args or {})
-                    result = await _result(name, args, problem)
+                    result = await _result(id, name, args, problem)
                     yield ToolEndEvent(id=id, result=result)
                     result_msg = tool_result_message(id, result)
                     messages.append(result_msg)

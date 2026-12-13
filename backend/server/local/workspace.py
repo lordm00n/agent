@@ -7,10 +7,11 @@
 import asyncio
 import os
 import shutil
+import signal
 import tempfile
 from pathlib import Path
 
-from server.sandbox.workspace import BackgroundHandle, EndpointInfo, WorkspaceMode
+from server.sandbox.workspace import BackgroundHandle, EndpointInfo, WorkspaceMode, _kill_process_group
 
 
 class LocalWorkspace:
@@ -109,12 +110,20 @@ class LocalWorkspace:
             cwd=self.root,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout_seconds)
             return proc.returncode, out.decode("utf-8", errors="replace")
+        except asyncio.CancelledError:
+            _kill_process_group(proc)
+            try:
+                await proc.wait()
+            except BaseException:
+                pass
+            raise
         except asyncio.TimeoutError:
-            proc.kill()
+            _kill_process_group(proc)
             out, _ = await proc.communicate()
             text = out.decode("utf-8", errors="replace")
             return proc.returncode, text + f"\n[command timed out after {timeout_seconds}s and was killed]"
