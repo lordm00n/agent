@@ -878,3 +878,113 @@ async def test_immediate_cancel_before_execute_starts(session_factory, tmp_path)
     assert run is not None and run.status == "cancelled"
 
 
+# delete_session 撞上 start_run 正在 _prepare_workspace:按 session_id 互斥等待后取消新 run 并删净,不留孤儿记录
+async def test_delete_session_waits_for_inflight_start_run_no_orphans(session_factory, tmp_path):
+    sandbox = GatedSandboxManager(str(tmp_path / "sbx"))
+    llm = FakeLLM([[TextDelta("r1"), Finish(reason="stop")]])
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "del-race-u", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot")
+    manager = RunManager(
+        session_factory=session_factory, llm=llm, registry=default_registry(str(tmp_path)),
+        workspace_root=str(tmp_path), model="test-model", sandbox_manager=sandbox,
+    )
+    sid, rid1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="first")
+    await _collect(manager.subscribe(rid1, 0))
+    await _wait_status(session_factory, rid1)
+
+    # 第二轮 start_run 卡在 ensure(尚未写 DB runs 表),此时并发 delete_session
+    manager._llm = GatedLLM()
+    sandbox.arm()
+    start_task = asyncio.create_task(
+        manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="second")
+    )
+    await sandbox.first_entered.wait()
+    del_task = asyncio.create_task(manager.delete_session(user.id, sid))
+    await asyncio.sleep(0)
+    assert not del_task.done()  # 必须被 _start_locks 挡住,不能抢先删表
+
+    sandbox.release_first.set()
+    _, rid2 = await start_task
+    await asyncio.wait_for(del_task, timeout=3.0)
+
+    assert rid2 not in manager._runs
+    assert sid not in manager._active_by_session
+    async with session_factory() as s:
+        assert await store.get_owned_session(s, user.id, sid) is None
+        assert await store.list_runs(s, sid) == []
+        assert await msg_store.list_session_messages(s, sid) == []
+
+
+# delete_session 持锁期间后台任务恰好正常完成:抑制唤醒避免 AB-BA 死锁,且不残留活跃 run/任务
+async def test_delete_session_while_bg_task_finishing_does_not_deadlock(session_factory, tmp_path, monkeypatch):
+    from server.agent.tasks import BackgroundTaskManager
+    from server.db import tasks as task_store
+
+    tm = BackgroundTaskManager(session_factory=session_factory)
+    llm = FakeLLM([[TextDelta("r1"), Finish(reason="stop")], [TextDelta("wake"), Finish(reason="stop")]])
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "del-bg-u", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot")
+    manager = RunManager(
+        session_factory=session_factory, llm=llm, registry=default_registry(str(tmp_path)),
+        workspace_root=str(tmp_path), model="test-model", task_manager=tm,
+    )
+    sid, rid1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="first")
+    await _collect(manager.subscribe(rid1, 0))
+    await _wait_status(session_factory, rid1)
+
+    # 让后台任务的 coro_task 正常完成,但把 watcher 卡在 finish_task 写库阶段(仍在 _live 中)
+    in_finish = asyncio.Event()
+    release_finish = asyncio.Event()
+    orig_finish = task_store.finish_task
+
+    async def slow_finish_task(*args, **kwargs):
+        in_finish.set()
+        await release_finish.wait()
+        return await orig_finish(*args, **kwargs)
+
+    monkeypatch.setattr(task_store, "finish_task", slow_finish_task)
+
+    async def quick_job():
+        return {"ok": True}
+
+    await tm.adopt(
+        coro_task=asyncio.create_task(quick_job()),
+        session_id=sid, user_id=user.id, agent_id=agent.id,
+        origin_run_id=rid1, tool_call_id="c1", tool_name="bash", args={"command": "echo hi"},
+    )
+    await in_finish.wait()
+
+    del_task = asyncio.create_task(manager.delete_session(user.id, sid))
+    await asyncio.sleep(0)
+    release_finish.set()
+    await asyncio.wait_for(del_task, timeout=3.0)
+
+    assert tm._live == {}
+    assert manager._runs == {}
+    assert manager._active_by_session == {}
+    async with session_factory() as s:
+        assert await store.get_owned_session(s, user.id, sid) is None
+        assert await store.list_runs(s, sid) == []
+        assert await task_store.list_session_tasks(s, sid) == []
+
+
+# 并发两次 delete_session 按 session_id 串行:一次成功、一次抛 RunNotFound(路由转 404)
+async def test_concurrent_delete_session_second_raises_not_found(session_factory, tmp_path):
+    llm = FakeLLM([[TextDelta("hi"), Finish(reason="stop")]])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    sid, rid = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q")
+    await _collect(manager.subscribe(rid, 0))
+    await _wait_status(session_factory, rid)
+
+    results = await asyncio.gather(
+        manager.delete_session(user.id, sid),
+        manager.delete_session(user.id, sid),
+        return_exceptions=True,
+    )
+    assert results.count(None) == 1
+    assert sum(isinstance(r, RunNotFound) for r in results) == 1
+
+
+

@@ -599,6 +599,28 @@ class RunManager:
             self._runs[run_id].suppress_idle_wakeup = True
         return await self.cancel(user_id, run_id)
 
+    async def delete_session(self, user_id: str, session_id: str) -> None:
+        """按 session_id 串行删除会话:与 start_run / start_wakeup_run 互斥,先停活跃 run 与后台任务再删库。"""
+        lock = self._retain_start_lock(session_id)
+        try:
+            async with lock:
+                async with self._factory() as s:
+                    sess = await store.get_owned_session(s, user_id, session_id)
+                    if sess is None:
+                        raise RunNotFound("session not found")
+                    running_ids = [r.id for r in await store.list_runs(s, session_id) if r.status == "running"]
+                active_id = self._active_by_session.get(session_id)
+                if active_id is not None and active_id not in running_ids:
+                    running_ids.append(active_id)
+                for run_id in running_ids:
+                    await self.cancel_and_wait(user_id=user_id, run_id=run_id, suppress_idle_wakeup=True)
+                if self._task_manager is not None:
+                    await self._task_manager.cancel_session_tasks(session_id)
+                async with self._factory() as s:
+                    await store.delete_session(s, user_id, session_id)
+        finally:
+            self._release_start_lock(session_id, lock)
+
     async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
         """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
         state.messages = messages

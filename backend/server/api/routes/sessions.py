@@ -219,15 +219,8 @@ async def delete_session(
     session_id: str,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> None:
-    sess = await store.get_owned_session(session, user.id, session_id)
-    if sess is None:
-        raise HTTPException(status_code=404, detail="session not found")
-    # 先取消并等待活跃 run(抑制唤醒)与全部 running 后台任务,再删行
-    manager = request.app.state.run_manager
-    for run in await store.list_runs(session, session_id):
-        if run.status == "running":
-            await manager.cancel_and_wait(user_id=user.id, run_id=run.id, suppress_idle_wakeup=True)
-    await request.app.state.task_manager.cancel_session_tasks(session_id)
-    await store.delete_session(session, user.id, session_id)
+    try:
+        await request.app.state.run_manager.delete_session(user_id=user.id, session_id=session_id)
+    except RunNotFound:
+        raise HTTPException(status_code=404, detail="session not found") from None

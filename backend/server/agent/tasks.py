@@ -24,6 +24,7 @@ class BackgroundTaskHandle:
     coro_task: asyncio.Task
     watcher_task: asyncio.Task | None = None
     cancel_requested: bool = False
+    suppress_wakeup: bool = False
 
 
 def serialize_task(row: BackgroundTask) -> dict:
@@ -134,7 +135,8 @@ class BackgroundTaskManager:
         if status == "interrupted":
             return
         self._emit(handle.session_id, {"type": "task_finished", "task": task_payload})
-        await self._try_wakeup(handle.session_id)
+        if not handle.suppress_wakeup:
+            await self._try_wakeup(handle.session_id)
 
     async def _try_wakeup(self, session_id: str) -> str | None:
         if self._wakeup_fn is None:
@@ -189,6 +191,7 @@ class BackgroundTaskManager:
         """删 session 前先停并等待该 session 全部 running 后台任务(不触发唤醒)。"""
         handles = [h for h in list(self._live.values()) if h.session_id == session_id]
         for h in handles:
+            h.suppress_wakeup = True
             h.cancel_requested = True
             h.coro_task.cancel()
         watchers = [h.watcher_task for h in handles if h.watcher_task is not None]
