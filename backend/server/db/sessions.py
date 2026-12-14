@@ -21,12 +21,16 @@ async def create_session_and_run(
     session_id: str | None = None,
     mode: str = "sandbox",
     workspace_dir: str | None = None,
+    *,
+    run_id: str | None = None,
+    seqs_out: list[int] | None = None,
 ):
     """同事务建 session + 首个 run(seq=1, running) + 初始消息(按序逐条)。
 
     prompt 存用户原文(展示/标题),initial_messages 是实际发 LLM 的初始消息
     (新 session 时可含 hook 注入的 context 与首条 user)。
-    session_id 可由调用方预生成(run 前要先按它 ensure 沙箱,见 runner)。
+    session_id/run_id 可由调用方预生成(run 前要先按它 ensure 沙箱或组装 registry,见 runner)。
+    传入 seqs_out 时在 commit 后回填新建消息的 seq,免去提交后再查库。
     """
     sess = ChatSession(
         id=session_id or ChatSession.new_id(),
@@ -36,12 +40,16 @@ async def create_session_and_run(
         mode=mode,
         workspace_dir=workspace_dir,
     )
-    run = Run(id=Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
+    run = Run(id=run_id or Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
     session.add_all([sess, run])
     await session.flush()
+    staged_seqs: list[int] = []
     for message in initial_messages:
-        await msg_store.stage_message(session, sess.id, run.id, message)
+        row = await msg_store.stage_message(session, sess.id, run.id, message)
+        staged_seqs.append(row.seq)
     await session.commit()
+    if seqs_out is not None:
+        seqs_out.extend(staged_seqs)
     return sess, run
 
 
@@ -53,17 +61,23 @@ async def create_run(
     *,
     trigger: str = "user",
     deliver_task_ids: list[str] | None = None,
+    run_id: str | None = None,
+    seqs_out: list[int] | None = None,
 ) -> Run:
     """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
     max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
-    run = Run(id=Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, trigger=trigger, prompt=prompt, status="running")
+    run = Run(id=run_id or Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, trigger=trigger, prompt=prompt, status="running")
     session.add(run)
     await session.flush()
+    staged_seqs: list[int] = []
     for message in initial_messages:
-        await msg_store.stage_message(session, sess.id, run.id, message)
+        row = await msg_store.stage_message(session, sess.id, run.id, message)
+        staged_seqs.append(row.seq)
     if deliver_task_ids:
         await task_store.stage_mark_delivered(session, deliver_task_ids, run.id)
     await session.commit()
+    if seqs_out is not None:
+        seqs_out.extend(staged_seqs)
     return run
 
 

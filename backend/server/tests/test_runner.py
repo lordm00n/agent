@@ -987,4 +987,90 @@ async def test_concurrent_delete_session_second_raises_not_found(session_factory
     assert sum(isinstance(r, RunNotFound) for r in results) == 1
 
 
+# 场景:build_registry 在落库前组装,组装抛错时 DB 不写入僵尸 running 行,后续发消息不报 409
+async def test_start_run_build_registry_failure_leaves_no_zombie_run(session_factory, tmp_path, monkeypatch):
+    from server.agent import runner as runner_mod
+
+    llm = FakeLLM([[TextDelta("ok"), Finish(reason="stop")]])
+    user, agent, _ = await _setup(session_factory, llm, tmp_path)
+    # 生产路径(registry=None)会走 build_registry
+    manager = RunManager(session_factory, llm, workspace_root=str(tmp_path))
+
+    # 先建一个已完成会话,便于观察在已有会话上建 run 失败时是否留僵尸行
+    sid, rid1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="first")
+    await _collect(manager.subscribe(rid1, 0))
+    await _wait_status(session_factory, rid1)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("registry broken")
+
+    monkeypatch.setattr(runner_mod, "build_registry", boom)
+    with pytest.raises(RuntimeError, match="registry broken"):
+        await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="second")
+
+    async with session_factory() as s:
+        assert await store.has_running_run(s, sid) is False
+        assert len(await store.list_runs(s, sid)) == 1
+
+
+# 场景:commit 之后、注册 _runs 之前若发生异常或取消,补偿把该 run 翻为 failed,不锁死会话
+async def test_start_run_registration_failure_marks_committed_run_failed(session_factory, tmp_path, monkeypatch):
+    llm = FakeLLM([
+        [TextDelta("first"), Finish(reason="stop")],
+        [TextDelta("recovered"), Finish(reason="stop")],
+    ])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    sid, rid1 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="q1")
+    await _collect(manager.subscribe(rid1, 0))
+    await _wait_status(session_factory, rid1)
+
+    orig_register = manager._register_and_launch
+
+    def fail_once(**_kwargs):
+        raise asyncio.CancelledError("aborted before register")
+
+    monkeypatch.setattr(manager, "_register_and_launch", fail_once)
+    with pytest.raises(asyncio.CancelledError):
+        await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="q2")
+
+    async with session_factory() as s:
+        assert await store.has_running_run(s, sid) is False
+        runs = await store.list_runs(s, sid)
+        assert len(runs) == 2 and runs[-1].status == "failed"
+
+    # 会话未锁死,恢复后可正常启动新 run
+    monkeypatch.setattr(manager, "_register_and_launch", orig_register)
+    _, rid3 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sid, content="q3")
+    await _collect(manager.subscribe(rid3, 0))
+    assert (await _wait_status(session_factory, rid3)).status == "completed"
+
+
+# 场景:DB 存在不在内存 _runs 中的僵尸 running 行时,cancel() 兜底翻为 cancelled 解锁会话
+async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory, tmp_path):
+    llm = FakeLLM([[TextDelta("after"), Finish(reason="stop")]])
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    async with session_factory() as s:
+        sess, zombie = await store.create_session_and_run(
+            s, user_id=user.id, agent_id=agent.id, title="z", prompt="stuck",
+            initial_messages=[{"role": "user", "content": "stuck"}],
+        )
+
+    assert zombie.id not in manager._runs
+    # 取消前会话因僵尸 running 行处于 409 冲突状态
+    with pytest.raises(RunConflict):
+        await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
+
+    status = await manager.cancel(user.id, zombie.id)
+    assert status == "cancelled"
+    async with session_factory() as s:
+        row = await store.get_run(s, zombie.id)
+        assert row is not None and row.status == "cancelled"
+        assert await store.has_running_run(s, sess.id) is False
+
+    # 解锁后同一会话可正常发起新 run
+    _, rid2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
+    await _collect(manager.subscribe(rid2, 0))
+    assert (await _wait_status(session_factory, rid2)).status == "completed"
+
+
 
