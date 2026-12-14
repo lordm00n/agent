@@ -157,14 +157,23 @@ async def agent_loop(
                     return index, id, await _result(id, name, args, problem)
 
                 tasks = [
-                    _run(i, id, name, args, problem)
+                    asyncio.create_task(_run(i, id, name, args, problem))
                     for i, (id, name, _raw, args, problem) in enumerate(pending)
                 ]
                 results: list[str] = [""] * len(tasks)
-                for fut in asyncio.as_completed(tasks):
-                    index, id, result = await fut
-                    results[index] = result
-                    yield ToolEndEvent(id=id, result=result)
+                try:
+                    for fut in asyncio.as_completed(tasks):
+                        index, id, result = await fut
+                        results[index] = result
+                        yield ToolEndEvent(id=id, result=result)
+                finally:
+                    # asyncio.as_completed 的 _wait_for_one 被取消时不向子任务传播,
+                    # 必须显式取消并等待未完成的工具任务清理完毕,防止孤儿任务继续执行/转后台。
+                    unfinished = [t for t in tasks if not t.done()]
+                    for t in unfinished:
+                        t.cancel()
+                    if unfinished:
+                        await asyncio.gather(*unfinished, return_exceptions=True)
                 # tool 消息定稿点是整批结束:按批内原始顺序逐条入历史并上报
                 for (id, *_), result in zip(pending, results):
                     result_msg = tool_result_message(id, result)

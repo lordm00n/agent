@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 
 from server.agent import compaction as comp
@@ -626,18 +627,21 @@ class RunManager:
         state.messages = messages
         state.seqs = list(seqs)
         try:
-            async for event in agent_loop(
-                messages, self._llm, state.registry or self._registry,
-                on_message=lambda message, usage_tokens=None: self._persist_message(state, message, usage_tokens),
-                before_request=lambda msgs: self._before_request(state, msgs),
-            ):
-                if isinstance(event, DoneEvent):
-                    await self._finish_and_publish(state, "completed", event)
-                    return
-                if isinstance(event, ErrorEvent):
-                    await self._finish_and_publish(state, "failed", event, error=event.message)
-                    return
-                await self._publish(state, event)
+            async with aclosing(
+                agent_loop(
+                    messages, self._llm, state.registry or self._registry,
+                    on_message=lambda message, usage_tokens=None: self._persist_message(state, message, usage_tokens),
+                    before_request=lambda msgs: self._before_request(state, msgs),
+                )
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, DoneEvent):
+                        await self._finish_and_publish(state, "completed", event)
+                        return
+                    if isinstance(event, ErrorEvent):
+                        await self._finish_and_publish(state, "failed", event, error=event.message)
+                        return
+                    await self._publish(state, event)
         except asyncio.CancelledError:
             # CancelledError 是 BaseException,不会被 loop 的 except Exception 吞掉;
             # 终局走独立 shielded finish_task,即使外部再次 cancel 也不会打断落库与广播。

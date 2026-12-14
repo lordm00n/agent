@@ -917,3 +917,64 @@ async def test_adopt_failure_cancels_coro_task():
     assert cancelled is True
 
 
+# 场景 18:取消正在跑 parallel+backgroundable 工具的 Run —— 取消必须透传进工具,且超过阈值后不得幽灵 adopt
+async def test_cancel_run_stops_parallel_backgroundable_tool_before_adopt(session_factory, tmp_path, monkeypatch):
+    from server.agent import runner as runner_mod
+    from server.agent.runner import RunManager
+    from server.agent.tasks import BackgroundTaskManager
+    from server.auth.password import hash_password
+    from server.db import agents as agent_store
+    from server.db import users as user_store
+    from server.llm.openai_client import Finish, ToolCallDelta
+    from server.tools.dispatcher import Tool, ToolDispatcher
+    from server.tools.registry import ToolRegistry
+
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "cancel_par", hash_password("pw"))
+        agent = await agent_store.create_agent(s, name="A")
+
+    tm = BackgroundTaskManager(session_factory)
+    started = asyncio.Event()
+    cancelled = False
+
+    async def slow_codemode(_args):
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.sleep(5)
+            return "done"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    # 模拟 codemode 契约:execution_mode="parallel" + backgroundable=True
+    class ParallelToolLLM:
+        async def stream(self, messages, tools):
+            yield ToolCallDelta(index=0, id="c_cm", name="codemode", args_fragment="")
+            yield ToolCallDelta(index=0, id=None, name=None, args_fragment="{}")
+            yield Finish(reason="tool_calls")
+
+    def fake_build_registry(_workspace, _catalog, ctx):
+        disp = ToolDispatcher(ctx)
+        disp.register(Tool(
+            name="codemode", description="cm", parameters={"type": "object"},
+            fn=slow_codemode, execution_mode="parallel", backgroundable=True, background_timeout=0.08,
+        ))
+        return ToolRegistry(disp)
+
+    monkeypatch.setattr(runner_mod, "build_registry", fake_build_registry)
+    mgr = RunManager(session_factory, ParallelToolLLM(), workspace_root=str(tmp_path), task_manager=tm)
+    sid, rid = await mgr.start_run(user_id=user.id, agent_id=agent.id, session_id=None, content="run cm")
+
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    status = await mgr.cancel(user.id, rid)
+    assert status == "cancelled"
+    assert cancelled is True
+
+    # 等过 background_timeout 确认没有孤儿任务触发 adopt 写入幽灵后台任务
+    await asyncio.sleep(0.15)
+    async with session_factory() as s:
+        assert await task_store.list_session_tasks(s, sid) == []
+    await tm.shutdown()
+
+

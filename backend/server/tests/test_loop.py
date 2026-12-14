@@ -1,7 +1,10 @@
 """agent loop 核心测试:用 FakeLLM 驱动,不依赖真实 API。"""
 
 import asyncio
+from contextlib import aclosing
 import json
+
+import pytest
 
 from server.agent.context import ToolCall
 from server.agent.events import DoneEvent, ErrorEvent, TextDeltaEvent, ToolEndEvent, ToolStartEvent
@@ -390,3 +393,78 @@ async def test_on_message_receives_usage_tokens():
     )
     assert isinstance(events[-1], DoneEvent)
     assert seen == [("assistant", 50), ("tool", None), ("assistant", 60)]
+
+
+# 场景 19:并发批执行中被取消 —— 外层任务 cancel 必须传播给所有运行中的并发工具,不留孤儿任务
+async def test_parallel_batch_cancel_propagates_to_all_tools():
+    started = {"t1": asyncio.Event(), "t2": asyncio.Event()}
+    cancelled = set()
+    finished = set()
+    reg = ToolRegistry()
+
+    for name in ("t1", "t2"):
+        async def fn(args, _name=name):
+            started[_name].set()
+            try:
+                await asyncio.sleep(5)
+                finished.add(_name)
+                return _name
+            except asyncio.CancelledError:
+                cancelled.add(_name)
+                raise
+
+        reg.register(Tool(
+            name=name,
+            description=name,
+            parameters={"type": "object", "properties": {}, "required": []},
+            fn=fn,
+            execution_mode="parallel",
+        ))
+
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    task = asyncio.create_task(_collect(agent_loop([{"role": "user", "content": "x"}], llm, reg)))
+    await asyncio.gather(started["t1"].wait(), started["t2"].wait())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled == {"t1", "t2"}
+    assert finished == set()
+
+
+# 场景 20:并发批消费方提前关闭生成器 —— 尚未完成的并发工具必须立刻被取消
+async def test_parallel_batch_early_close_cancels_remaining_tools():
+    slow_started = asyncio.Event()
+    slow_cancelled = False
+    reg = ToolRegistry()
+
+    async def fast(args):
+        await slow_started.wait()
+        return "fast"
+
+    async def slow(args):
+        nonlocal slow_cancelled
+        slow_started.set()
+        try:
+            await asyncio.sleep(5)
+            return "slow"
+        except asyncio.CancelledError:
+            slow_cancelled = True
+            raise
+
+    reg.register(Tool(
+        name="t1", description="fast",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=fast, execution_mode="parallel",
+    ))
+    reg.register(Tool(
+        name="t2", description="slow",
+        parameters={"type": "object", "properties": {}, "required": []},
+        fn=slow, execution_mode="parallel",
+    ))
+
+    llm = FakeLLM([_two_call_turn(), [Finish(reason="stop")]])
+    async with aclosing(agent_loop([{"role": "user", "content": "x"}], llm, reg)) as stream:
+        async for event in stream:
+            if isinstance(event, ToolEndEvent):
+                break
+    assert slow_cancelled is True
