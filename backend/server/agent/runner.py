@@ -278,16 +278,20 @@ class RunManager:
                         run_id=run_id, seqs_out=initial_seqs,
                     )
                     seqs = [None] * len(prefix) + initial_seqs
-                self._register_and_launch(
-                    run_id=run.id, session_id=out_session_id, user_id=user_id, agent_id=agent_id,
-                    prompt=content, messages=messages, seqs=seqs, registry=registry, latest=latest,
-                    agents_md_workspace=agents_md_workspace,
-                    agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
-                )
-                registered = True
+            # 退出 DB session 后零 await 点内注册并拉起 task;若 commit/close 期间被取消则尚未拉起 task,走 except 清理
+            self._register_and_launch(
+                run_id=run.id, session_id=out_session_id, user_id=user_id, agent_id=agent_id,
+                prompt=content, messages=messages, seqs=seqs, registry=registry, latest=latest,
+                agents_md_workspace=agents_md_workspace,
+                agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
+            )
+            registered = True
         except BaseException:
             if not registered:
-                await self._cleanup_unregistered_run(run_id)
+                await self._cleanup_unregistered_run(
+                    run_id,
+                    delete_session=(user_id, out_session_id) if session_id is None else None,
+                )
             raise
         return out_session_id, run.id
 
@@ -362,13 +366,13 @@ class RunManager:
                 )
                 messages = prefix + history + [tr_msg]
                 seqs = [None] * len(prefix) + history_seqs + initial_seqs
-                self._register_and_launch(
-                    run_id=run.id, session_id=session_id, user_id=sess_obj.user_id, agent_id=sess_obj.agent_id,
-                    prompt="", messages=messages, seqs=seqs, registry=registry, latest=latest,
-                    agents_md_workspace=agents_md_workspace,
-                    agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
-                )
-                registered = True
+            self._register_and_launch(
+                run_id=run.id, session_id=session_id, user_id=sess_obj.user_id, agent_id=sess_obj.agent_id,
+                prompt="", messages=messages, seqs=seqs, registry=registry, latest=latest,
+                agents_md_workspace=agents_md_workspace,
+                agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
+            )
+            registered = True
         except BaseException:
             if not registered:
                 await self._cleanup_unregistered_run(run_id)
@@ -407,16 +411,25 @@ class RunManager:
         state.task = asyncio.create_task(self._execute(state, messages, seqs))
         return state
 
-    async def _cleanup_unregistered_run(self, run_id: str) -> None:
-        """commit 后若因取消/异常未能注册进 _runs,尽力把 DB 里的 running 行翻成 failed,防永久 409。"""
-        async def _mark_failed() -> None:
+    async def _cleanup_unregistered_run(
+        self,
+        run_id: str,
+        *,
+        delete_session: tuple[str, str] | None = None,
+    ) -> None:
+        """commit 后若因取消/异常未能注册进 _runs,尽力清理 DB(新建未交付会话直接删,已有会话翻 failed)。"""
+        async def _cleanup() -> None:
             try:
                 async with self._factory() as s:
-                    await store.finish_run(s, run_id, "failed", error="run registration aborted")
+                    if delete_session is not None:
+                        uid, sid = delete_session
+                        await store.delete_session(s, uid, sid)
+                    else:
+                        await store.finish_run(s, run_id, "failed", error="run registration aborted")
             except Exception:
                 logger.exception("failed to clean up unregistered run %s", run_id)
 
-        task = asyncio.create_task(_mark_failed())
+        task = asyncio.create_task(_cleanup())
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:

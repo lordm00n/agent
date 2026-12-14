@@ -303,3 +303,133 @@ async def test_local_session_api_errors_400_and_503(session_factory, tmp_path):
         )
         assert r3.status_code == 503
 
+
+async def _run_asgi_post(app, path: str, payload: dict, disconnect_evt: asyncio.Event) -> int:
+    """直接以 ASGI 协议发起 POST 并在 disconnect_evt 置位时投递 http.disconnect(复现 uvicorn 断连)。"""
+    raw = json.dumps(payload).encode()
+    body_sent = False
+    status_code = 0
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 12345),
+        "root_path": "",
+    }
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        await disconnect_evt.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+
+    await app(scope, receive, send)
+    return status_code
+
+
+# 准备阶段断连(草稿会话):客户端在拿到响应头前 abort 时,立即取消 start_run,不建幽灵 session、不调 LLM
+async def test_client_disconnect_during_prepare_cancels_start_and_creates_no_session(
+    session_factory, tmp_path, monkeypatch,
+):
+    llm = FakeLLM([[TextDelta("should never run"), Finish(reason="stop")]])
+    app, _user, agent = await _app(session_factory, llm, tmp_path)
+    in_prepare = asyncio.Event()
+    prepare_cancelled = False
+
+    async def slow_prepare(*_args, **_kwargs):
+        nonlocal prepare_cancelled
+        in_prepare.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            prepare_cancelled = True
+            raise
+
+    monkeypatch.setattr(app.state.run_manager, "_prepare_workspace", slow_prepare)
+    disconnect_evt = asyncio.Event()
+    req_task = asyncio.create_task(
+        _run_asgi_post(app, f"/api/v1/agents/{agent.id}/runs", {"content": "hello"}, disconnect_evt)
+    )
+    await asyncio.wait_for(in_prepare.wait(), timeout=2.0)
+    disconnect_evt.set()
+    status = await asyncio.wait_for(req_task, timeout=2.0)
+
+    assert status == 499
+    assert prepare_cancelled is True
+    assert llm.requests == []
+    async with _client(app) as client:
+        assert (await client.get("/api/v1/sessions")).json() == []
+
+
+# 临界竞态断连:start_run 恰好刚落库、响应头尚未发出时客户端断开 —— 新建草稿删会话,已有会话取消该 run
+async def test_client_disconnect_right_after_start_run_cleans_up_draft_and_cancels_existing(
+    session_factory, tmp_path, monkeypatch,
+):
+    from server.db import sessions as store
+
+    llm = GatedLLM()
+    app, user, agent = await _app(session_factory, llm, tmp_path)
+    orig_start = app.state.run_manager.start_run
+
+    # 1) 新建草稿:start_run 完成后在返回路由前触发断连 → 必须删掉未交付的新建 session
+    disconnect_draft = asyncio.Event()
+
+    async def start_then_disconnect_draft(*args, **kwargs):
+        res = await orig_start(*args, **kwargs)
+        disconnect_draft.set()
+        await asyncio.sleep(0)
+        return res
+
+    monkeypatch.setattr(app.state.run_manager, "start_run", start_then_disconnect_draft)
+    status1 = await _run_asgi_post(
+        app, f"/api/v1/agents/{agent.id}/runs", {"content": "ghost draft"}, disconnect_draft,
+    )
+    assert status1 == 499
+    async with _client(app) as client:
+        assert (await client.get("/api/v1/sessions")).json() == []
+
+    # 2) 已有会话:start_run 完成后响应头未发出即断连 → 保留原会话,但新 run 必须被取消而非后台继续跑
+    async with session_factory() as s:
+        existing, init_run = await store.create_session_and_run(
+            s, user_id=user.id, agent_id=agent.id, title="keep", prompt="old",
+            initial_messages=[{"role": "user", "content": "old"}],
+        )
+        await store.finish_run(s, init_run.id, "completed")
+
+    disconnect_existing = asyncio.Event()
+
+    async def start_then_disconnect_existing(*args, **kwargs):
+        res = await orig_start(*args, **kwargs)
+        disconnect_existing.set()
+        await asyncio.sleep(0)
+        return res
+
+    monkeypatch.setattr(app.state.run_manager, "start_run", start_then_disconnect_existing)
+    status2 = await _run_asgi_post(
+        app,
+        f"/api/v1/agents/{agent.id}/runs",
+        {"session_id": existing.id, "content": "aborted follow up"},
+        disconnect_existing,
+    )
+    assert status2 == 499
+    async with session_factory() as s:
+        assert await store.get_owned_session(s, user.id, existing.id) is not None
+        runs = await store.list_runs(s, existing.id)
+        assert len(runs) == 2 and runs[-1].status == "cancelled"
+        assert await store.has_running_run(s, existing.id) is False
+

@@ -8,7 +8,7 @@ import json
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.events import to_sse
@@ -90,16 +90,26 @@ async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterato
         await agen.aclose()
 
 
+async def _wait_disconnect(request: Request) -> None:
+    """挂起等待 ASGI http.disconnect 事件,供准备阶段感知客户端主动 abort。"""
+    if await request.is_disconnected():
+        return
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            return
+
+
 @router.post("/agents/{agent_id}/runs")
 async def start_run(
     agent_id: str,
     req: CreateRunIn,
     request: Request,
     user: User = Depends(get_current_user),
-) -> StreamingResponse:
+) -> Response:
     manager = request.app.state.run_manager
-    try:
-        session_id, run_id = await manager.start_run(
+    start_task = asyncio.create_task(
+        manager.start_run(
             user_id=user.id,
             agent_id=agent_id,
             session_id=req.session_id,
@@ -107,6 +117,55 @@ async def start_run(
             mode=req.mode,
             workspace_dir=req.workspace_dir,
         )
+    )
+    disconnect_task = asyncio.create_task(_wait_disconnect(request))
+    disconnected = False
+    try:
+        done, _ = await asyncio.wait(
+            {start_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        disconnected = disconnect_task in done
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+            try:
+                await disconnect_task
+            except asyncio.CancelledError:
+                pass
+        if not disconnected and not start_task.done():
+            start_task.cancel()
+            try:
+                await start_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    if not disconnected and await request.is_disconnected():
+        disconnected = True
+
+    if disconnected:
+        # 响应头尚未发出客户端就已断开(准备阶段点停止):中止 start_run;
+        # 若竞态下已建出 run,新建草稿会话直接删掉避免留幽灵 session,已有会话则取消该 run。
+        if not start_task.done():
+            start_task.cancel()
+        try:
+            session_id, run_id = await start_task
+        except (asyncio.CancelledError, Exception):
+            return Response(status_code=499)
+        if req.session_id is None:
+            try:
+                await manager.delete_session(user.id, session_id)
+            except RunNotFound:
+                pass
+        else:
+            try:
+                await manager.cancel(user.id, run_id)
+            except RunNotFound:
+                pass
+        return Response(status_code=499)
+
+    try:
+        session_id, run_id = start_task.result()
     except RunBadRequest as e:
         raise HTTPException(status_code=400, detail=str(e)) from None
     except RunNotFound as e:
