@@ -65,7 +65,7 @@ class RunDoneContext:
     agent_id: str
     session_id: str
     run_id: str
-    status: Literal["completed", "failed", "cancelled"]
+    status: Literal["completed", "failed", "cancelled", "interrupted"]
     error: str | None
     prompt: str
     messages: tuple = field(default=())

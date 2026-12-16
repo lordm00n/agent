@@ -90,14 +90,33 @@ async def test_list_sessions_summary(session):
     assert await store.list_sessions(session, "u2") == []
 
 
-# 启动清扫:遗留 running 全部标 interrupted 并写 finished_at,已终局的不动
-async def test_interrupt_stale_runs(session):
-    sess, run = await store.create_session_and_run(session, user_id="u1", agent_id="a1", title="t", prompt="q", initial_messages=[{"role": "user", "content": "q"}])
-    _, run2 = await store.create_session_and_run(session, user_id="u1", agent_id="a1", title="t2", prompt="q2", initial_messages=[{"role": "user", "content": "q2"}])
-    await store.finish_run(session, run2.id, "completed")
-    assert await store.interrupt_stale_runs(session) == 1
-    runs = await store.list_runs(session, sess.id)
-    assert runs[0].status == "interrupted" and runs[0].finished_at is not None
+# 按实例与按 ID 清扫:只中断目标实例/指定 ID 的 running 行,不动已终局和其他健康实例
+async def test_interrupt_runs_scoped_by_instance_and_ids(session):
+    sess1, run1 = await store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t1", prompt="q1",
+        initial_messages=[{"role": "user", "content": "q1"}], owner_instance_id="node-a",
+    )
+    sess2, run2 = await store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t2", prompt="q2",
+        initial_messages=[{"role": "user", "content": "q2"}], owner_instance_id="node-b",
+    )
+    _, run3 = await store.create_session_and_run(
+        session, user_id="u1", agent_id="a1", title="t3", prompt="q3",
+        initial_messages=[{"role": "user", "content": "q3"}], owner_instance_id="node-a",
+    )
+    await store.finish_run(session, run3.id, "completed")
+
+    owners = dict(await store.list_running_run_owners(session))
+    assert owners == {run1.id: "node-a", run2.id: "node-b"}
+
+    assert await store.interrupt_instance_runs(session, "node-a") == 1
+    assert (await store.get_run(session, run1.id)).status == "interrupted"
+    assert (await store.get_run(session, run2.id)).status == "running"
+    assert (await store.get_run(session, run3.id)).status == "completed"
+
+    assert await store.interrupt_runs_by_ids(session, [run2.id], error="instance lost") == 1
+    r2 = await store.get_run(session, run2.id)
+    assert r2.status == "interrupted" and r2.error == "instance lost" and r2.finished_at is not None
 
 
 # 删除:删 session 连带 messages 与 runs;他人删不掉返回 False

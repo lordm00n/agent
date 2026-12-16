@@ -67,10 +67,10 @@ async def test_db_tasks_lifecycle_and_delivery(db_session):
     refreshed = await task_store.get_task(db_session, t1.id)
     assert refreshed.notice_delivered is True and refreshed.wakeup_run_id == run2.id
 
-    # 重启清扫将残余 running 任务置 interrupted 且保持未投递
-    assert await task_store.interrupt_stale_tasks(db_session) == 1
+    # 按 ID 回收失联任务:仅目标 running 任务置 interrupted 且保持未投递
+    assert await task_store.interrupt_tasks_by_ids(db_session, [t2.id], error="instance lost") == 1
     refreshed_t2 = await task_store.get_task(db_session, t2.id)
-    assert refreshed_t2.status == "interrupted" and refreshed_t2.error == "server restarted"
+    assert refreshed_t2.status == "interrupted" and refreshed_t2.error == "instance lost"
     assert refreshed_t2.notice_delivered is False
 
 
@@ -529,8 +529,9 @@ async def test_manual_cancel_and_restart_silent_receipt_once(session_factory, tm
         stale = await task_store.create_task(
             s, session_id=sess.id, user_id=user.id, agent_id=agent.id,
             origin_run_id=r1, tool_call_id="c_stale", tool_name="bash", args={"command": "sleep 99"},
+            owner_instance_id="node-dead",
         )
-        assert await task_store.interrupt_stale_tasks(s) == 1
+        assert await task_store.interrupt_tasks_by_ids(s, [stale.id], error="instance lost") == 1
     await asyncio.sleep(0.08)
     async with session_factory() as s:
         assert len(await session_store.list_runs(s, sess.id)) == 2  # 未产生唤醒 run
@@ -772,8 +773,8 @@ async def test_delete_session_cancels_running_background_tasks(session_factory, 
         assert await task_store.list_session_tasks(s, sess.id) == []
 
 
-# 场景 15:App lifespan 启动清扫残余 running 任务为 interrupted,关停取消内存活跃任务
-async def test_app_lifespan_startup_interrupt_and_shutdown_cancel(session_factory, tmp_path):
+# 场景 15:App lifespan 启动不误杀其他实例的 running 任务,关停优雅取消本实例活跃任务并标 interrupted
+async def test_app_lifespan_preserves_other_instances_and_gracefully_shuts_down(session_factory, tmp_path):
     from server.api.app import create_app
     from server.db import agents as agent_store
     from server.llm.openai_client import Finish, TextDelta
@@ -784,22 +785,44 @@ async def test_app_lifespan_startup_interrupt_and_shutdown_cancel(session_factor
             yield TextDelta("ok")
             yield Finish("stop")
 
+    class FakeRedis:
+        def __init__(self):
+            self.kv: dict[str, str] = {}
+
+        async def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.kv:
+                return False
+            self.kv[key] = value
+            return True
+
+        async def mget(self, keys):
+            return [self.kv.get(k) for k in keys]
+
+        async def delete(self, key):
+            return 1 if self.kv.pop(key, None) is not None else 0
+
+    fake_redis = FakeRedis()
     settings = Settings(
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
     )
-    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings)
+    app = create_app(
+        llm=DummyLLM(), session_factory=session_factory, settings=settings,
+        redis_client=fake_redis, instance_id="node-self",
+    )
     user = await auth_bypass(app, session_factory)
     async with session_factory() as s:
         agent = await agent_store.create_agent(s, name="bot")
         sess, run = await session_store.create_session_and_run(
             s, user_id=user.id, agent_id=agent.id, title="t", prompt="hi",
             initial_messages=[{"role": "user", "content": "hi"}],
+            owner_instance_id="node-other",
         )
-        stale = await task_store.create_task(
+        other_task = await task_store.create_task(
             s, session_id=sess.id, user_id=user.id, agent_id=agent.id,
-            origin_run_id=run.id, tool_call_id="c_old", tool_name="bash", args={"command": "sleep 99"},
+            origin_run_id=run.id, tool_call_id="c_other", tool_name="bash", args={"command": "sleep 99"},
+            owner_instance_id="node-other",
         )
 
     shutdown_cancelled = False
@@ -813,10 +836,10 @@ async def test_app_lifespan_startup_interrupt_and_shutdown_cancel(session_factor
             raise
 
     async with app.router.lifespan_context(app):
-        # 启动时残余 running 已被标为 interrupted
+        # 启动时不得全表清扫:其他实例名下的 running 任务必须保持 running
         async with session_factory() as s:
-            row = await task_store.get_task(s, stale.id)
-        assert row is not None and row.status == "interrupted" and row.notice_delivered is False
+            row = await task_store.get_task(s, other_task.id)
+        assert row is not None and row.status == "running"
 
         live_id = await app.state.task_manager.adopt(
             coro_task=asyncio.create_task(live_job()),
@@ -824,11 +847,13 @@ async def test_app_lifespan_startup_interrupt_and_shutdown_cancel(session_factor
             origin_run_id=run.id, tool_call_id="c_live", tool_name="bash", args={"command": "sleep 30"},
         )
 
-    # 关停后活跃后台任务已被取消并标为 interrupted
+    # 关停后仅本实例活跃后台任务被取消并标为 interrupted,其他实例的任务不受影响
     assert shutdown_cancelled is True
     async with session_factory() as s:
         live_row = await task_store.get_task(s, live_id)
-    assert live_row is not None and live_row.status == "interrupted"
+        other_row = await task_store.get_task(s, other_task.id)
+    assert live_row is not None and live_row.status == "interrupted" and live_row.owner_instance_id == "node-self"
+    assert other_row is not None and other_row.status == "running"
 
 
 # 场景 16:MySQL 无 INSERT RETURNING 时,server_default 字段(created_at)在 commit 后不抛 DetachedInstanceError

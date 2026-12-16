@@ -41,7 +41,10 @@ class ChatSession(Base):
 
 class Run(Base):
     __tablename__ = "runs"
-    __table_args__ = (UniqueConstraint("session_id", "seq"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "seq"),
+        Index("idx_runs_status_owner", "status", "owner_instance_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -49,6 +52,7 @@ class Run(Base):
     trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="user")
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
+    owner_instance_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -65,6 +69,7 @@ class BackgroundTask(Base):
     __table_args__ = (
         Index("idx_bg_tasks_session_status", "session_id", "status", "created_at"),
         Index("idx_bg_tasks_user_status", "user_id", "status"),
+        Index("idx_bg_tasks_status_owner", "status", "owner_instance_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -76,6 +81,7 @@ class BackgroundTask(Base):
     tool_name: Mapped[str] = mapped_column(String(64), nullable=False)
     args: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    owner_instance_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     wakeup_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

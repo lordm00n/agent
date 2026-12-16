@@ -19,6 +19,7 @@ async def create_task(
     tool_name: str,
     args: dict,
     task_id: str | None = None,
+    owner_instance_id: str = "",
 ) -> BackgroundTask:
     row = BackgroundTask(
         id=task_id or BackgroundTask.new_id(),
@@ -30,6 +31,7 @@ async def create_task(
         tool_name=tool_name,
         args=args,
         status="running",
+        owner_instance_id=owner_instance_id,
         notice_delivered=False,
     )
     session.add(row)
@@ -39,7 +41,7 @@ async def create_task(
 
 
 async def get_task(session: AsyncSession, task_id: str) -> BackgroundTask | None:
-    return await session.get(BackgroundTask, task_id)
+    return await session.get(BackgroundTask, task_id, populate_existing=True)
 
 
 async def get_owned_task(session: AsyncSession, user_id: str, task_id: str) -> BackgroundTask | None:
@@ -75,16 +77,18 @@ async def finish_task(
     result: str | None = None,
     error: str | None = None,
 ) -> BackgroundTask | None:
-    """第一终局者胜:仅 running 可进终局,防止完成与取消竞态覆写。"""
-    row = await session.get(BackgroundTask, task_id)
-    if row is None or row.status != "running":
+    """第一终局者胜:条件 UPDATE(CAS)仅允许 running 进终局,防止完成/取消/Reaper 并发覆写。"""
+    now = datetime.now()
+    res = await session.execute(
+        update(BackgroundTask)
+        .where(BackgroundTask.id == task_id, BackgroundTask.status == "running")
+        .values(status=status, result=result, error=error, finished_at=now)
+    )
+    if res.rowcount != 1:
+        await session.commit()
         return None
-    row.status = status
-    row.result = result
-    row.error = error
-    row.finished_at = datetime.now()
     await session.commit()
-    return row
+    return await session.get(BackgroundTask, task_id)
 
 
 async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
@@ -112,18 +116,50 @@ async def stage_mark_delivered(session: AsyncSession, task_ids: list[str], wakeu
     await session.flush()
 
 
-async def interrupt_stale_tasks(session: AsyncSession) -> int:
-    """启动清扫:服务重启后残余 running 统一翻 interrupted,保留 notice_delivered=False 待下次静默带入。"""
-    result = await session.execute(select(BackgroundTask).where(BackgroundTask.status == "running"))
-    stale = list(result.scalars())
+async def list_running_task_owners(session: AsyncSession) -> list[tuple[str, str]]:
+    """Reaper 巡检用:走 (status, owner_instance_id) 覆盖索引读所有 running 任务属主。"""
+    result = await session.execute(
+        select(BackgroundTask.id, BackgroundTask.owner_instance_id).where(BackgroundTask.status == "running")
+    )
+    return [(row[0], row[1]) for row in result.all()]
+
+
+async def interrupt_tasks_by_ids(
+    session: AsyncSession,
+    task_ids: list[str],
+    *,
+    error: str = "instance lost",
+) -> int:
+    """Reaper 回收失联实例的 running 任务:保留 notice_delivered=False 待下次静默带入。"""
+    if not task_ids:
+        return 0
     now = datetime.now()
-    for row in stale:
-        row.status = "interrupted"
-        row.error = "server restarted"
-        row.notice_delivered = False
-        row.finished_at = now
+    res = await session.execute(
+        update(BackgroundTask)
+        .where(BackgroundTask.id.in_(task_ids), BackgroundTask.status == "running")
+        .values(status="interrupted", error=error, notice_delivered=False, finished_at=now)
+    )
     await session.commit()
-    return len(stale)
+    return int(res.rowcount or 0)
+
+
+async def interrupt_instance_tasks(
+    session: AsyncSession,
+    owner_instance_id: str,
+    *,
+    error: str = "server shutdown",
+) -> int:
+    """优雅停机兜底:仅清理当前实例名下残余 running 任务,绝不触碰其他健康实例。"""
+    if not owner_instance_id:
+        return 0
+    now = datetime.now()
+    res = await session.execute(
+        update(BackgroundTask)
+        .where(BackgroundTask.status == "running", BackgroundTask.owner_instance_id == owner_instance_id)
+        .values(status="interrupted", error=error, notice_delivered=False, finished_at=now)
+    )
+    await session.commit()
+    return int(res.rowcount or 0)
 
 
 async def stage_delete_session_tasks(session: AsyncSession, session_id: str) -> None:

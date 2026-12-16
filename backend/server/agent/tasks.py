@@ -48,9 +48,11 @@ def serialize_task(row: BackgroundTask) -> dict:
 class BackgroundTaskManager:
     """进程内单例(挂 app.state):_live 仅持 running 任务防 GC 回收,终局落库后立刻移除。"""
 
-    def __init__(self, session_factory, wakeup_fn: Callable[[str], Awaitable[str | None]] | None = None):
+    def __init__(self, session_factory, wakeup_fn: Callable[[str], Awaitable[str | None]] | None = None, *, instance_id: str = ""):
         self._factory = session_factory
         self._wakeup_fn = wakeup_fn
+        self._instance_id = instance_id
+        self._shutting_down = False
         self._live: dict[str, BackgroundTaskHandle] = {}
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
         # ponytail: 进程内单锁串行化任务落库写操作,避免并发 adopt/finish 撞 SQLite StaticPool 事务交错
@@ -83,6 +85,7 @@ class BackgroundTaskManager:
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     args=args,
+                    owner_instance_id=self._instance_id,
                 )
                 task_id = row.id
                 task_payload = serialize_task(row)
@@ -139,7 +142,7 @@ class BackgroundTaskManager:
             await self._try_wakeup(handle.session_id)
 
     async def _try_wakeup(self, session_id: str) -> str | None:
-        if self._wakeup_fn is None:
+        if self._shutting_down or self._wakeup_fn is None:
             return None
         try:
             run_id = await self._wakeup_fn(session_id)
@@ -198,15 +201,27 @@ class BackgroundTaskManager:
         if watchers:
             await asyncio.gather(*watchers, return_exceptions=True)
 
-    async def shutdown(self) -> None:
-        """应用关停:取消全部活跃后台任务并等待子进程清理完成(标 interrupted,不唤醒)。"""
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        """应用关停:取消全部活跃后台任务并等待子进程清理完成(标 interrupted,不唤醒),DB 兜底清本实例残留。"""
+        self._shutting_down = True
         handles = list(self._live.values())
         for h in handles:
-            h.cancel_requested = False
-            h.coro_task.cancel()
+            h.suppress_wakeup = True
+            if not h.coro_task.done():
+                h.cancel_requested = False
+                h.coro_task.cancel()
         watchers = [h.watcher_task for h in handles if h.watcher_task is not None]
         if watchers:
-            await asyncio.gather(*watchers, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*watchers, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("timed out waiting for %d background tasks to stop on shutdown", len(watchers))
+        if self._instance_id:
+            try:
+                async with self._factory() as s:
+                    await task_store.interrupt_instance_tasks(s, self._instance_id, error="server shutdown")
+            except Exception:
+                logger.exception("failed to sweep own running tasks on shutdown for %s", self._instance_id)
 
     async def wait_all_idle(self, timeout: float = 5.0) -> None:
         """测试辅助:等待当前所有活跃后台任务 watcher 落库完成。"""

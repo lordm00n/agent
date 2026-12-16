@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
@@ -23,6 +23,7 @@ async def create_session_and_run(
     workspace_dir: str | None = None,
     *,
     run_id: str | None = None,
+    owner_instance_id: str = "",
     seqs_out: list[int] | None = None,
 ):
     """同事务建 session + 首个 run(seq=1, running) + 初始消息(按序逐条)。
@@ -40,7 +41,14 @@ async def create_session_and_run(
         mode=mode,
         workspace_dir=workspace_dir,
     )
-    run = Run(id=run_id or Run.new_id(), session_id=sess.id, seq=1, prompt=prompt, status="running")
+    run = Run(
+        id=run_id or Run.new_id(),
+        session_id=sess.id,
+        seq=1,
+        prompt=prompt,
+        status="running",
+        owner_instance_id=owner_instance_id,
+    )
     session.add_all([sess, run])
     await session.flush()
     staged_seqs: list[int] = []
@@ -62,11 +70,20 @@ async def create_run(
     trigger: str = "user",
     deliver_task_ids: list[str] | None = None,
     run_id: str | None = None,
+    owner_instance_id: str = "",
     seqs_out: list[int] | None = None,
 ) -> Run:
     """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
     max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
-    run = Run(id=run_id or Run.new_id(), session_id=sess.id, seq=(max_seq or 0) + 1, trigger=trigger, prompt=prompt, status="running")
+    run = Run(
+        id=run_id or Run.new_id(),
+        session_id=sess.id,
+        seq=(max_seq or 0) + 1,
+        trigger=trigger,
+        prompt=prompt,
+        status="running",
+        owner_instance_id=owner_instance_id,
+    )
     session.add(run)
     await session.flush()
     staged_seqs: list[int] = []
@@ -87,7 +104,7 @@ async def get_owned_session(session: AsyncSession, user_id: str, session_id: str
 
 
 async def get_run(session: AsyncSession, run_id: str) -> Run | None:
-    return await session.get(Run, run_id)
+    return await session.get(Run, run_id, populate_existing=True)
 
 
 async def get_owned_run(session: AsyncSession, user_id: str, run_id: str):
@@ -131,32 +148,68 @@ async def has_running_run(session: AsyncSession, session_id: str) -> bool:
 
 
 async def finish_run(session: AsyncSession, run_id: str, status: str, error=None) -> bool:
-    """终局更新(第一终局者胜):仅 running 可进终局;同事务刷 session.updated_at。
-    只翻状态 —— 消息已逐条落在 messages 表,这里不再写内容。
-    进程内终局由 Runner 的 per-run 锁串行化,此处状态检查为第二道防线。"""
-    run = await get_run(session, run_id)
-    if run is None or run.status != "running":
+    """终局更新(第一终局者胜):条件 UPDATE(CAS)仅允许 running 进终局;同事务刷 session.updated_at。
+    只翻状态 —— 消息已逐条落在 messages 表,这里不再写内容。"""
+    now = datetime.now()
+    res = await session.execute(
+        update(Run)
+        .where(Run.id == run_id, Run.status == "running")
+        .values(status=status, error=error, finished_at=now)
+    )
+    if res.rowcount != 1:
+        await session.commit()
         return False
-    run.status = status
-    run.error = error
-    run.finished_at = datetime.now()
-    sess = await session.get(ChatSession, run.session_id)
-    if sess is not None:
-        sess.updated_at = datetime.now()
+    session_id = await session.scalar(select(Run.session_id).where(Run.id == run_id))
+    if session_id is not None:
+        await session.execute(
+            update(ChatSession).where(ChatSession.id == session_id).values(updated_at=now)
+        )
     await session.commit()
     return True
 
 
-async def interrupt_stale_runs(session: AsyncSession) -> int:
-    """启动清扫:遗留 running 全部标 interrupted(A1:进程重启不续跑)。"""
-    result = await session.execute(select(Run).where(Run.status == "running"))
-    stale = list(result.scalars())
-    for run in stale:
-        run.status = "interrupted"
-        run.error = "server restarted"
-        run.finished_at = datetime.now()
+async def list_running_run_owners(session: AsyncSession) -> list[tuple[str, str]]:
+    """Reaper 巡检用:走 (status, owner_instance_id) 覆盖索引读所有 running run 的属主。"""
+    result = await session.execute(select(Run.id, Run.owner_instance_id).where(Run.status == "running"))
+    return [(row[0], row[1]) for row in result.all()]
+
+
+async def interrupt_runs_by_ids(
+    session: AsyncSession,
+    run_ids: list[str],
+    *,
+    error: str = "instance lost",
+) -> int:
+    """Reaper 回收失联实例的 running run:条件 UPDATE 防覆写刚刚正常结束的 run。"""
+    if not run_ids:
+        return 0
+    now = datetime.now()
+    res = await session.execute(
+        update(Run)
+        .where(Run.id.in_(run_ids), Run.status == "running")
+        .values(status="interrupted", error=error, finished_at=now)
+    )
     await session.commit()
-    return len(stale)
+    return int(res.rowcount or 0)
+
+
+async def interrupt_instance_runs(
+    session: AsyncSession,
+    owner_instance_id: str,
+    *,
+    error: str = "server shutdown",
+) -> int:
+    """优雅停机兜底:仅清理当前实例名下残余 running run,绝不触碰其他健康实例。"""
+    if not owner_instance_id:
+        return 0
+    now = datetime.now()
+    res = await session.execute(
+        update(Run)
+        .where(Run.status == "running", Run.owner_instance_id == owner_instance_id)
+        .values(status="interrupted", error=error, finished_at=now)
+    )
+    await session.commit()
+    return int(res.rowcount or 0)
 
 
 async def delete_session(session: AsyncSession, user_id: str, session_id: str) -> bool:

@@ -31,7 +31,7 @@ def _ensure_runs_trigger(sync_conn) -> None:
 
 
 async def init_db(engine: AsyncEngine) -> None:
-    """建表并补齐存量库增量列。"""
+    """创建缺失的表,存量表仅兼容补齐 runs.trigger。"""
     from server.db import models  # noqa: F401  确保模型注册进 Base.metadata
 
     async with engine.begin() as conn:

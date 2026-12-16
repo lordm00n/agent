@@ -84,6 +84,7 @@ class RunState:
     task: asyncio.Task | None = None
     finish_task: asyncio.Task | None = None  # 独立终局收尾任务,避免重复 cancel 打断落库与广播
     cancel_requested: bool = False
+    shutdown_requested: bool = False  # 优雅停机取消时置 True,终局记 interrupted 而非 cancelled
     finished: bool = False
     final_status: str | None = None
     seqs: list = field(default_factory=list)  # 与 loop 的 messages 平行:真实消息的 DB seq,system/摘要/占位为 None
@@ -101,9 +102,11 @@ class RunState:
 class RunManager:
     """进程内单例(挂 app.state);多 worker 部署即失效,spec 已明确单进程假设。"""
 
-    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None):
+    def __init__(self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini", compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None, *, instance_id: str = ""):
         self._factory = session_factory
         self._llm = llm
+        self._instance_id = instance_id
+        self._shutting_down = False
         self._hooks = hooks if hooks is not None else HookRegistry()
         self._task_manager = task_manager
         if task_manager is not None:
@@ -184,6 +187,8 @@ class RunManager:
         mode: str = "sandbox",
         workspace_dir: str | None = None,
     ):
+        if self._shutting_down:
+            raise RunSetupFailed("server is shutting down")
         # 1) 先验归属、模式与串行(新 session 已预生成 id,沙箱 ensure 要用它作稳定身份)
         async with self._factory() as s:
             agent = await agent_store.get_agent(s, agent_id)
@@ -266,7 +271,7 @@ class RunManager:
                     run = await store.create_run(
                         s, sess_obj, prompt=content, initial_messages=initial_msgs,
                         trigger="user", deliver_task_ids=[t.id for t in undelivered] or None,
-                        run_id=run_id, seqs_out=initial_seqs,
+                        run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                     )
                     messages = prefix + history + initial_msgs
                     seqs = [None] * len(prefix) + history_seqs + initial_seqs
@@ -275,7 +280,7 @@ class RunManager:
                         s, user_id=user_id, agent_id=agent_id, session_id=out_session_id,
                         title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
                         mode=effective_mode, workspace_dir=effective_dir,
-                        run_id=run_id, seqs_out=initial_seqs,
+                        run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                     )
                     seqs = [None] * len(prefix) + initial_seqs
             # 退出 DB session 后零 await 点内注册并拉起 task;若 commit/close 期间被取消则尚未拉起 task,走 except 清理
@@ -305,7 +310,7 @@ class RunManager:
             self._release_start_lock(session_id, lock)
 
     async def _start_wakeup_run_locked(self, session_id: str) -> str | None:
-        if session_id in self._active_by_session:
+        if self._shutting_down or session_id in self._active_by_session:
             return None
         async with self._factory() as s:
             sess_obj = await s.get(ChatSession, session_id)
@@ -362,7 +367,7 @@ class RunManager:
                 run = await store.create_run(
                     s, sess_obj, prompt="", initial_messages=[tr_msg],
                     trigger="task_wakeup", deliver_task_ids=[t.id for t in undelivered],
-                    run_id=run_id, seqs_out=initial_seqs,
+                    run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                 )
                 messages = prefix + history + [tr_msg]
                 seqs = [None] * len(prefix) + history_seqs + initial_seqs
@@ -693,6 +698,51 @@ class RunManager:
         finally:
             self._release_start_lock(session_id, lock)
 
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        """优雅停机:拒接新 run → 取消本机活跃 run 并等收尾(AGENTS.md 回写/落库/广播) → DB 兜底清本实例残留。"""
+        self._shutting_down = True
+        states = list(self._runs.values())
+        for state in states:
+            state.suppress_idle_wakeup = True
+            state.shutdown_requested = True
+            if state.task is not None and not state.task.done():
+                state.task.cancel()
+        tasks = [s.task for s in states if s.task is not None]
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("timed out waiting for %d active runs to stop on shutdown", len(tasks))
+        finish_tasks = [s.finish_task for s in states if s.finish_task is not None and not s.finish_task.done()]
+        if finish_tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*finish_tasks, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("timed out waiting for %d run finish tasks on shutdown", len(finish_tasks))
+        unfinished = [s for s in states if not s.finished]
+        if unfinished:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            self._finish_and_publish(
+                                s, "interrupted", ErrorEvent(message="server shutdown"), error="server shutdown"
+                            )
+                            for s in unfinished
+                        ),
+                        return_exceptions=True,
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("timed out finalizing %d unfinished runs on shutdown", len(unfinished))
+        if self._instance_id:
+            try:
+                async with self._factory() as s:
+                    await store.interrupt_instance_runs(s, self._instance_id, error="server shutdown")
+            except Exception:
+                logger.exception("failed to sweep own running runs on shutdown for %s", self._instance_id)
+
     async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
         """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
         state.messages = messages
@@ -716,7 +766,12 @@ class RunManager:
         except asyncio.CancelledError:
             # CancelledError 是 BaseException,不会被 loop 的 except Exception 吞掉;
             # 终局走独立 shielded finish_task,即使外部再次 cancel 也不会打断落库与广播。
-            await self._finish_and_publish(state, "cancelled", CancelledEvent())
+            if state.shutdown_requested:
+                await self._finish_and_publish(
+                    state, "interrupted", ErrorEvent(message="server shutdown"), error="server shutdown"
+                )
+            else:
+                await self._finish_and_publish(state, "cancelled", CancelledEvent())
         except Exception as e:  # agent_loop 通常已把异常转 ErrorEvent,这里是最后防线
             await self._finish_and_publish(
                 state, "failed", ErrorEvent(message=f"agent loop failed: {e}"), error=str(e)

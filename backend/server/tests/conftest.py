@@ -2,7 +2,6 @@
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from server.db.base import init_db
 
@@ -29,10 +28,13 @@ def _fake_env(monkeypatch):
     monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
 
 
-# SQLite 内存库:每个测试一个全新数据库,建表后以 factory 形式交给 app
+# 独立临时 SQLite 库:每个 AsyncSession 持有独立连接,避免 StaticPool 单连接在并发事务下互相 rollback
 @pytest.fixture
-async def session_factory():
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+async def session_factory(tmp_path):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
+        connect_args={"timeout": 30},
+    )
     await init_db(engine)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     yield factory

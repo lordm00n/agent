@@ -1,6 +1,7 @@
 """agents 表的存取层(store):唯一碰 SQL 的地方,模块级 async 函数,session 由调用方传入。"""
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db.models import Agent, AgentLocalDir
@@ -74,9 +75,12 @@ async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
 
 
 async def seed_default(session: AsyncSession) -> None:
-    """若无 is_default 记录则补一条;幂等,应用每次启动都调用。"""
+    """若无 is_default 记录则补一条;幂等且容忍多实例同时启动的主键竞态。"""
     agent = await get_agent(session, DEFAULT_AGENT_ID)
     if agent is not None:
         return
     session.add(Agent(id=DEFAULT_AGENT_ID, name="Default", is_default=True))
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
