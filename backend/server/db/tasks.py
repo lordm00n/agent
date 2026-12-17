@@ -58,6 +58,13 @@ async def list_session_tasks(session: AsyncSession, session_id: str) -> list[Bac
     return list(result.scalars())
 
 
+async def list_running_session_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    rows = await session.scalars(
+        select(BackgroundTask).where(BackgroundTask.session_id == session_id, BackgroundTask.status == "running")
+    )
+    return list(rows)
+
+
 async def count_running_by_session(session: AsyncSession, session_ids: list[str]) -> dict[str, int]:
     if not session_ids:
         return {}

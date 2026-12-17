@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.events import to_sse
 from server.agent.runner import RunBadRequest, RunConflict, RunNotFound, RunSetupFailed
+from server.agent.tasks import TaskUnavailable
 from server.api.deps import get_current_user, get_session
 from server.api.schemas.sessions import (
     CreateRunIn,
@@ -62,9 +63,8 @@ async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIte
         await agen.aclose()
 
 
-async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterator[str]:
+async def _session_sse_stream(agen: AsyncIterator[dict]) -> AsyncIterator[str]:
     """把会话级后台任务事件流转成 SSE 文本;等待超时发注释心跳。"""
-    agen = request.app.state.task_manager.subscribe_session(session_id)
     pending = None
     try:
         while True:
@@ -77,7 +77,8 @@ async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterato
             task, pending = pending, None
             try:
                 event = task.result()
-            except StopAsyncIteration:
+            except (StopAsyncIteration, TaskUnavailable):
+                # 响应头已发,结束流让客户端重连;连接前的故障由异常处理器返回 503。
                 return
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
     finally:
@@ -85,7 +86,7 @@ async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterato
             pending.cancel()
             try:
                 await pending
-            except (asyncio.CancelledError, StopAsyncIteration):
+            except (asyncio.CancelledError, StopAsyncIteration, TaskUnavailable):
                 pass
         await agen.aclose()
 
@@ -230,16 +231,22 @@ async def get_session_detail(
     )
 
 
-@router.get("/sessions/{session_id}/events")
-async def subscribe_session_events(
+async def _session_events(
     session_id: str,
     request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-) -> StreamingResponse:
+):
     if await store.get_owned_session(session, user.id, session_id) is None:
         raise HTTPException(status_code=404, detail="session not found")
-    return StreamingResponse(_session_sse_stream(request, session_id), media_type="text/event-stream")
+    await session.close()  # SSE 长连接期间不占用数据库连接。
+    async with request.app.state.task_manager.session_events(session_id) as events:
+        yield events
+
+
+@router.get("/sessions/{session_id}/events")
+async def subscribe_session_events(events: AsyncIterator[dict] = Depends(_session_events)) -> StreamingResponse:
+    return StreamingResponse(_session_sse_stream(events), media_type="text/event-stream")
 
 
 @router.get("/runs/{run_id}/events")
