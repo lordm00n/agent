@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -107,7 +109,9 @@ async def test_sse_headers_and_connection_lifetime(session_factory, tmp_path, mo
 
     monkeypatch.setattr(app.state.run_manager, "start_run", start)
     monkeypatch.setattr(app.state.run_manager, "subscribe", subscribe)
-    monkeypatch.setattr(app.state.task_manager, "subscribe_session", subscribe)
+    app.state.task_manager = SimpleNamespace(
+        subscribe_session=subscribe, session_events=lambda sid: nullcontext(subscribe(sid)),
+    )
     async with asyncio.timeout(2) as deadline, _client(app) as client:
         client.headers["Authorization"] = f"Bearer {issue_token(settings.jwt_secret, user.id, 60)}"
         responses = [

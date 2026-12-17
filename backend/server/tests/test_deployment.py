@@ -192,7 +192,7 @@ async def test_not_ready_during_shutdown(session_factory):
             assert (await client.get("/readyz")).status_code == 503
             redis.ping.assert_not_awaited()
 
-        app.state.run_manager.shutdown = shutdown
+        app.state.run_manager = AsyncMock(shutdown=shutdown)
         async with app.router.lifespan_context(app):
             pass
 
@@ -215,7 +215,7 @@ async def test_lifespan_failure_still_cleans_up(monkeypatch, failure):
     monkeypatch.setattr("server.api.app.redis_from_url", lambda *a, **kw: redis)
     app = create_app(llm=object())
     app.state.liveness = Mock(start=step("start"), stop_reaper=step("reaper"), stop=step("heartbeat"))
-    app.state.run_manager.shutdown = step("run")
+    app.state.run_manager = AsyncMock(shutdown=step("run"))
     app.state.task_manager.shutdown = step("task")
     with pytest.raises(RuntimeError, match=failure):
         async with app.router.lifespan_context(app):
@@ -230,7 +230,7 @@ async def test_lifespan_deadline_and_external_ownership(monkeypatch, session_fac
     monkeypatch.setattr("server.api.app.MANAGER_SHUTDOWN_SECONDS", 0.05)
     dispose = AsyncMock()
     monkeypatch.setattr(type(session_factory.kw["bind"]), "dispose", dispose)
-    app.state.run_manager.shutdown = asyncio.Event().wait
+    app.state.run_manager = AsyncMock(shutdown=asyncio.Event().wait)
     app.state.task_manager.shutdown = AsyncMock()
     async with asyncio.timeout(1):
         with pytest.raises(TimeoutError):
@@ -253,6 +253,7 @@ async def test_lifespan_owns_only_default_clients(monkeypatch, session_factory):
     s3_client = Mock()
     monkeypatch.setattr("server.llm.openai_client.AsyncOpenAI", lambda **kw: llm_client)
     monkeypatch.setattr("server.storage.s3.boto3.client", lambda *a, **kw: s3_client)
+    monkeypatch.setattr("server.api.app.RunManager", Mock(side_effect=lambda **kw: AsyncMock()))
     app = create_app(session_factory=session_factory, redis_client=AsyncMock())
     async with app.router.lifespan_context(app):
         pass
