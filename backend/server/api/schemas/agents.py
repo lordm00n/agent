@@ -18,6 +18,7 @@ class AgentUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1)
     agents_md: str | None = Field(default=None, max_length=AGENTS_MD_MAX_CHARS)
+    expected_agents_md_hash: str | None = None
     skills: list[SkillBindingIn] | None = None
     local_dirs: list[str] | None = None
 

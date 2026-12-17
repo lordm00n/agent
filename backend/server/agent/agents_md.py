@@ -2,7 +2,8 @@
 
 对象存储是真源,DB 的 agents_md_hash 是指针,沙箱 /workspace/AGENTS.md 是可改
 工作副本;同步按内容哈希在 run 边界结算,不拦截工具调用。key 哈希寻址:
-agents/{agent_id}/{sha256}/AGENTS.md,先传对象后切指针。
+agents/{agent_id}/{sha256}/AGENTS.md,先传对象后切指针。旧 hash 可能仍有在途读者,
+也可能被再次引用,仅允许停写、排空后按 DB 引用延迟回收(见 docs/skill-agent-storage.md)。
 """
 
 import hashlib
@@ -10,7 +11,7 @@ import json
 import logging
 
 from server.db import agents as agent_store
-from server.storage.base import StorageError
+from server.storage.base import StorageError, put_verified
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,8 @@ async def publish_agents_md(storage, agent_id: str, content: str) -> str:
     data = content.encode("utf-8")
     content_hash = _sha(data)
     key = agents_md_key(storage, agent_id, content_hash)
-    if not await storage.exists(key):
-        await storage.put(key, data)
+    if not await storage.exists(key) or await storage.get(key) != data:
+        await put_verified(storage, key, data)
     return content_hash
 
 
@@ -55,11 +56,6 @@ async def fetch_agents_md(storage, agent_id: str, content_hash: str) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError as e:
         raise StorageError(f"AGENTS.md is not valid UTF-8 for agent {agent_id}") from e
-
-
-async def delete_agents_md_object(storage, agent_id: str, content_hash: str) -> None:
-    if storage is not None and content_hash:
-        await storage.delete(agents_md_key(storage, agent_id, content_hash))
 
 
 async def _read_marker(workspace) -> str | None:
@@ -125,6 +121,12 @@ async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple
             return "", _sha(local)
 
     if not remote:
+        if marker is not None:
+            # 远端已清空,上面已处理过脏副本;不要把受管旧版当成项目自带文件。
+            if local is not None:
+                await workspace.delete_file(FILE)
+            await workspace.delete_file(MARKER)
+            return "", ""
         if local is None:
             logger.info("AGENTS.md not found for agent %s: not configured on agent and absent in workspace", agent_id)
             return "", ""
@@ -147,7 +149,7 @@ async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple
 
 
 async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash: str, remote_hash: str) -> str:
-    """把沙箱相对 base 的改动回写;返回最终 DB 指针。失败不抛:留脏待下轮补交。"""
+    """把沙箱相对 base 的改动回写;返回最终 DB 指针。上传失败留脏待下轮补交。"""
     marker = await _read_marker(workspace)
     local = await _local_bytes(workspace)
 
@@ -155,12 +157,8 @@ async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash:
         if marker is None or not remote_hash:
             return remote_hash  # 未受管/无远端:删除与本地无关,不碰指针
         try:
-            if await _cas(session_factory, agent_id, remote_hash, ""):
+            if await _cas(session_factory, agent_id, marker, ""):
                 await workspace.delete_file(MARKER)
-                try:
-                    await delete_agents_md_object(storage, agent_id, remote_hash)
-                except Exception:
-                    logger.warning("failed to delete old AGENTS.md object for agent %s", agent_id, exc_info=True)
                 return ""
         except Exception:
             logger.exception("agents_md clear failed for agent %s", agent_id)
@@ -181,7 +179,8 @@ async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash:
         logger.exception("agents_md upload failed for agent %s; keeping local dirty copy", agent_id)
         return remote_hash
     try:
-        won = await _cas(session_factory, agent_id, remote_hash, new_hash)
+        # 补交脏文件时 remote_hash 可能已经是别人的新版;只有 marker 是本地修改的基线。
+        won = await _cas(session_factory, agent_id, marker if marker is not None else remote_hash, new_hash)
     except Exception:
         logger.exception("agents_md pointer update failed for agent %s", agent_id)
         return remote_hash
@@ -191,11 +190,7 @@ async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash:
             await workspace.write_text(CONFLICT, text)
         except Exception:
             logger.exception("failed to save AGENTS.md conflict copy for agent %s", agent_id)
+            raise  # 未保住冲突副本时禁止用胜出版覆盖本地修改
         return await _align_to_winner(workspace, storage, session_factory, agent_id)
     await _write_marker(workspace, new_hash)
-    if remote_hash and remote_hash != new_hash:
-        try:
-            await delete_agents_md_object(storage, agent_id, remote_hash)
-        except Exception:
-            logger.warning("failed to delete old AGENTS.md object for agent %s", agent_id, exc_info=True)
     return new_hash

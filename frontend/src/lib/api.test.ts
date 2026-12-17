@@ -17,6 +17,8 @@ import {
   fetchSessionDetail,
   fetchSessions,
   parseSseFrame,
+  publishSkill,
+  saveSkillDraftFile,
   startRun,
   subscribeRunEvents,
   updateAgent,
@@ -35,6 +37,22 @@ function sseResponse(body: string, headers: Record<string, string> = {}): Respon
     { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } },
   )
 }
+
+// 保存和发布必须携带页面读到的草稿 ID 和 revision,冲突时展示后端恢复提示。
+it('sends draft preconditions on save and publish', async () => {
+  const fetchMock = vi.fn().mockImplementation(() =>
+    Promise.resolve(new Response(JSON.stringify({ detail: '请刷新后重试' }), { status: 409 })),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await expect(saveSkillDraftFile('s', 'a.txt', 'hi', 2, 'd')).rejects.toThrow('请刷新后重试')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ content: 'hi', revision: 2, draft_id: 'd' })
+    await expect(publishSkill('s', 'd', 2)).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/skills/s/publish?draft_id=d&revision=2')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 // 场景 1:完整一帧(data: JSON + \n\n)应解析出带 seq 的事件
 it('parses a complete frame into an event', () => {

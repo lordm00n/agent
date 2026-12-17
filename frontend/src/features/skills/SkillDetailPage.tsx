@@ -50,8 +50,9 @@ export function SkillDetailPage({
 
   const reload = useCallback(async () => {
     const d = await fetchSkill(skillId)
+    const loaded = await fetchSkillFiles(skillId, d.draft ? { draft: true } : undefined)
     setDetail(d)
-    setFiles(await fetchSkillFiles(skillId, d.draft ? { draft: true } : undefined))
+    setFiles(loaded)
     setEdited({})
   }, [skillId])
 
@@ -92,30 +93,47 @@ export function SkillDetailPage({
   const baseVersion = detail?.versions.find((v) => v.id === detail.draft?.base_version_id)
 
   const saveDraft = async () => {
-    if (!files || dirtyPaths.length === 0) return
+    if (!files || !detail || dirtyPaths.length === 0) return
     setBusy(true)
     setError(null)
+    let saved = 0
     try {
-      let revision = files.draft_revision ?? detail?.draft?.revision
-      if (files.source === 'version' || revision == null) {
-        revision = (await createSkillDraft(skillId)).revision
+      let draft = detail.draft
+      if (!draft) {
+        draft = await createSkillDraft(skillId)
+        if (draft.base_version_id !== files.version_id || draft.revision !== 1) {
+          throw new Error('版本或草稿已更新，请先复制本地修改，再刷新核对后重试。')
+        }
       }
+      let revision = files.draft_revision ?? draft.revision
       for (const path of dirtyPaths) {
-        revision = (await saveSkillDraftFile(skillId, path, edited[path], revision)).revision
+        const result = await saveSkillDraftFile(skillId, path, edited[path], revision, draft.id)
+        revision = result.revision
+        saved++
+        setDetail({ ...detail, draft: result, has_draft: true })
+        setFiles((prev) => prev && ({
+          ...prev, source: 'draft', draft_revision: result.revision,
+          files: prev.files.map((f) => f.path === path ? { ...f, content: edited[path] } : f),
+        }))
       }
       await reload()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存草稿失败')
+      const reason = err instanceof Error ? err.message : '保存草稿失败，请重试。'
+      setError(saved ? `已保存 ${saved}/${dirtyPaths.length} 个文件。${reason}` : reason)
     } finally {
       setBusy(false)
     }
   }
 
   const publish = async () => {
+    if (!detail?.draft || !files?.draft_revision || dirtyPaths.length) {
+      setError('请先保存草稿，核对文件后再发布。')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
-      await publishSkill(skillId)
+      await publishSkill(skillId, detail.draft.id, files.draft_revision)
       await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : '发布失败')
@@ -184,7 +202,7 @@ export function SkillDetailPage({
         <span className="rounded-full bg-muted px-3 py-1.5">{files?.source === 'draft' ? '正在看草稿' : '正在看已发布版'}</span>
       </div>
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
       {/* 文件工作区:左文件树,右编辑器 */}
       <div className="flex gap-0 overflow-hidden rounded-xl border">
@@ -245,6 +263,7 @@ export function SkillDetailPage({
             mode === 'edit' ? (
               <textarea
                 value={content}
+                readOnly={busy}
                 onChange={(e) => selectedFile && setEdited((prev) => ({ ...prev, [selectedFile.path]: e.target.value }))}
                 spellCheck={false}
                 className="h-[430px] w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed outline-none"

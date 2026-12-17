@@ -81,6 +81,7 @@ export function AgentFormPage({
         await updateAgent(agent.id, {
           name: name.trim(),
           agents_md: agentsMd,
+          expected_agents_md_hash: agent.agents_md_hash,
           skills: bindings,
           local_dirs: localDirs,
         })

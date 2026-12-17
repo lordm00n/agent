@@ -42,3 +42,10 @@ class ObjectStorage(Protocol):
     async def exists(self, key: str) -> bool: ...
     async def delete(self, key: str) -> None: ...
     async def list(self, prefix_key: str) -> list[str]: ...
+
+
+async def put_verified(storage: ObjectStorage, key: str, data: bytes) -> None:
+    """切换 DB 指针前读回核对;仅检查对象存在不能识别短写。"""
+    await storage.put(key, data)
+    if await storage.get(key) != data:
+        raise StorageError(f"object upload verification failed: {key}")
