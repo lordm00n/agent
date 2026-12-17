@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 
 from server.agent import compaction as comp
@@ -39,7 +39,7 @@ from server.db import tasks as task_store
 from server.db.models import ChatSession, Run
 from server.llm.openai_client import Finish, TextDelta
 from server.local.workspace import LocalWorkspace
-from server.sandbox.manager import SandboxManager, local_sandbox_manager
+from server.sandbox.manager import SandboxManager, SandboxUnavailable, local_sandbox_manager
 from server.skills.expand import expand_skill_commands
 from server.skills.loader import scan_local_catalog, scan_workspace_catalog
 from server.skills.prompt import render_skills_section
@@ -92,6 +92,7 @@ class RunState:
     summary: str | None = None
     compaction_created_at: object = None
     registry: object = None  # 本 run 的 registry(绑该 session 沙箱 + catalog 快照)
+    workspace_lease: AsyncExitStack | None = None
     agents_md_workspace: object = None  # 本 run 沙箱(AGENTS.md 回写用;None = 不回写)
     agents_md_agent_id: str = ""
     agents_md_base_hash: str = ""  # run 开始同步后的本地基线 hash
@@ -117,14 +118,16 @@ class RunManager:
         self._model = model
         self._compaction_profile = compaction_profile
         self._storage = storage
+        self._local_enabled = settings is None or settings.local_mode_enabled
         if sandbox_manager is not None:
             self._sandbox_manager = sandbox_manager
         elif settings is not None and getattr(settings, "open_sandbox_domain", ""):
             self._sandbox_manager = SandboxManager(settings)
+        elif not self._local_enabled:
+            self._sandbox_manager = None
         else:
-            # 未配置 OpenSandbox:workspace 下模拟挂载(目录语义与真实挂载一致)
-            import os as _os
-            self._sandbox_manager = local_sandbox_manager(settings, _os.path.join(workspace_root, ".sandbox-sessions"))
+            # 仅单机开发允许在宿主机模拟挂载和执行命令。
+            self._sandbox_manager = local_sandbox_manager(settings, os.path.join(workspace_root, ".sandbox-sessions"))
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
@@ -167,11 +170,11 @@ class RunManager:
         out_session_id = session_id if session_id is not None else ChatSession.new_id()
         lock = self._retain_start_lock(out_session_id)
         try:
-            async with lock:
+            async with lock, AsyncExitStack() as lease:
                 return await self._start_run_locked(
                     user_id=user_id, agent_id=agent_id, session_id=session_id,
                     out_session_id=out_session_id, content=content,
-                    mode=mode, workspace_dir=workspace_dir,
+                    mode=mode, workspace_dir=workspace_dir, lease=lease,
                 )
         finally:
             # 等待中被取消时锁未到手,也必须还引用,故放外层 finally
@@ -184,6 +187,7 @@ class RunManager:
         session_id: str | None,
         out_session_id: str,
         content: str,
+        lease: AsyncExitStack,
         mode: str = "sandbox",
         workspace_dir: str | None = None,
     ):
@@ -209,6 +213,7 @@ class RunManager:
             else:
                 effective_mode = mode
                 if effective_mode == "local":
+                    self._require_local_mode()
                     if not workspace_dir or not workspace_dir.strip():
                         raise RunBadRequest("workspace_dir is required for local mode")
                     raw_dir = workspace_dir.strip()
@@ -233,10 +238,10 @@ class RunManager:
                 binding_pairs, provider_id = [], None
 
         # 2) 按 session mode 分流准备工作区:任一步失败在建正式记录前收敛
-        workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote = (
+        workspace, catalog, agents_md_text, handle, agents_md_base, agents_md_remote = (
             await self._prepare_workspace(
                 effective_mode, effective_dir, out_session_id, user_id, agent_id,
-                binding_pairs, provider_id, agents_md_hash,
+                binding_pairs, provider_id, agents_md_hash, lease,
             )
         )
 
@@ -258,7 +263,7 @@ class RunManager:
             workspace, catalog,
             ExecutionContext(
                 user_id=user_id, agent_id=agent_id, session_id=out_session_id,
-                run_id=run_id, workspace=workspace, task_manager=self._task_manager,
+                run_id=run_id, workspace=workspace, task_manager=self._task_manager, sandbox_handle=handle,
             ),
         )
         registered = False
@@ -284,12 +289,13 @@ class RunManager:
                     )
                     seqs = [None] * len(prefix) + initial_seqs
             # 退出 DB session 后零 await 点内注册并拉起 task;若 commit/close 期间被取消则尚未拉起 task,走 except 清理
-            self._register_and_launch(
+            state = self._register_and_launch(
                 run_id=run.id, session_id=out_session_id, user_id=user_id, agent_id=agent_id,
                 prompt=content, messages=messages, seqs=seqs, registry=registry, latest=latest,
-                agents_md_workspace=agents_md_workspace,
+                agents_md_workspace=handle.workspace if handle else None,
                 agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
             )
+            state.workspace_lease = lease.pop_all()  # 登记前取消或失败由外层自动归还
             registered = True
         except BaseException:
             if not registered:
@@ -304,12 +310,12 @@ class RunManager:
         """后台任务完成/失败后按 session_id 串行唤醒 Agent;忙或无未投递完成/失败任务直接空返。"""
         lock = self._retain_start_lock(session_id)
         try:
-            async with lock:
-                return await self._start_wakeup_run_locked(session_id)
+            async with lock, AsyncExitStack() as lease:
+                return await self._start_wakeup_run_locked(session_id, lease)
         finally:
             self._release_start_lock(session_id, lock)
 
-    async def _start_wakeup_run_locked(self, session_id: str) -> str | None:
+    async def _start_wakeup_run_locked(self, session_id: str, lease: AsyncExitStack) -> str | None:
         if self._shutting_down or session_id in self._active_by_session:
             return None
         async with self._factory() as s:
@@ -335,10 +341,10 @@ class RunManager:
             else:
                 binding_pairs, provider_id = [], None
 
-        workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote = (
+        workspace, catalog, agents_md_text, handle, agents_md_base, agents_md_remote = (
             await self._prepare_workspace(
                 sess_obj.mode, sess_obj.workspace_dir, session_id, sess_obj.user_id, sess_obj.agent_id,
-                binding_pairs, provider_id, agents_md_hash,
+                binding_pairs, provider_id, agents_md_hash, lease,
             )
         )
         sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
@@ -361,7 +367,7 @@ class RunManager:
                     workspace, catalog,
                     ExecutionContext(
                         user_id=sess_obj.user_id, agent_id=sess_obj.agent_id, session_id=session_id,
-                        run_id=run_id, workspace=workspace, task_manager=self._task_manager,
+                        run_id=run_id, workspace=workspace, task_manager=self._task_manager, sandbox_handle=handle,
                     ),
                 )
                 run = await store.create_run(
@@ -371,12 +377,13 @@ class RunManager:
                 )
                 messages = prefix + history + [tr_msg]
                 seqs = [None] * len(prefix) + history_seqs + initial_seqs
-            self._register_and_launch(
+            state = self._register_and_launch(
                 run_id=run.id, session_id=session_id, user_id=sess_obj.user_id, agent_id=sess_obj.agent_id,
                 prompt="", messages=messages, seqs=seqs, registry=registry, latest=latest,
-                agents_md_workspace=agents_md_workspace,
+                agents_md_workspace=handle.workspace if handle else None,
                 agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
             )
+            state.workspace_lease = lease.pop_all()
             registered = True
         except BaseException:
             if not registered:
@@ -440,6 +447,10 @@ class RunManager:
         except asyncio.CancelledError:
             pass
 
+    def _require_local_mode(self) -> None:
+        if not self._local_enabled:
+            raise RunBadRequest("当前部署已禁用 Local 模式。请新建沙箱会话，或联系管理员启用本地目录。")
+
     async def _prepare_workspace(
         self,
         effective_mode: str,
@@ -450,11 +461,13 @@ class RunManager:
         binding_pairs: list,
         provider_id: str | None,
         agents_md_hash: str,
+        lease: AsyncExitStack,
     ):
-        agents_md_workspace = None
+        handle = None
         agents_md_base = ""
         agents_md_remote = ""
         if effective_mode == "local":
+            self._require_local_mode()  # 续聊和后台唤醒以 DB 中的模式为准
             if not effective_dir or not os.path.isabs(effective_dir) or not os.path.isdir(effective_dir):
                 raise RunSetupFailed(f"local workspace directory does not exist: {effective_dir}")
             try:
@@ -468,8 +481,11 @@ class RunManager:
             except Exception as e:
                 raise RunSetupFailed(f"local workspace setup failed: {e}") from e
         else:
+            if self._sandbox_manager is None:
+                raise RunSetupFailed("已禁用本地执行，请联系管理员配置 OpenSandbox 后重试。")
             try:
                 handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
+                await lease.enter_async_context(handle.lease())
                 workspace = handle.workspace
                 async with self._factory() as s:
                     await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
@@ -488,12 +504,14 @@ class RunManager:
                 async with self._factory() as s:
                     refreshed = await agent_store.get_agent(s, agent_id)
                 agents_md_remote = refreshed.agents_md_hash if refreshed else agents_md_hash
-                agents_md_workspace = workspace
             except RunSetupFailed:
                 raise
+            except SandboxUnavailable as e:
+                raise RunSetupFailed(str(e)) from e
             except Exception as e:
-                raise RunSetupFailed(f"sandbox setup failed: {e}") from e
-        return workspace, catalog, agents_md_text, agents_md_workspace, agents_md_base, agents_md_remote
+                logger.exception("sandbox setup failed for session %s", out_session_id)
+                raise RunSetupFailed("沙箱工作区准备失败，请重试；若仍失败，请联系管理员检查沙箱和存储配置。") from e
+        return workspace, catalog, agents_md_text, handle, agents_md_base, agents_md_remote
 
     async def _history_view(self, s, session_id: str):
         """拼历史视图:最新检查点之后的已落库消息按 run 分组修补。
@@ -742,6 +760,8 @@ class RunManager:
                     await store.interrupt_instance_runs(s, self._instance_id, error="server shutdown")
             except Exception:
                 logger.exception("failed to sweep own running runs on shutdown for %s", self._instance_id)
+        if isinstance(self._sandbox_manager, SandboxManager):
+            await self._sandbox_manager.close()
 
     async def _execute(self, state: RunState, messages: list, seqs: list) -> None:
         """后台 task 主体:消费 agent_loop(消息经回调逐条落库),编号入缓冲;终局只翻状态再广播。"""
@@ -831,6 +851,8 @@ class RunManager:
             self._runs.pop(state.run_id, None)
             if self._active_by_session.get(state.session_id) == state.run_id:
                 self._active_by_session.pop(state.session_id, None)
+            if state.workspace_lease is not None:
+                await state.workspace_lease.aclose()
         if self._task_manager is not None and not state.suppress_idle_wakeup:
             asyncio.create_task(self._task_manager.on_session_idle(state.session_id))
 

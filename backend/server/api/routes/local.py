@@ -2,10 +2,10 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from server.api.deps import get_current_user
+from server.api.deps import get_current_user, require_local_mode
 from server.local.directories import list_directories
 
-router = APIRouter(prefix="/api/v1/local", dependencies=[Depends(get_current_user)])
+router = APIRouter(prefix="/api/v1/local", dependencies=[Depends(get_current_user), Depends(require_local_mode)])
 
 
 @router.get("/directories")
