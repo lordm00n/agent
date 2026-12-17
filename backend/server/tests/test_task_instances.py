@@ -7,12 +7,14 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from server.agent import tasks
 from server.api.app import create_app
 from server.api.deps import get_current_user
 from server.db import sessions
 from server.db import tasks as store
+from server.liveness import alive_key
 from server.tests.task_redis import TaskRedis
 
 
@@ -214,9 +216,9 @@ async def test_subscription_disconnect_and_recovery(pair):
         response = asyncio.create_task(client.get("/api/v1/sessions/s/events"))
         while "session:events:s" not in redis.channels:
             await asyncio.sleep(0.001)
-        task_id, job = await _adopt(a, asyncio.Event().wait())
-        while "task:cancel:a" not in redis.channels:
-            await asyncio.sleep(0.001)
+        async with b.session_events("s") as probe:
+            task_id, job = await _adopt(a, asyncio.Event().wait())
+            assert (await anext(probe))["type"] == "task_started"
         for channel in ("session:events:s", "task:cancel:a"):
             for queue in redis.channels[channel]:
                 queue.put_nowait(ConnectionError("disconnected"))
@@ -238,8 +240,8 @@ async def test_cancel_races_natural_completion(pair, monkeypatch):
 
     async def delayed_cancel(channel, data):
         if channel == "task:cancel:a":
-            invalid = [[task_id, "other", "s"], [task_id, "u", "other"]]
-            assert await publish(channel, json.dumps(invalid)) == 1
+            invalid = [[task_id, "other", "s", False], [task_id, "u", "other", False]]
+            assert await publish(channel, json.dumps({"tasks": invalid, "deleting": False})) == 1
             await asyncio.sleep(0)
             assert not job.cancelling()
             gate.set()
@@ -252,7 +254,7 @@ async def test_cancel_races_natural_completion(pair, monkeypatch):
     wakeup.assert_awaited_once_with("s")
 
 
-# 接管刚提交 running、尚未注册句柄时主 run 被取消,仍要停止工具并收尾,不能永久卡住删除。
+# 接管刚提交 running、尚未挂 watcher 时主 run 被取消,仍要停止工具并收尾,不能永久卡住删除。
 async def test_cancel_during_adopt_after_commit(pair, session_factory, monkeypatch):
     a, b, _, _ = pair
     committed, release = asyncio.Event(), asyncio.Event()
@@ -279,4 +281,177 @@ async def test_cancel_during_adopt_after_commit(pair, session_factory, monkeypat
     job.cancel()  # dispatcher 的接管失败路径。
     await b.cancel_session_tasks("s")
     async with session_factory() as s:
-        assert job.cancelled() and not await store.list_running_session_tasks(s, "s")
+        assert job.cancelled() and not await store.count_running_by_session(s, ["s"])
+
+
+# 本机接管尚未提交时开始删除,不能因工具已退出就提前放行、让 running 行晚于会话删除才提交。
+async def test_delete_waits_for_local_adoption_to_commit(pair, session_factory, monkeypatch):
+    _, b, _, _ = pair
+    creating, release = asyncio.Event(), asyncio.Event()
+    create = store.create_task
+
+    async def paused_create(*args, **kwargs):
+        creating.set()
+        await release.wait()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(store, "create_task", paused_create)
+    adopting = asyncio.create_task(_adopt(b, asyncio.Event().wait()))
+    await asyncio.wait_for(creating.wait(), 1)
+    draining = asyncio.create_task(b.cancel_session_tasks("s"))
+    try:
+        done, _ = await asyncio.wait({draining}, timeout=0.15)
+        assert not done
+    finally:
+        release.set()
+        _, job = await adopting
+        await draining
+    async with session_factory() as s:
+        assert job.cancelled() and not await store.count_running_by_session(s, ["s"])
+
+
+# 心跳恢复后即使 Reaper 已写 interrupted,本机和远端工具都必须实际停完才允许删除。
+async def test_delete_reaped_live_tasks_needs_owner_confirmation(pair, session_factory, monkeypatch):
+    a, b, _, client = pair
+    hold = asyncio.Event()
+
+    async def cleanup():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await hold.wait()
+
+    remote_id, remote = await _adopt(a, cleanup())
+    local_id, local = await _adopt(b, asyncio.Event().wait())
+    async with session_factory() as s:
+        await store.interrupt_tasks_by_ids(s, [remote_id, local_id])
+    monkeypatch.setattr(tasks, "_CANCEL_TIMEOUT", 0.35)
+    try:
+        response = await client.delete("/api/v1/sessions/s")
+        assert response.status_code == 503
+        assert remote.cancelling() and not remote.done() and local.cancelled()
+        async with session_factory() as s:
+            assert await sessions.get_owned_session(s, "u", "s")
+            assert (await store.get_task(s, remote_id)).status == "interrupted"
+    finally:
+        hold.set()
+    assert (await client.delete("/api/v1/sessions/s")).status_code == 204
+    assert remote.cancelled()
+
+
+# 已回收实例仍活着但丢失订阅时不得认定已停止;确认不再存活的历史属主不阻塞删除。
+async def test_reaped_and_unreachable_owner(pair, session_factory, monkeypatch):
+    _, _, redis, client = pair
+    async with session_factory() as s:
+        row = await store.create_task(
+            s, session_id="s", user_id="u", agent_id="a", origin_run_id="r",
+            tool_call_id="call", tool_name="bash", args={}, owner_instance_id="recovered",
+        )
+        await store.interrupt_tasks_by_ids(s, [row.id])
+    monkeypatch.setattr(tasks, "_CANCEL_TIMEOUT", 0.2)
+    await redis.set(alive_key("recovered"), "1")
+    assert (await client.delete("/api/v1/sessions/s")).status_code == 503
+    await redis.delete(alive_key("recovered"))
+    assert (await client.delete("/api/v1/sessions/s")).status_code == 204
+
+
+# 接管 commit 后读取失败必须停止原工具、补偿 running 行,同时向调用方报告原错误。
+async def test_adopt_refresh_failure_after_commit(pair, session_factory, monkeypatch):
+    a, _, _, _ = pair
+    create = store.create_task
+
+    async def fail_after_commit(*args, **kwargs):
+        await create(*args, **kwargs)
+        raise OperationalError("refresh", None, ConnectionError())
+
+    monkeypatch.setattr(store, "create_task", fail_after_commit)
+    stopped = asyncio.Event()
+
+    async def work():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    with pytest.raises(OperationalError):
+        await _adopt(a, work())
+    await a.wait_all_idle()
+    async with session_factory() as s:
+        assert stopped.is_set()
+        assert not await store.count_running_by_session(s, ["s"])
+
+
+# 终局写入短暂失败时保留收尾状态自动重试,不能让已停止的任务永远显示 running。
+async def test_finish_write_retries_without_restarting_work(pair, monkeypatch):
+    a, b, _, _ = pair
+    task_id, job = await _adopt(a, asyncio.Event().wait())
+    finish = store.finish_task
+    attempts = 0
+
+    async def fail_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError("finish", None, ConnectionError())
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(store, "finish_task", fail_once)
+    monkeypatch.setattr(tasks, "_CANCEL_TIMEOUT", 1)
+    assert (await b.cancel_task("u", task_id)).status == "cancelled"
+    assert attempts == 2 and job.cancelling() == 1
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+# 工具已结束但 CAS 尚未提交:手动取消不能阻止自然完成的唤醒,删除则必须抑制。
+async def test_cancel_during_finish_preserves_only_normal_wakeup(pair, monkeypatch, deleting):
+    a, b, _, _ = pair
+    wakeup = AsyncMock(return_value=None)
+    a.bind_wakeup(wakeup)
+    finishing, release = asyncio.Event(), asyncio.Event()
+    finish = store.finish_task
+    requested = asyncio.Event()
+    stop = tasks.BackgroundTaskHandle.stop
+
+    def observed_stop(handle, **kwargs):
+        stop(handle, **kwargs)
+        requested.set()
+
+    async def paused_finish(*args, **kwargs):
+        finishing.set()
+        await release.wait()
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(store, "finish_task", paused_finish)
+    monkeypatch.setattr(tasks.BackgroundTaskHandle, "stop", observed_stop)
+    task_id, _ = await _adopt(a, asyncio.sleep(0, result="done"))
+    await asyncio.wait_for(finishing.wait(), 1)
+    operation = asyncio.create_task(b.cancel_session_tasks("s") if deleting else b.cancel_task("u", task_id))
+    try:
+        await asyncio.wait_for(requested.wait(), 1)
+        assert not operation.done()
+    finally:
+        release.set()
+    result = await operation
+    if deleting:
+        wakeup.assert_not_awaited()
+    else:
+        assert result.status == "completed"
+        wakeup.assert_awaited_once_with("s")
+
+
+# 工具吞掉 CancelledError 并返回清理结果,仍须发 cancelled 事件,不得留下可唤醒的 completed 行。
+async def test_cancel_swallowed_by_tool_is_still_cancelled(pair):
+    a, b, _, _ = pair
+
+    async def work():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "cleaned up"
+
+    async with asyncio.timeout(2), b.session_events("s") as events:
+        task_id, _ = await _adopt(a, work())
+        assert (await anext(events))["type"] == "task_started"
+        row = await b.cancel_task("u", task_id)
+        assert row.status == "cancelled" and row.result is None
+        assert (await anext(events))["type"] == "task_cancelled"

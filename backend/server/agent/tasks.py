@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from server.db import tasks as task_store
 from server.db.models import BackgroundTask
+from server.liveness import alive_key
 
 logger = logging.getLogger(__name__)
 _CANCEL_TIMEOUT = 5.0
@@ -31,7 +32,7 @@ async def _cancel_deadline():
     try:
         async with asyncio.timeout(_CANCEL_TIMEOUT):
             yield
-    except (TimeoutError, OSError, RedisError, SQLAlchemyError) as exc:
+    except (OSError, RedisError, SQLAlchemyError) as exc:
         logger.warning("could not confirm background task cancellation", exc_info=True)
         raise TaskUnavailable("暂时无法确认后台任务已停止，请稍后重试") from exc
 
@@ -45,6 +46,12 @@ class BackgroundTaskHandle:
     watcher_task: asyncio.Task | None = None
     cancel_requested: bool = False
     suppress_wakeup: bool = False
+
+    def stop(self, *, deleting: bool) -> None:
+        # 手动取消晚于自然完成时保留唤醒;删会话则连等待写库的任务也不能唤醒。
+        self.suppress_wakeup |= deleting
+        if not self.cancel_requested:
+            self.cancel_requested = self.coro_task.cancel()
 
 
 def serialize_task(row: BackgroundTask) -> dict:
@@ -98,7 +105,7 @@ class BackgroundTaskManager:
         tool_name: str,
         args: dict,
     ) -> str:
-        """接管超时未完的工具协程:落库 running → 注册 _live → 挂 watcher → 推 task_started。"""
+        """接管超时未完的工具协程:登记句柄 → 落库 running → 挂 watcher 顺序推送事件。"""
         task_id = BackgroundTask.new_id()
         handle = BackgroundTaskHandle(
             task_id=task_id,
@@ -106,6 +113,10 @@ class BackgroundTaskManager:
             user_id=user_id,
             coro_task=coro_task,
         )
+        # 先登记再提交,不能让远端在 commit 与 refresh 之间误以为本机没有活任务。
+        self._live[task_id] = handle
+        if self._redis is not None and self._instance_id and self._cancel_listener is None:
+            self._cancel_listener = asyncio.create_task(self._listen_for_cancels())
         try:
             async with self._db_lock, self._factory() as s:
                 row = await task_store.create_task(
@@ -114,15 +125,12 @@ class BackgroundTaskManager:
                     args=args, owner_instance_id=self._instance_id,
                 )
                 task_payload = serialize_task(row)
-        except asyncio.CancelledError:
-            # commit 可能已成功。先停止工具再用同一个 watcher 做 CAS,未插入则不产生终局。
-            handle.suppress_wakeup = handle.cancel_requested = True
-            coro_task.cancel()
-            await self._watch(handle, None)
+        except (asyncio.CancelledError, Exception):
+            # commit 可能已成功。停止工具,由独立 watcher 重试补偿,不让调用方等待 DB 恢复。
+            handle.stop(deleting=True)
+            handle.watcher_task = asyncio.create_task(self._watch(handle, None))
+            await asyncio.gather(coro_task, return_exceptions=True)
             raise
-        self._live[task_id] = handle
-        if self._redis is not None and self._instance_id and self._cancel_listener is None:
-            self._cancel_listener = asyncio.create_task(self._listen_for_cancels())
         handle.watcher_task = asyncio.create_task(self._watch(handle, task_payload))
         return task_id
 
@@ -139,23 +147,15 @@ class BackgroundTaskManager:
                 value = await handle.coro_task
                 result_json = json.dumps(value, ensure_ascii=False)
             except asyncio.CancelledError:
-                if handle.cancel_requested:
-                    status = "cancelled"
-                    error = "cancelled by user"
-                else:
-                    status = "interrupted"
-                    error = "server shutdown"
+                status = "interrupted"
+                error = "server shutdown"
             except Exception as e:
                 status = "failed"
                 error = str(e)
-
-            async with self._db_lock:
-                async with self._factory() as s:
-                    row = await task_store.finish_task(
-                        s, handle.task_id, status=status, result=result_json, error=error
-                    )
-                    if row is not None:
-                        task_payload = serialize_task(row)
+            # 工具可能捕获取消后返回清理结果。已接受取消就不能再产生可唤醒的 completed/failed。
+            if handle.cancel_requested:
+                status, result_json, error = "cancelled", None, "cancelled by user"
+            task_payload = await self._finish(handle.task_id, status, result_json, error)
         finally:
             self._live.pop(handle.task_id, None)
 
@@ -169,6 +169,24 @@ class BackgroundTaskManager:
         await self._emit(handle.session_id, {"type": "task_finished", "task": task_payload})
         if not handle.suppress_wakeup:
             await self._try_wakeup(handle.session_id)
+
+    async def _finish(self, task_id: str, status: str, result: str | None, error: str | None) -> dict | None:
+        """工具只执行一次。写库断线时保留结果并退避重试,不占用其他任务的写锁。"""
+        delay = 0
+        while True:
+            try:
+                async with self._db_lock, self._factory() as s:
+                    row = await task_store.finish_task(s, task_id, status=status, result=result, error=error)
+                    if row is None and delay:
+                        # 上一次可能已 commit,只是读取结果失败。Reaper 抢先写入的终局不广播。
+                        row = await task_store.get_task(s, task_id)
+                    return serialize_task(row) if row is not None and row.status == status else None
+            except (OSError, SQLAlchemyError):
+                logger.warning("failed to persist background task %s; retrying", task_id, exc_info=True)
+                if self._shutting_down:
+                    return None
+                delay = min(2 * delay, 2) if delay else 0.1
+                await asyncio.sleep(delay)
 
     async def _try_wakeup(self, session_id: str) -> str | None:
         if self._shutting_down or self._wakeup_fn is None:
@@ -194,47 +212,71 @@ class BackgroundTaskManager:
                     row = await task_store.get_owned_task(s, user_id, task_id)
                 if row is None:
                     raise TaskNotFound("background task not found")
-                if row.status != "running":
+                if row.status not in ("running", "interrupted"):
                     return row
-                await self._request_cancel([row])
+                if not await self._stop_pending([row], deleting=False):
+                    return row
+                await asyncio.sleep(0.1)
 
     async def cancel_session_tasks(self, session_id: str) -> None:
         """RunManager 持会话锁并已停 run;每轮重查以覆盖正在接管的任务。"""
         async with _cancel_deadline():
             while True:
+                for handle in self._live.values():
+                    if handle.session_id == session_id:
+                        handle.stop(deleting=True)
                 async with self._factory() as s:
-                    rows = await task_store.list_running_session_tasks(s, session_id)
-                if not rows:
+                    rows = await task_store.list_session_tasks_to_stop(s, session_id)
+                pending = await self._stop_pending(rows, deleting=True)
+                # 工具已退出也可能还在提交接管事务。不能先删会话、再落下一条孤立的 running。
+                if not pending and not any(h.session_id == session_id for h in self._live.values()):
                     return
-                await self._request_cancel(rows)
+                await asyncio.sleep(0.1)
 
-    async def _request_cancel(self, rows: list[BackgroundTask]) -> None:
+    def _stop_local(self, task_id: str, user_id: str, session_id: str, *, deleting: bool) -> bool:
+        handle = self._live.get(task_id)
+        if handle is None:
+            return True
+        if (handle.user_id, handle.session_id) != (user_id, session_id):
+            return False
+        handle.stop(deleting=deleting)
+        return handle.coro_task.done()
+
+    async def _stop_pending(self, rows: list[BackgroundTask], *, deleting: bool) -> bool:
+        """running 等 DB 终局;已被回收但属主恢复在线的任务还要等本人确认工具退出。"""
+        pending = False
         by_owner: dict[str, list] = {}
         for row in rows:
-            by_owner.setdefault(row.owner_instance_id, []).append([row.id, row.user_id, row.session_id])
-        self._cancel_local(by_owner.pop(self._instance_id, []))
-        for owner, targets in by_owner.items():
-            if owner and self._redis is not None:
-                await self._redis.publish(f"task:cancel:{owner}", json.dumps(targets))
-        # Pub/Sub 可能丢包或先于属主注册句柄。重发是幂等的,超时交给调用方重试。
-        await asyncio.sleep(0.1)
+            pending |= row.status == "running"
+            owner = row.owner_instance_id
+            if owner == self._instance_id:
+                pending |= not self._stop_local(row.id, row.user_id, row.session_id, deleting=deleting)
+            elif owner:
+                by_owner.setdefault(owner, []).append([row.id, row.user_id, row.session_id, row.status == "interrupted"])
 
-    def _cancel_local(self, targets: list) -> None:
-        for task_id, user_id, session_id in targets:
-            handle = self._live.get(task_id)
-            if handle is None or handle.user_id != user_id or handle.session_id != session_id:
-                continue
-            handle.suppress_wakeup = True
-            if not handle.cancel_requested and not handle.coro_task.done():
-                handle.cancel_requested = True
-                handle.coro_task.cancel()
+        # Pub/Sub 可能丢包或先于属主建立订阅。重发是幂等的,超时交给调用方重试。
+        for owner, targets in by_owner.items():
+            if self._redis is None:
+                raise TaskUnavailable("暂时无法联系后台任务所在的服务，请稍后重试")
+            command = json.dumps({"deleting": deleting, "tasks": targets})
+            receivers = await self._redis.publish(f"task:cancel:{owner}", command)
+            checks = [f"task:stopped:{owner}:{tid}" for tid, _, _, confirm in targets if confirm]
+            if checks:
+                alive, *acks = await self._redis.mget([alive_key(owner), *checks])
+                if receivers or alive is not None:
+                    pending |= None in acks
+        return pending
 
     async def _listen_for_cancels(self) -> None:
         while not self._shutting_down:
             try:
                 async with self._subscription(f"task:cancel:{self._instance_id}") as messages:
-                    async for targets in messages:
-                        self._cancel_local(targets)
+                    async for command in messages:
+                        for tid, uid, sid, confirm in command["tasks"]:
+                            stopped = self._stop_local(tid, uid, sid, deleting=command["deleting"])
+                            if confirm and stopped:
+                                async with asyncio.timeout(_REDIS_TIMEOUT):
+                                    await self._redis.set(f"task:stopped:{self._instance_id}:{tid}", "1", ex=15)
             except Exception:
                 logger.warning("background task cancel subscription lost; retrying", exc_info=True)
                 await asyncio.sleep(0.5)
