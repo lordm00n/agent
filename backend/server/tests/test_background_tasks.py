@@ -714,6 +714,8 @@ async def test_session_events_sse_and_auth(session_factory, tmp_path):
     gate1.set()
     await asyncio.wait_for(collector, timeout=3.0)
     await stream.aclose()
+    # 此用例未启动 lifespan;唤醒事件不代表 run 已结束,销毁临时库前先停掉它。
+    await app.state.run_manager.shutdown()
 
     types = [e["type"] for e in received]
     assert types.count("task_started") == 2

@@ -15,7 +15,8 @@ from server.agent.events import CancelledEvent, DoneEvent, ErrorEvent, TextDelta
 from server.api.app import create_app
 from server.api.deps import get_current_user
 from server.api.routes.sessions import _sse_stream
-from server.db import agents, sessions, tasks
+from server.db import agents, messages, sessions, tasks
+from server.llm.openai_client import Finish, TextDelta
 from server.tests.test_api_sessions import GatedLLM, _parse_sse, _run_asgi_post, _settings
 from server.tests.test_runner import GatedSandboxManager
 
@@ -145,16 +146,26 @@ async def test_lost_command_retry_delete_suppresses_wakeup(nodes, session_factor
         assert await sessions.list_runs(s, sid) == []
 
 
-# reaper 已抢先写入 interrupted 时,属主收尾不能把完成或取消作为最终事件发布
-async def test_terminal_cas_loser_publishes_actual_status(nodes, session_factory):
+@pytest.mark.parametrize("delete", [False, True])
+# 回收后旧属主恢复时不能再发增量、写消息或伪造 done;部分流的合成终局有稳定游标
+async def test_reaped_owner_stops_publishing(nodes, session_factory, delete):
     a, b, agent_id, _ = nodes
-    _, rid = await a.state.run_manager.start_run("u", agent_id, None, "q")
+    sid, rid = await a.state.run_manager.start_run("u", agent_id, None, "q")
     state = a.state.run_manager._runs[rid]
+    stream = b.state.run_manager.subscribe(rid)
+    assert await asyncio.wait_for(anext(stream), 2) == (1, TextDeltaEvent("a"))
     async with session_factory() as s:
         await sessions.interrupt_runs_by_ids(s, [rid])
+    assert await _collect(stream) == [(2, ErrorEvent("instance lost"))]
+    if delete:
+        await b.state.run_manager.delete_session("u", sid)
     a.state.llm.gate.set()
     await asyncio.wait_for(state.task, 2)
-    assert (await _collect(b.state.run_manager.subscribe(rid)))[-1] == (3, ErrorEvent("instance lost"))
+    async with session_factory() as s:
+        assert len(await messages.list_session_messages(s, sid)) == (0 if delete else 1)
+    assert await a.state.redis.xlen(f"run:events:{rid}") == 1
+    if not delete:
+        assert await _collect(b.state.run_manager.subscribe(rid, 2)) == []
 
 
 async def _idle_session(factory, agent_id):
@@ -260,10 +271,150 @@ async def test_redis_outage_is_recoverable(nodes, session_factory, monkeypatch):
         ):
             assert response.status_code == 503 and "重试" in response.json()["detail"]
         error, = _parse_sse((await client.get(f"runs/{rid}/events")).text)
-    assert "重试" in error["message"]
+    assert error["type"] == "stream_error" and "seq" not in error and "重试" in error["message"]
     async with session_factory() as s:
         assert (await sessions.get_run(s, rid)).status == "running"
     a.state.llm.gate.set()
     await asyncio.wait_for(state.task, 2)
     terminal, = _parse_sse((await client.get(f"runs/{rid}/events?after_seq=2")).text)
     assert terminal == {"type": "done", "seq": 3, "status": "completed"}
+
+
+@pytest.mark.parametrize("delete", [False, True])
+# A 准备后验租刚通过就失锁,B 已续聊或删除;A 写事务仍须重新校验,不产生双 running 或孤儿
+async def test_lease_lost_after_prepare_check(nodes, session_factory, monkeypatch, delete):
+    a, b, agent_id, _ = nodes
+    owner, other = a.state.run_manager, b.state.run_manager
+    sid = await _idle_session(session_factory, agent_id)
+    check = owner._check_lease
+    replaced = False
+
+    async def lose_after_check(lease):
+        nonlocal replaced
+        await check(lease)
+        if not replaced:
+            replaced = True
+            await b.state.redis.delete(f"lock:session:{sid}")
+            if delete:
+                await other.delete_session("u", sid)
+            else:
+                await other.start_run("u", agent_id, sid, "winner")
+
+    monkeypatch.setattr(owner, "_check_lease", lose_after_check)
+    with pytest.raises((runner.RunConflict, runner.RunNotFound, runner.RunSetupFailed)):
+        await owner.start_run("u", agent_id, sid, "stale")
+    async with session_factory() as s:
+        running = [r.prompt for r in await sessions.list_runs(s, sid) if r.status == "running"]
+        assert running == ([] if delete else ["winner"])
+
+
+# 最后一个 token 发出后才回收:不能依赖下次发帧才发现,写消息事务自身也必须核验属主
+async def test_message_fenced_after_last_delta(nodes, session_factory, monkeypatch):
+    a, b, agent_id, _ = nodes
+
+    async def stream(*args):
+        yield TextDelta("partial")
+        await a.state.llm.gate.wait()
+        yield Finish("stop")
+
+    monkeypatch.setattr(a.state.llm, "stream", stream)
+    sid, rid = await a.state.run_manager.start_run("u", agent_id, None, "q")
+    state = a.state.run_manager._runs[rid]
+    sub = b.state.run_manager.subscribe(rid)
+    await asyncio.wait_for(anext(sub), 2)
+    await sub.aclose()
+    async with session_factory() as s:
+        await sessions.interrupt_runs_by_ids(s, [rid])
+    a.state.llm.gate.set()
+    await asyncio.wait_for(state.task, 2)
+    async with session_factory() as s:
+        assert [m.role for m in await messages.list_session_messages(s, sid)] == ["user"]
+
+
+# 首帧事务中收到取消时应等写入释放行锁,不能打断游标清理或让取消终局越过首帧
+async def test_cancel_during_first_event_transaction(nodes, monkeypatch):
+    a, b, agent_id, _ = nodes
+    owner = a.state.run_manager
+    entered, release = asyncio.Event(), asyncio.Event()
+    check = owner._require_owner
+
+    async def pause(s, state):
+        await check(s, state)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(owner, "_require_owner", pause)
+    _, rid = await owner.start_run("u", agent_id, None, "q")
+    await asyncio.wait_for(entered.wait(), 2)
+    cancel = asyncio.create_task(owner.cancel("u", rid))
+    await asyncio.sleep(0)
+    release.set()
+    assert await asyncio.wait_for(cancel, 2) == "cancelled"
+    assert await _collect(b.state.run_manager.subscribe(rid)) == [(1, TextDeltaEvent("a")), (2, CancelledEvent())]
+
+
+# 终局 CAS 暂时不可用:取消先超时提示重试,恢复后同一收尾任务应能成功,不永久锁死会话
+async def test_cancel_retries_failed_terminal_commit(nodes, session_factory, monkeypatch):
+    a, _, agent_id, client = nodes
+    sid, rid = await a.state.run_manager.start_run("u", agent_id, None, "q")
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_CANCEL_TIMEOUT", 0.2)
+        patch.setattr(sessions, "finish_run", AsyncMock(side_effect=RuntimeError("DB unavailable")))
+        assert (await client.post(f"runs/{rid}/cancel")).status_code == 503
+        assert rid in a.state.run_manager._runs
+    response = await asyncio.wait_for(client.post(f"runs/{rid}/cancel"), 2)
+    assert response.json()["status"] == "cancelled"
+    async with session_factory() as s:
+        assert not await sessions.has_running_run(s, sid)
+
+
+# 草稿断连先停本机协程,重取锁瞬断可补偿删除;若会话已有新一轮则不能误删
+async def test_discard_draft_retries_without_deleting_followup(nodes, session_factory, monkeypatch):
+    a, b, agent_id, _ = nodes
+    owner = a.state.run_manager
+    sid, rid = await owner.start_run("u", agent_id, None, "q")
+    state = owner._runs[rid]
+    original = a.state.redis.set
+
+    async def fail_lock(*args, **kwargs):
+        assert state.task.done()
+        monkeypatch.setattr(a.state.redis, "set", original)
+        raise RedisUnavailable("temporary")
+
+    monkeypatch.setattr(a.state.redis, "set", fail_lock)
+    await asyncio.wait_for(owner.discard_start("u", sid, rid, draft=True), 3)
+    async with session_factory() as s:
+        assert await sessions.get_owned_session(s, "u", sid) is None
+    sid, rid = await owner.start_run("u", agent_id, None, "q")
+    await owner.cancel("u", rid)
+    _, next_id = await b.state.run_manager.start_run("u", agent_id, sid, "next")
+    await owner.discard_start("u", sid, rid, draft=True)
+    async with session_factory() as s:
+        assert (await sessions.get_run(s, next_id)).status == "running"
+
+
+# commit 后、注册前停机:shutdown 必须等在途启动补偿,不再注册执行协程
+async def test_shutdown_during_registration(nodes, session_factory, monkeypatch):
+    a, _, agent_id, _ = nodes
+    owner = a.state.run_manager
+    created, release = asyncio.Event(), asyncio.Event()
+    create = sessions.create_session_and_run
+
+    async def pause(*args, **kwargs):
+        pair = await create(*args, **kwargs)
+        created.set()
+        await release.wait()
+        return pair
+
+    monkeypatch.setattr(sessions, "create_session_and_run", pause)
+    start = asyncio.create_task(owner.start_run("u", agent_id, None, "q"))
+    await asyncio.wait_for(created.wait(), 2)
+    stop = asyncio.create_task(owner.shutdown())
+    await asyncio.sleep(0.05)
+    waiting = not stop.done()
+    release.set()
+    result, _ = await asyncio.wait_for(asyncio.gather(start, stop, return_exceptions=True), 3)
+    assert waiting and isinstance(result, runner.RunSetupFailed)
+    assert not owner._runs
+    async with session_factory() as s:
+        assert not await sessions.list_sessions(s, "u")

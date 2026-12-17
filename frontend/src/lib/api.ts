@@ -37,20 +37,22 @@ export async function fetchAgent(id: string): Promise<Agent> {
   return res.json()
 }
 
+type SseFrame = SseEvent | SessionSseEvent | { type: 'stream_error'; message: string; retryable: boolean }
+
 /** 单帧 → 事件;data: 前缀剥离,坏帧/注释行(心跳)返回 null(容错不中断流)。 */
-export function parseSseFrame(frame: string): SseEvent | null {
+export function parseSseFrame(frame: string): SseFrame | null {
   const line = frame.split('\n').find((l) => l.startsWith('data: '))
   if (!line) return null
   try {
-    return JSON.parse(line.slice('data: '.length)) as SseEvent
+    return JSON.parse(line.slice('data: '.length)) as SseFrame
   } catch {
     return null
   }
 }
 
 /** 消费一块字节流文本:完整帧解析为事件,半帧留缓冲。 */
-export function consumeSseChunk(buffer: string): { events: SseEvent[]; rest: string } {
-  const events: SseEvent[] = []
+export function consumeSseChunk(buffer: string): { events: SseFrame[]; rest: string } {
+  const events: SseFrame[] = []
   let rest = buffer
   for (;;) {
     const idx = rest.indexOf('\n\n')
@@ -79,7 +81,10 @@ async function readSse<T>(res: Response, onEvent: (event: T) => void): Promise<v
     buffer += decoder.decode(value, { stream: true })
     const { events, rest } = consumeSseChunk(buffer)
     buffer = rest
-    for (const event of events) onEvent(event as unknown as T)
+    for (const event of events) {
+      if (event.type === 'stream_error') throw new Error(event.message)
+      onEvent(event as T)
+    }
   }
 }
 

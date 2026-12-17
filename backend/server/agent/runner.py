@@ -76,6 +76,10 @@ class RunSetupFailed(Exception):
     """工作区准备或跨实例协调失败,路由转 503。"""
 
 
+class _RunRevoked(asyncio.CancelledError):
+    """reaper 或删除已收回执行权;穿过 agent_loop 的异常围栏,不再尝试翻库。"""
+
+
 def derive_title(prompt: str) -> str:
     """标题:折叠空白后按 Unicode 码点截前 10 字(Python str 切片即码点,emoji 不劈半)。"""
     return re.sub(r"\s+", " ", prompt).strip()[:10]
@@ -95,6 +99,7 @@ class RunState:
     task: asyncio.Task | None = None
     finish_task: asyncio.Task | None = None  # 独立终局收尾任务,避免重复 cancel 打断落库与广播
     cancel_task: asyncio.Task | None = None
+    writing: bool = False
     shutdown_requested: bool = False  # 优雅停机取消时置 True,终局记 interrupted 而非 cancelled
     finished: bool = False
     final_status: str | None = None
@@ -119,6 +124,7 @@ class RunManager:
         self._instance_id = instance_id
         self._redis = redis_client
         self._cancel_listener: asyncio.Task | None = None
+        self._starting: set[asyncio.Future] = set()
         self._shutting_down = False
         self._hooks = hooks if hooks is not None else HookRegistry()
         self._task_manager = task_manager
@@ -186,6 +192,26 @@ class RunManager:
         if lease is not None:
             await lease.reacquire()
 
+    @asynccontextmanager
+    async def _start_guard(self, session_id: str):
+        if self._shutting_down:
+            raise RunSetupFailed("server is shutting down")
+        done = asyncio.get_running_loop().create_future()
+        self._starting.add(done)
+        try:
+            async with self._session_lock(session_id) as lease:
+                yield lease
+        finally:
+            done.set_result(None)
+            self._starting.remove(done)
+
+    async def _lock_session_row(self, s, session_id: str, user_id: str, lease) -> None:
+        # Redis 租约覆盖长准备;真正写入前锁住同一会话行到 commit,防验租后暂停被另一实例接替。
+        sess = await s.get(ChatSession, session_id, with_for_update=True)
+        if sess is None or sess.id != session_id or sess.user_id != user_id:
+            raise RunNotFound("session not found")
+        await self._check_lease(lease)
+
     async def start_run(
         self,
         user_id: str,
@@ -204,7 +230,7 @@ class RunManager:
         out_session_id = session_id if session_id is not None else ChatSession.new_id()
         started = None
         try:
-            async with self._session_lock(out_session_id) as lease:
+            async with self._start_guard(out_session_id) as lease:
                 started = await self._start_run_locked(
                     user_id=user_id, agent_id=agent_id, session_id=session_id,
                     out_session_id=out_session_id, content=content,
@@ -218,15 +244,22 @@ class RunManager:
 
     async def discard_start(self, user_id: str, session_id: str, run_id: str, *, draft: bool) -> None:
         """响应头交付前客户端断连:新建会话清草稿,已有会话只停本轮。"""
-        try:
-            if draft:
-                await self.delete_session(user_id, session_id)
-            else:
-                await self.cancel(user_id, run_id)
-        except RunNotFound:
-            return  # 已被并发删除
-        except RunSetupFailed:
-            logger.exception("failed to clean up disconnected run %s", run_id)
+        state = self._runs.get(run_id)
+        if state and state.user_id == user_id:
+            # 此处一定是本机刚注册的 run,不能让 Redis 瞬断或客户端取消确认超时阻止真正的停机。
+            await asyncio.shield(self._request_cancel(state, draft))
+        if not draft:
+            return
+        for attempt in range(3):
+            try:
+                await self.delete_session(user_id, session_id, draft_run_id=run_id)
+                return
+            except (RunNotFound, RunConflict):
+                return  # 已删或有新一轮,不再属于本次草稿
+            except RunSetupFailed:
+                logger.warning("draft cleanup failed for %s (attempt %d)", run_id, attempt + 1, exc_info=True)
+                if attempt < 2:
+                    await asyncio.sleep(0.1 * 2**attempt)
 
     async def _start_run_locked(
         self,
@@ -319,6 +352,9 @@ class RunManager:
             initial_seqs: list[int] = []
             async with self._factory() as s:
                 if sess_obj is not None:
+                    await self._lock_session_row(s, out_session_id, user_id, lease)
+                    if await store.has_running_run(s, out_session_id):
+                        raise RunConflict("session already has a running run")
                     undelivered = await task_store.list_undelivered_terminal_tasks(s, out_session_id)
                     initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
                     run = await store.create_run(
@@ -355,7 +391,9 @@ class RunManager:
 
     async def start_wakeup_run(self, session_id: str) -> str | None:
         """后台任务完成/失败后按 session_id 串行唤醒 Agent;忙或无未投递完成/失败任务直接空返。"""
-        async with self._session_lock(session_id) as lease:
+        if self._shutting_down:
+            return None
+        async with self._start_guard(session_id) as lease:
             return await self._start_wakeup_run_locked(session_id, lease)
 
     async def _start_wakeup_run_locked(self, session_id: str, lease) -> str | None:
@@ -401,6 +439,7 @@ class RunManager:
         try:
             initial_seqs: list[int] = []
             async with self._factory() as s:
+                await self._lock_session_row(s, session_id, sess_obj.user_id, lease)
                 if session_id in self._active_by_session or await store.has_running_run(s, session_id):
                     return None
                 undelivered = await task_store.list_undelivered_terminal_tasks(s, session_id)
@@ -451,6 +490,8 @@ class RunManager:
         agents_md_remote: str,
     ) -> RunState:
         """同步注册 RunState 并拉起后台 _execute task(无 await,紧贴 commit 调用)。"""
+        if self._shutting_down:
+            raise RunSetupFailed("server is shutting down")
         state = RunState(
             run_id=run_id, session_id=session_id, user_id=user_id, registry=registry,
             agent_id=agent_id, prompt=prompt, messages=messages,
@@ -580,10 +621,34 @@ class RunManager:
             seqs = [None] + seqs
         return history, seqs, latest
 
+    async def _require_owner(self, s, state: RunState) -> None:
+        if self._redis is None:
+            return
+        # 共享行锁持有到消息提交或 XADD 完成;reaper 的 UPDATE 与本次写入只能有一个先发生。
+        run = await s.get(Run, state.run_id, with_for_update={"read": True})
+        if run is None or run.status != "running" or run.owner_instance_id != self._instance_id:
+            if run is not None and run.status != "running":
+                state.final_status = run.status
+            raise _RunRevoked()
+
+    @asynccontextmanager
+    async def _run_write(self, state: RunState):
+        # 中断数据库游标可能使终局 CAS 等待自身未释放的读锁。仅将取消推迟到当前写事务结束。
+        state.writing = True
+        try:
+            async with self._factory() as s:
+                if not state.finished:
+                    await self._require_owner(s, state)
+                yield s
+        finally:
+            state.writing = False
+        if not state.finished and (state.cancel_task is not None or state.shutdown_requested):
+            raise asyncio.CancelledError
+
     async def _persist_message(self, state: RunState, message: dict, usage_tokens=None) -> None:
         """loop 的 on_message 回调:逐条独立事务落库并回填 seq;失败包装成 persistence 错误上抛。"""
         try:
-            async with self._factory() as s:
+            async with self._run_write(state) as s:
                 row = await msg_store.append_message(
                     s, state.session_id, state.run_id, message, usage_tokens=usage_tokens
                 )
@@ -622,7 +687,7 @@ class RunManager:
                 msg_store.message_to_dict(r) for r in rows if state.boundary_seq < r.seq <= candidate
             ]
             summary = await self._generate_summary(state.summary, segment)
-            async with self._factory() as s:
+            async with self._run_write(state) as s:
                 row = await comp_store.append_compaction(
                     s, state.session_id, boundary_seq=candidate, summary=summary,
                     tokens_before=tokens, model=self._model,
@@ -668,8 +733,6 @@ class RunManager:
                 run = await store.get_run(s, run_id)
             if run is None:
                 raise RunNotFound("run not found")
-            if run.status == "running":
-                raise RunSetupFailed(_STREAM_UNAVAILABLE)
             yield after_seq + 1, self._synthetic(run)
             return
         cursor = after_seq  # 已读事件数;buffer 下标 = seq - 1
@@ -707,9 +770,10 @@ class RunManager:
                 tail = await self._redis.xrevrange(key, count=1)
                 if tail:
                     entry_id, fields = tail[0]
-                    if int(entry_id[:-2]) > cursor:
+                    last_seq = int(entry_id[:-2])
+                    if last_seq > cursor:
                         continue
-                    if isinstance(decode_event(next(iter(fields.values()))), (DoneEvent, CancelledEvent, ErrorEvent)):
+                    if last_seq < cursor or isinstance(decode_event(next(iter(fields.values()))), (DoneEvent, CancelledEvent, ErrorEvent)):
                         return
                 yield cursor + 1, self._synthetic(run)
                 return
@@ -745,7 +809,7 @@ class RunManager:
     def _request_cancel(self, state: RunState, suppress_idle_wakeup: bool) -> asyncio.Task:
         state.suppress_idle_wakeup |= suppress_idle_wakeup
         if state.cancel_task is None:
-            if state.task is not None and state.finish_task is None:
+            if state.task is not None and state.finish_task is None and not state.writing:
                 state.task.cancel()
             # 不阻塞其他 run 的指令;请求端断连也必须完成收尾。
             state.cancel_task = asyncio.create_task(self._wait_for_cancel(state))
@@ -796,14 +860,17 @@ class RunManager:
             logger.warning("run cancellation unconfirmed for %s", run_id, exc_info=True)
             raise RunSetupFailed(_CANCEL_UNCONFIRMED) from exc
 
-    async def delete_session(self, user_id: str, session_id: str) -> None:
+    async def delete_session(self, user_id: str, session_id: str, *, draft_run_id: str | None = None) -> None:
         """按 session_id 串行删除会话:与 start_run / start_wakeup_run 互斥,先停活跃 run 与后台任务再删库。"""
         async with self._session_lock(session_id) as lease:
             async with self._factory() as s:
                 sess = await store.get_owned_session(s, user_id, session_id)
                 if sess is None or sess.id != session_id:
                     raise RunNotFound("session not found")
-                running_ids = [r.id for r in await store.list_runs(s, session_id) if r.status == "running"]
+                runs = await store.list_runs(s, session_id)
+                if draft_run_id and [r.id for r in runs] != [draft_run_id]:
+                    return
+                running_ids = [r.id for r in runs if r.status == "running"]
             active_id = self._active_by_session.get(session_id)
             if active_id is not None and active_id not in running_ids:
                 running_ids.append(active_id)
@@ -811,13 +878,19 @@ class RunManager:
                 await self.cancel_and_wait(user_id=user_id, run_id=run_id, suppress_idle_wakeup=True)
             if self._task_manager is not None:
                 await self._task_manager.cancel_session_tasks(session_id)
-            await self._check_lease(lease)
             async with self._factory() as s:
+                await self._lock_session_row(s, session_id, user_id, lease)
+                if await store.has_running_run(s, session_id):
+                    raise RunConflict("会话有新的生成任务，请刷新后重试。")
                 await store.delete_session(s, user_id, session_id)
 
     async def shutdown(self, timeout: float = 10.0) -> None:
         """优雅停机:拒接新 run → 取消本机活跃 run 并等收尾(AGENTS.md 回写/落库/广播) → DB 兜底清本实例残留。"""
         self._shutting_down = True
+        if self._starting:
+            _, pending = await asyncio.wait(self._starting.copy(), timeout=timeout)
+            if pending:
+                logger.warning("timed out waiting for %d in-flight run starts", len(pending))
         if self._cancel_listener is not None:
             self._cancel_listener.cancel()
             await asyncio.gather(self._cancel_listener, return_exceptions=True)
@@ -826,7 +899,7 @@ class RunManager:
         for state in states:
             state.suppress_idle_wakeup = True
             state.shutdown_requested = True
-            if state.task is not None and not state.task.done():
+            if state.task is not None and not state.task.done() and not state.writing:
                 state.task.cancel()
         tasks = [s.task for s in states if s.task is not None]
         if tasks:
@@ -884,6 +957,10 @@ class RunManager:
                         await self._finish_and_publish(state, "failed", event, error=event.message)
                         return
                     await self._publish(state, event)
+        except _RunRevoked:
+            # 终局由 DB 的胜方决定,缺帧由订阅方按 Stream 尾号补,旧属主不得再发一帧。
+            state.finished = True
+            self._unregister(state)
         except asyncio.CancelledError:
             # CancelledError 是 BaseException,不会被 loop 的 except Exception 吞掉;
             # 终局走独立 shielded finish_task,即使外部再次 cancel 也不会打断落库与广播。
@@ -901,12 +978,13 @@ class RunManager:
     async def _publish(self, state: RunState, event: AgentEvent) -> None:
         if self._redis is not None:
             key = f"run:events:{state.run_id}"
-            state.event_seq += 1
             try:
-                async with self._redis.pipeline(transaction=True) as pipe:
+                async with self._run_write(state), self._redis.pipeline(transaction=True) as pipe:
+                    state.event_seq += 1
                     pipe.xadd(key, {"event": encode_event(event)}, id=f"{state.event_seq}-0")
                     pipe.expire(key, _EVENT_TTL_SECONDS)
-                    await pipe.execute()
+                    async with asyncio.timeout(3):
+                        await pipe.execute()
             except (RedisError, OSError) as exc:
                 logger.warning("run stream publish failed for %s", state.run_id, exc_info=True)
                 if not state.finished:  # 终局已在 DB,读端会补发
@@ -924,6 +1002,27 @@ class RunManager:
             )
         await asyncio.shield(state.finish_task)
 
+    async def _commit_terminal(self, state: RunState, status: str, error):
+        # 心跳健康时 reaper 不会接管。短暂写库失败必须保留唯一收尾任务和句柄,直到确认终局。
+        delay = 0.1
+        while True:
+            try:
+                async with self._factory() as s:
+                    if await store.finish_run(s, state.run_id, status, error=error):
+                        return True, None
+                    return False, await store.get_run(s, state.run_id)
+            except Exception:
+                if self._shutting_down:
+                    raise  # shutdown 还会按本实例清扫
+                logger.exception("retrying terminal commit for run %s", state.run_id)
+                await asyncio.sleep(delay)
+                delay = min(5, delay * 2)
+
+    def _unregister(self, state: RunState) -> None:
+        self._runs.pop(state.run_id, None)
+        if self._active_by_session.get(state.session_id) == state.run_id:
+            self._active_by_session.pop(state.session_id, None)
+
     async def _do_finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
         """终局执行体:回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
         published = False
@@ -938,14 +1037,13 @@ class RunManager:
                     )
                 except Exception:
                     logger.exception("agents_md sync_up failed for run %s", state.run_id)
-            async with self._factory() as s:
-                won = await store.finish_run(s, state.run_id, status, error=error)
-                if not won:
-                    run = await store.get_run(s, state.run_id)
-                    if run is not None:
-                        status = run.status
-                        event = self._synthetic(run)
-            if won:
+            won, run = await self._commit_terminal(state, status, error)
+            if not won:
+                if run is None:
+                    return  # 并发删除,没有本地终局可发布
+                status = run.status
+                event = self._synthetic(run)
+            else:
                 # 终局已落库、终局事件发布前同步登记;handler 只许毫秒级登记,失败不改终局
                 await self._hooks.emit(HookEvent.RUN_DONE, RunDoneContext(
                     user_id=state.user_id, agent_id=state.agent_id, session_id=state.session_id,
@@ -962,10 +1060,7 @@ class RunManager:
                 async with state.condition:
                     state.finished = True
                     state.condition.notify_all()
-            # 已连接的订阅者持有 state 引用仍能读完尾部;新订阅走 DB 合成终局
-            self._runs.pop(state.run_id, None)
-            if self._active_by_session.get(state.session_id) == state.run_id:
-                self._active_by_session.pop(state.session_id, None)
+            self._unregister(state)
         if self._task_manager is not None and not state.suppress_idle_wakeup:
             asyncio.create_task(self._task_manager.on_session_idle(state.session_id))
 
