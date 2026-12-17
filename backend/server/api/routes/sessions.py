@@ -32,6 +32,14 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(get_current_user)])
 _HEARTBEAT_SECS = 15
 
 
+def _sse_response(stream: AsyncIterator[str], headers: dict[str, str] | None = None) -> StreamingResponse:
+    return StreamingResponse(stream, media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-store, no-transform",
+        "X-Accel-Buffering": "no",
+        **(headers or {}),
+    })
+
+
 async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIterator[str]:
     """把 RunManager 订阅转成 SSE 文本;等待超时发注释心跳,防中间层断连。"""
     manager = request.app.state.run_manager
@@ -92,8 +100,7 @@ async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterato
 
 async def _wait_disconnect(request: Request) -> None:
     """挂起等待 ASGI http.disconnect 事件,供准备阶段感知客户端主动 abort。"""
-    if await request.is_disconnected():
-        return
+    # 请求体已读完,直接等断线;is_disconnected 的 CancelScope 可能吞掉快速返回时的 cancel。
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
@@ -174,9 +181,8 @@ async def start_run(
         raise HTTPException(status_code=409, detail=str(e)) from None
     except RunSetupFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from None
-    return StreamingResponse(
+    return _sse_response(
         _sse_stream(request, run_id, 0),
-        media_type="text/event-stream",
         headers={"X-Session-Id": session_id, "X-Run-Id": run_id},
     )
 
@@ -235,11 +241,11 @@ async def subscribe_session_events(
     session_id: str,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> StreamingResponse:
     if await store.get_owned_session(session, user.id, session_id) is None:
         raise HTTPException(status_code=404, detail="session not found")
-    return StreamingResponse(_session_sse_stream(request, session_id), media_type="text/event-stream")
+    return _sse_response(_session_sse_stream(request, session_id))
 
 
 @router.get("/runs/{run_id}/events")
@@ -248,11 +254,11 @@ async def subscribe_events(
     request: Request,
     after_seq: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> StreamingResponse:
     if await store.get_owned_run(session, user.id, run_id) is None:
         raise HTTPException(status_code=404, detail="run not found")
-    return StreamingResponse(_sse_stream(request, run_id, after_seq), media_type="text/event-stream")
+    return _sse_response(_sse_stream(request, run_id, after_seq))
 
 
 @router.post("/runs/{run_id}/cancel", response_model=RunStatusOut)

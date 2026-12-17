@@ -1,8 +1,11 @@
 """SQLAlchemy async 基础设施:Base、engine/session 工厂、启动建表。"""
 
 from sqlalchemy import inspect, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+
+from server.settings import mysql_pool_options
 
 
 class Base(DeclarativeBase):
@@ -10,8 +13,14 @@ class Base(DeclarativeBase):
 
 
 def make_engine(database_url: str) -> AsyncEngine:
-    """从连接串建 async engine。"""
-    return create_async_engine(database_url)
+    """MySQL 复用有界连接池;SQLite 保留方言默认池(内存库使用 StaticPool)。"""
+    options = mysql_pool_options() if make_url(database_url).get_backend_name() == "mysql" else {}
+    return create_async_engine(database_url, **options)
+
+
+async def ping_database(session_factory: async_sessionmaker) -> None:
+    async with session_factory() as session:
+        await session.execute(text("SELECT 1"))
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker:

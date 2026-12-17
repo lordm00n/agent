@@ -1,6 +1,7 @@
 """App factory:装配路由与依赖,不含业务逻辑。"""
 
-from contextlib import asynccontextmanager
+import logging
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from redis.asyncio import from_url as redis_from_url
@@ -9,13 +10,25 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
 from server.agent.tasks import BackgroundTaskManager
-from server.api.routes import agents, auth, local, sessions, skills, tasks
+from server.api.routes import agents, auth, health, local, sessions, skills, tasks
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
+from server.deadline import bounded
 from server.liveness import InstanceLiveness, generate_instance_id
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
 from server.storage.s3 import S3ObjectStorage
+
+logger = logging.getLogger(__name__)
+MANAGER_SHUTDOWN_SECONDS = 12  # manager 内部默认等 10 秒,另给 DB 兜底收尾时间
+
+
+async def _shutdown_step(name, close, seconds=2) -> None:
+    try:
+        await bounded(close(), seconds)
+    except Exception as exc:
+        logger.error("shutdown failed: %s (%s)", name, type(exc).__name__)
+        raise
 
 
 def _default_storage(settings: Settings):
@@ -56,23 +69,32 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(app_inst: FastAPI):
-        await app_inst.state.liveness.start()
-        try:
-            yield
-        finally:
-            await app_inst.state.liveness.stop_reaper()
-            await app_inst.state.run_manager.shutdown()
-            await app_inst.state.task_manager.shutdown()
-            await app_inst.state.liveness.stop()
-            if owns_redis:
-                await shared_redis.aclose()
+        state = app_inst.state
+        # 逆序清理:先停巡检,两类工作收尾后再撤心跳、关连接。启动或某步清理失败也继续。
+        async with AsyncExitStack() as stack:
             if owned_engine is not None:
-                await owned_engine.dispose()
+                stack.push_async_callback(_shutdown_step, "engine", owned_engine.dispose)
+            if owns_redis:
+                stack.push_async_callback(_shutdown_step, "redis", shared_redis.aclose)
+            if llm is None:
+                stack.push_async_callback(_shutdown_step, "llm", state.llm.aclose)
+            if storage is None and state.storage is not None:
+                stack.push_async_callback(_shutdown_step, "storage", state.storage.aclose)
+            stack.push_async_callback(_shutdown_step, "heartbeat", state.liveness.stop)
+            stack.push_async_callback(_shutdown_step, "task_manager", state.task_manager.shutdown, MANAGER_SHUTDOWN_SECONDS)
+            stack.push_async_callback(_shutdown_step, "run_manager", state.run_manager.shutdown, MANAGER_SHUTDOWN_SECONDS)
+            stack.push_async_callback(_shutdown_step, "reaper", state.liveness.stop_reaper)
+            try:
+                await bounded(state.liveness.start(), 5)
+                yield
+            finally:
+                state.stopping = True
 
     app = FastAPI(title="agent", lifespan=_lifespan)
+    app.state.stopping = False
     app.state.instance_id = resolved_instance_id
     app.state.redis = shared_redis
-    app.state.llm = llm or OpenAIClient(settings)
+    app.state.llm = llm if llm is not None else OpenAIClient(settings)
     app.state.registry = registry
     app.state.session_factory = session_factory
     app.state.storage = storage if storage is not None else _default_storage(settings)
@@ -104,6 +126,7 @@ def create_app(
     )
     app.state.sessions = sessions_store or RedisSessionStore(shared_redis)
     app.state.workspace_root = settings.workspace_root
+    app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(agents.router)
     app.include_router(sessions.router)
