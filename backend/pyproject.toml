@@ -37,6 +37,7 @@ testpaths = ["server/tests"]
 [dependency-groups]
 dev = [
     "aiosqlite>=0.22.1",
+    "fakeredis[lua]>=2.41.0",
     "httpx>=0.28.1",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",

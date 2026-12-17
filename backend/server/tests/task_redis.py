@@ -1,25 +1,18 @@
 """每个用例独立的 Redis 替身:订阅确认、广播、断线和连接释放。"""
 
 import asyncio
+from contextlib import AbstractAsyncContextManager
+
+from fakeredis import FakeAsyncRedis
 
 
-class TaskRedis:
+class TaskRedis(FakeAsyncRedis):
+    """仅替换需要精确注入断线的 Pub/Sub;心跳、锁和事件流使用共享的 Redis 模拟实现。"""
+
     def __init__(self):
+        super().__init__()
         self.channels = {}
-        self.kv = {}
         self.offline = False
-
-    async def set(self, key, value, ex=None, nx=False):
-        if nx and key in self.kv:
-            return False
-        self.kv[key] = value
-        return True
-
-    async def mget(self, keys):
-        return [self.kv.get(key) for key in keys]
-
-    async def delete(self, key):
-        return int(self.kv.pop(key, None) is not None)
 
     def pubsub(self):
         return _Subscription(self)
@@ -33,7 +26,7 @@ class TaskRedis:
         return len(queues)
 
 
-class _Subscription:
+class _Subscription(AbstractAsyncContextManager):
     def __init__(self, redis):
         self.redis = redis
         self.queue = asyncio.Queue()
@@ -51,6 +44,13 @@ class _Subscription:
         if isinstance(msg, Exception):
             raise msg
         return msg
+
+    async def listen(self):
+        while self.channel:
+            yield await self.get_message()
+
+    async def __aexit__(self, *args):
+        await self.aclose()
 
     async def aclose(self):
         if self.channel:
