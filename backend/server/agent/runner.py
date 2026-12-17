@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 
 from server.agent import compaction as comp
@@ -36,7 +36,7 @@ from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import skills as skill_store
 from server.db import tasks as task_store
-from server.db.models import ChatSession, Run
+from server.db.models import ChatSession, Run, SandboxBinding
 from server.llm.openai_client import Finish, TextDelta
 from server.local.workspace import LocalWorkspace
 from server.sandbox.manager import SandboxManager, SandboxUnavailable, local_sandbox_manager
@@ -108,6 +108,7 @@ class RunManager:
         self._llm = llm
         self._instance_id = instance_id
         self._shutting_down = False
+        self._starting: set[asyncio.Task] = set()
         self._hooks = hooks if hooks is not None else HookRegistry()
         self._task_manager = task_manager
         if task_manager is not None:
@@ -152,6 +153,22 @@ class RunManager:
         if self._start_locks.get(session_id) is lock:
             del self._start_locks[session_id]
 
+    @asynccontextmanager
+    async def _start_lease(self, *, wakeup: bool = False):
+        # 尚未登记到 _runs 的启动也必须纳入停机收尾,尤其是 watcher 发起的唤醒。
+        task = asyncio.current_task()
+        self._starting.add(task)
+        try:
+            async with AsyncExitStack() as lease:
+                yield lease
+        except asyncio.CancelledError:
+            if not self._shutting_down:
+                raise
+            if not wakeup:
+                raise RunSetupFailed("服务正在重启，请稍后重试。") from None
+        finally:
+            self._starting.discard(task)
+
     async def start_run(
         self,
         user_id: str,
@@ -170,7 +187,7 @@ class RunManager:
         out_session_id = session_id if session_id is not None else ChatSession.new_id()
         lock = self._retain_start_lock(out_session_id)
         try:
-            async with lock, AsyncExitStack() as lease:
+            async with lock, self._start_lease() as lease:
                 return await self._start_run_locked(
                     user_id=user_id, agent_id=agent_id, session_id=session_id,
                     out_session_id=out_session_id, content=content,
@@ -233,15 +250,14 @@ class RunManager:
                 bindings = await skill_store.list_agent_skills(s, agent_id)
                 binding_pairs = [(skill, version) for _b, skill, version in bindings]
                 existing_binding = await sandbox_store.get_binding(s, out_session_id)
-                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
             else:
-                binding_pairs, provider_id = [], None
+                binding_pairs, existing_binding = [], None
 
         # 2) 按 session mode 分流准备工作区:任一步失败在建正式记录前收敛
         workspace, catalog, agents_md_text, handle, agents_md_base, agents_md_remote = (
             await self._prepare_workspace(
                 effective_mode, effective_dir, out_session_id, user_id, agent_id,
-                binding_pairs, provider_id, agents_md_hash, lease,
+                binding_pairs, existing_binding, agents_md_hash, lease,
             )
         )
 
@@ -266,6 +282,8 @@ class RunManager:
                 run_id=run_id, workspace=workspace, task_manager=self._task_manager, sandbox_handle=handle,
             ),
         )
+        if self._shutting_down:
+            raise RunSetupFailed("服务正在重启，请稍后重试。")
         registered = False
         try:
             initial_seqs: list[int] = []
@@ -310,7 +328,7 @@ class RunManager:
         """后台任务完成/失败后按 session_id 串行唤醒 Agent;忙或无未投递完成/失败任务直接空返。"""
         lock = self._retain_start_lock(session_id)
         try:
-            async with lock, AsyncExitStack() as lease:
+            async with lock, self._start_lease(wakeup=True) as lease:
                 return await self._start_wakeup_run_locked(session_id, lease)
         finally:
             self._release_start_lock(session_id, lock)
@@ -337,14 +355,13 @@ class RunManager:
                 bindings = await skill_store.list_agent_skills(s, sess_obj.agent_id)
                 binding_pairs = [(skill, version) for _b, skill, version in bindings]
                 existing_binding = await sandbox_store.get_binding(s, session_id)
-                provider_id = existing_binding.provider_sandbox_id if existing_binding else None
             else:
-                binding_pairs, provider_id = [], None
+                binding_pairs, existing_binding = [], None
 
         workspace, catalog, agents_md_text, handle, agents_md_base, agents_md_remote = (
             await self._prepare_workspace(
                 sess_obj.mode, sess_obj.workspace_dir, session_id, sess_obj.user_id, sess_obj.agent_id,
-                binding_pairs, provider_id, agents_md_hash, lease,
+                binding_pairs, existing_binding, agents_md_hash, lease,
             )
         )
         sections = [x for x in (agents_md_text, render_skills_section(catalog)) if x]
@@ -357,7 +374,7 @@ class RunManager:
         try:
             initial_seqs: list[int] = []
             async with self._factory() as s:
-                if session_id in self._active_by_session or await store.has_running_run(s, session_id):
+                if self._shutting_down or session_id in self._active_by_session or await store.has_running_run(s, session_id):
                     return None
                 undelivered = await task_store.list_undelivered_terminal_tasks(s, session_id)
                 if not any(t.status in ("completed", "failed") for t in undelivered):
@@ -408,6 +425,8 @@ class RunManager:
         agents_md_remote: str,
     ) -> RunState:
         """同步注册 RunState 并拉起后台 _execute task(无 await,紧贴 commit 调用)。"""
+        if self._shutting_down:
+            raise RunSetupFailed("服务正在重启，请稍后重试。")
         state = RunState(
             run_id=run_id, session_id=session_id, user_id=user_id, registry=registry,
             agent_id=agent_id, prompt=prompt, messages=messages,
@@ -459,7 +478,7 @@ class RunManager:
         user_id: str,
         agent_id: str,
         binding_pairs: list,
-        provider_id: str | None,
+        binding: SandboxBinding | None,
         agents_md_hash: str,
         lease: AsyncExitStack,
     ):
@@ -484,11 +503,20 @@ class RunManager:
             if self._sandbox_manager is None:
                 raise RunSetupFailed("已禁用本地执行，请联系管理员配置 OpenSandbox 后重试。")
             try:
-                handle = await self._sandbox_manager.ensure(out_session_id, user_id, agent_id, provider_id)
+                manager = self._sandbox_manager
+                if binding and isinstance(manager, SandboxManager) and not manager.matches_mount(binding):
+                    # connect 无法改变旧实例的挂载;缓存和 DB 的旧 id 都不能再复用。
+                    logger.warning("sandbox mount changed for session %s, recreating", out_session_id)
+                    await manager.release(out_session_id)
+                    binding = None
+                provider_id = binding.provider_sandbox_id if binding else None
+                handle = await manager.ensure(out_session_id, user_id, agent_id, provider_id)
                 await lease.enter_async_context(handle.lease())
                 workspace = handle.workspace
                 async with self._factory() as s:
-                    await sandbox_store.upsert_binding(s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
+                    await sandbox_store.upsert_binding(
+                        s, out_session_id, user_id, agent_id, handle.provider_sandbox_id, handle.host_path, workspace.root,
+                    )
                 if binding_pairs and self._storage is None:
                     raise RunSetupFailed("object storage is not configured for skill sync")
                 if self._storage is not None:
@@ -719,6 +747,13 @@ class RunManager:
     async def shutdown(self, timeout: float = 10.0) -> None:
         """优雅停机:拒接新 run → 取消本机活跃 run 并等收尾(AGENTS.md 回写/落库/广播) → DB 兜底清本实例残留。"""
         self._shutting_down = True
+        starting = self._starting - {asyncio.current_task()}
+        for task in starting:
+            task.cancel()
+        if starting:
+            _, pending = await asyncio.wait(starting, timeout=timeout)
+            if pending:
+                logger.warning("timed out waiting for %d run starts on shutdown", len(pending))
         states = list(self._runs.values())
         for state in states:
             state.suppress_idle_wakeup = True

@@ -87,6 +87,18 @@ class SandboxManager:
         root = getattr(self._settings, "sandbox_host_root", "/tmp/opensandbox")
         return os.path.join(root, "sessions", session_id)
 
+    def matches_mount(self, binding) -> bool:
+        if not self._settings or not self._settings.open_sandbox_domain:
+            return True  # 单机模拟不重连远端
+        return (
+            Path(binding.host_path) == Path(self.host_path_for(binding.session_id))
+            and Path(binding.workspace_path) == Path(self._settings.sandbox_workspace_root)
+        )
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise SandboxUnavailable("沙箱服务正在关闭，请稍后重试。")
+
     def _prepare_mount(self, host_path: str) -> None:
         path = Path(host_path)
         root = path.parent.parent
@@ -115,8 +127,7 @@ class SandboxManager:
     async def ensure(self, session_id: str, user_id: str = "", agent_id: str = "", provider_sandbox_id: str | None = None) -> SandboxHandle:
         """返回后立即进入 handle.lease() 再 await;同会话串行,不同会话不互等 SDK。"""
         async with self._locks.setdefault(session_id, asyncio.Lock()):
-            if self._closed:
-                raise SandboxUnavailable("沙箱服务正在关闭，请稍后重试。")
+            self._require_open()
             cutoff = monotonic() - self._idle_seconds
             for sid, cached in list(self._handles.items()):
                 if not cached.users and cached.idle_since <= cutoff and self._handles.get(sid) is cached:
@@ -139,6 +150,7 @@ class SandboxManager:
                     await handle.retire()
                     handle = None
             if handle is None:
+                self._require_open()  # 准备挂载或关闭旧连接期间可能已停机
                 metadata = {"agent.session_id": session_id, "agent.user_id": user_id, "agent.agent_id": agent_id}
                 factory = self._factory or self._ensure_opensandbox
                 handle = await factory(session_id, host_path, provider_sandbox_id, metadata)
@@ -149,8 +161,7 @@ class SandboxManager:
                 if victim is None:
                     victim = next(iter(self._handles))
                 await self._handles.pop(victim).retire()
-            if self._closed:
-                raise SandboxUnavailable("沙箱服务正在关闭，请稍后重试。")
+            self._require_open()
             handle.idle_since = monotonic()
             self._handles[session_id] = handle
             return handle
@@ -185,6 +196,7 @@ class SandboxManager:
                         await _close_client(sandbox)
                         sandbox = None
         if sandbox is None:
+            self._require_open()  # 重连失败时不要在停机后新建远端实例
             try:
                 sandbox = await Sandbox.create(
                     self._settings.sandbox_image,

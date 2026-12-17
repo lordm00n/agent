@@ -2,18 +2,19 @@
 
 import asyncio
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from opensandbox import Sandbox
 
-from server.agent.runner import RunManager
+from server.agent.runner import RunManager, RunSetupFailed
 from server.agent.tasks import BackgroundTaskManager
-from server.db import agents
+from server.db import agents, sandboxes, sessions, tasks
 from server.llm.openai_client import Finish
-from server.sandbox.manager import SandboxHandle, SandboxManager
+from server.sandbox.manager import SandboxHandle, SandboxManager, SandboxUnavailable
 from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
 from server.settings import load_settings
+from server.skills.loader import scan_workspace_catalog
 from server.tools.dispatcher import Tool
 
 
@@ -24,7 +25,8 @@ def _manager(tmp_path, capacity=1):
         client.is_healthy.return_value = True
         return SandboxHandle(sid, provider_id or f"remote-{sid}", path, workspace, client)
 
-    settings = replace(load_settings(), sandbox_host_root=str(tmp_path), sandbox_handle_cache_size=capacity)
+    settings = replace(load_settings(), open_sandbox_domain="sandbox.example", sandbox_host_root=str(tmp_path),
+                       sandbox_handle_cache_size=capacity)
     return SandboxManager(settings, sandbox_factory=factory)
 
 
@@ -179,3 +181,111 @@ async def test_cancel_before_registration_releases_lease(session_factory, tmp_pa
             await start
     handle.sandbox.close.assert_awaited_once()
     assert not rm._runs
+
+
+async def _pending_session(session_factory):
+    async with session_factory() as s:
+        agent = await agents.create_agent(s, "bot")
+        sess, run = await sessions.create_session_and_run(
+            s, user_id="u", agent_id=agent.id, title="old", prompt="q", initial_messages=[],
+        )
+        await sessions.finish_run(s, run.id, "completed")
+        task = await tasks.create_task(
+            s, session_id=sess.id, user_id="u", agent_id=agent.id, origin_run_id=run.id,
+            tool_call_id="c", tool_name="bash", args={},
+        )
+        await tasks.finish_task(s, task.id, status="completed", result="{}")
+    return sess
+
+
+@pytest.mark.parametrize("wakeup", [False, True])
+@pytest.mark.parametrize("source_changed", [False, True])
+# 挂载源或目标改变后,续聊和后台唤醒都必须新建挂载,不能重连或复用仍健康的旧客户端。
+async def test_mount_migration_forces_new_provider(session_factory, tmp_path, wakeup, source_changed, monkeypatch):
+    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", "/workspace/")
+    sess = await _pending_session(session_factory)
+    manager = _manager(tmp_path)
+    host = f"/previous/sessions/{sess.id}" if source_changed else manager.host_path_for(sess.id)
+    async with session_factory() as s:
+        await sandboxes.upsert_binding(
+            s, sess.id, "u", sess.agent_id, "old", host, "/workspace" if source_changed else "/previous",
+        )
+    if wakeup:
+        previous = await manager.ensure(sess.id, provider_sandbox_id="old")
+
+    class LLM:
+        async def stream(self, messages, tools):
+            yield Finish(reason="stop")
+
+    rm = RunManager(session_factory, LLM(), sandbox_manager=manager)
+    if wakeup:
+        rid = await rm.start_wakeup_run(sess.id)
+    else:
+        _, rid = await rm.start_run("u", sess.agent_id, sess.id, "continue")
+    await rm._runs[rid].task
+    async with session_factory() as s:
+        binding = await sandboxes.get_binding(s, sess.id)
+        assert binding.provider_sandbox_id == f"remote-{sess.id}"
+        assert binding.host_path == manager.host_path_for(sess.id)
+        assert manager.matches_mount(binding)
+    if wakeup:
+        previous.sandbox.close.assert_awaited_once()
+        previous.sandbox.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("wakeup", [False, True])
+# 工作区扫描与停机重叠时,取消在途启动并归还借用,不调用模型、不消费待投递回执。
+async def test_shutdown_aborts_workspace_preparation(session_factory, tmp_path, monkeypatch, wakeup):
+    sess = await _pending_session(session_factory)
+    manager = _manager(tmp_path)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def scan(workspace):
+        entered.set()
+        await resume.wait()
+        return await scan_workspace_catalog(workspace)
+
+    monkeypatch.setattr("server.agent.runner.scan_workspace_catalog", scan)
+    tm = BackgroundTaskManager(session_factory)
+    llm = Mock()
+    rm = RunManager(session_factory, llm, sandbox_manager=manager, task_manager=tm)
+    start = asyncio.create_task(
+        rm.start_wakeup_run(sess.id) if wakeup else rm.start_run("u", sess.agent_id, sess.id, "continue")
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    handle = manager._handles[sess.id]
+    await rm.shutdown(timeout=1)
+    await tm.shutdown(timeout=1)
+    resume.set()
+    if wakeup:
+        assert await start is None
+    else:
+        with pytest.raises(RunSetupFailed):
+            await start
+    assert not rm._runs
+    handle.sandbox.close.assert_awaited_once()
+    llm.stream.assert_not_called()
+    async with session_factory() as s:
+        assert len(await sessions.list_runs(s, sess.id)) == 1
+        assert len(await tasks.list_undelivered_terminal_tasks(s, sess.id)) == 1
+
+
+@pytest.mark.parametrize("stage", ["mount", "reconnect"])
+# 准备挂载或重连失败时若管理器已关闭,不得再向服务端请求创建沙箱。
+async def test_close_blocks_late_remote_creation(tmp_path, monkeypatch, stage):
+    manager = SandboxManager(replace(load_settings(), open_sandbox_domain="sandbox.example", sandbox_host_root=str(tmp_path)))
+    create = AsyncMock(return_value=AsyncMock(id="new"))
+    monkeypatch.setattr(Sandbox, "create", create)
+
+    async def stop(*args, **kwargs):
+        await manager.close()
+        if stage == "reconnect":
+            raise OSError("offline")
+
+    if stage == "mount":
+        monkeypatch.setattr("server.sandbox.manager.asyncio.to_thread", stop)
+    else:
+        monkeypatch.setattr(Sandbox, "connect", stop)
+    with pytest.raises(SandboxUnavailable, match="关闭"):
+        await manager.ensure("s", provider_sandbox_id="old" if stage == "reconnect" else None)
+    create.assert_not_called()
