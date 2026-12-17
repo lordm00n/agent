@@ -202,7 +202,7 @@ class RunManager:
                 if sess_obj is None or sess_obj.agent_id != agent_id:
                     raise RunNotFound("session not found")
                 if session_id in self._active_by_session or await store.has_running_run(s, session_id):
-                    raise RunConflict("session already has a running run")
+                    raise RunConflict("Session already has a running run; wait for it to finish and retry.")
                 history, history_seqs, latest = await self._history_view(s, session_id)
                 effective_mode = sess_obj.mode
                 effective_dir = sess_obj.workspace_dir
@@ -291,6 +291,10 @@ class RunManager:
                 agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
             )
             registered = True
+        except store.SessionGone as exc:
+            raise RunNotFound(str(exc)) from exc
+        except store.SessionBusy as exc:
+            raise RunConflict(str(exc)) from exc
         except BaseException:
             if not registered:
                 await self._cleanup_unregistered_run(
@@ -378,6 +382,9 @@ class RunManager:
                 agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
             )
             registered = True
+        except (store.SessionGone, store.SessionBusy):
+            # 其他实例已删除或抢先启动;事务已回滚,未投递任务留待会话空闲时处理。
+            return None
         except BaseException:
             if not registered:
                 await self._cleanup_unregistered_run(run_id)

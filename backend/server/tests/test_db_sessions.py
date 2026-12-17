@@ -1,6 +1,12 @@
 """db/sessions.py store 测试:sessions/runs 两表、标题在 runner 测、此处只测存取契约。"""
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
+from sqlalchemy import event
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -51,6 +57,7 @@ async def test_create_session_and_run_multiple_initial_messages(session):
 # 同 session 后续 run 的 seq 递增;归属过滤:他人取不到 session/run
 async def test_run_seq_and_ownership(session):
     sess, run1 = await store.create_session_and_run(session, user_id="u1", agent_id="a1", title="t", prompt="q1", initial_messages=[{"role": "user", "content": "q1"}])
+    await store.finish_run(session, run1.id, "completed")
     run2 = await store.create_run(session, sess, prompt="q2", initial_messages=[{"role": "user", "content": "q2"}])
     assert (run1.seq, run2.seq) == (1, 2)
     assert await store.get_owned_session(session, "u2", sess.id) is None
@@ -58,6 +65,92 @@ async def test_run_seq_and_ownership(session):
     got_run, got_sess = await store.get_owned_run(session, "u1", run1.id)
     assert got_run.id == run1.id and got_sess.id == sess.id
     assert await store.get_owned_run(session, "u2", run1.id) is None
+
+
+# 用户请求与后台唤醒都预检为空闲时,只能一个建成 run,败者不写初始消息或回填序号
+async def test_concurrent_create_run_only_one_wins(session_factory):
+    async with session_factory() as s:
+        sess, first = await store.create_session_and_run(s, "u", "a", "t", "q", [{"role": "user", "content": "q"}])
+        await store.finish_run(s, first.id, "completed")
+
+    barrier = asyncio.Barrier(2)
+    seqs = {"user": [], "task_wakeup": []}
+
+    async def start(trigger):
+        async with session_factory() as s:
+            assert not await store.has_running_run(s, sess.id)
+            await asyncio.wait_for(barrier.wait(), 3)
+            await store.create_run(
+                s, sess, trigger, [{"role": "user", "content": trigger}], trigger=trigger, seqs_out=seqs[trigger],
+            )
+
+    results = await asyncio.gather(*(start(trigger) for trigger in seqs), return_exceptions=True)
+    assert results.count(None) == 1
+    assert sum(isinstance(r, store.SessionBusy) for r in results) == 1
+    async with session_factory() as s:
+        runs = await store.list_runs(s, sess.id)
+        assert [(r.seq, r.status) for r in runs] == [(1, "completed"), (2, "running")]
+        assert sorted(seqs.values()) == [[], [2]]
+        rows = await msg_store.list_session_messages(s, sess.id)
+        assert [(r.seq, r.content) for r in rows] == [(1, "q"), (2, runs[1].trigger)]
+
+
+# 另一连接删除会话后,持有旧对象的调用方不得再建 run 或追加孤儿消息
+async def test_deleted_session_rejects_stale_writers(session_factory):
+    async with session_factory() as stale, session_factory() as other:
+        sess, run = await store.create_session_and_run(stale, "u", "a", "t", "q", [])
+        sid, rid = sess.id, run.id
+        assert await store.delete_session(other, "u", sid)
+        with pytest.raises(store.SessionGone):
+            await store.create_run(stale, sess, "late", [])
+        assert not stale.in_transaction()
+        with pytest.raises(store.SessionGone):
+            await msg_store.append_message(stale, sid, rid, {"role": "assistant", "content": "late"})
+        assert await store.list_runs(other, sid) == []
+        assert await msg_store.list_session_messages(other, sid) == []
+
+
+# 模拟 MySQL 方言并在 SQLite 执行同一组语句:锁会话在先,旧快照下的状态与序号均为当前读
+async def test_mysql_session_writes_use_current_reads(session, monkeypatch):
+    sess, first = await store.create_session_and_run(session, "u", "a", "t", "q", [])
+    dialect = mysql.dialect()
+    monkeypatch.setattr(session, "get_bind", lambda: SimpleNamespace(dialect=dialect))
+    sql = []
+
+    @event.listens_for(session.sync_session, "do_orm_execute")
+    def capture(state):
+        sql.append(" ".join(str(state.statement.compile(dialect=dialect)).split()))
+
+    await store.finish_run(session, first.id, "completed")
+    assert next(i for i, q in enumerate(sql) if "FROM sessions" in q and "FOR UPDATE" in q) < next(
+        i for i, q in enumerate(sql) if q.startswith("UPDATE runs")
+    )
+    await store.has_running_run(session, sess.id)
+    sql.clear()
+    run = await store.create_run(session, sess, "q2", [{"role": "user", "content": "q2"}])
+    assert "FROM sessions" in sql[0]
+    assert any("runs.status" in q for q in sql)
+    assert any("runs.seq" in q for q in sql)
+    assert any("messages.seq" in q for q in sql)
+    assert all("FOR UPDATE" in q for q in sql if q.startswith("SELECT"))
+    sql.clear()
+    await msg_store.append_message(session, sess.id, run.id, {"role": "assistant", "content": "a"})
+    assert "FROM sessions" in sql[0] and "FOR UPDATE" in sql[0]
+    assert any("messages.seq" in q and "FOR UPDATE" in q for q in sql)
+
+
+@pytest.mark.parametrize(("code", "error"), [(1205, store.SessionBusy), (1213, store.SessionBusy), (2006, OperationalError)])
+# 锁等待超时和死锁回滚后可重试;失去数据库连接不能谎报为并发冲突
+async def test_create_run_only_translates_lock_errors(session, monkeypatch, code, error):
+    sess, _ = await store.create_session_and_run(session, "u", "a", "t", "q", [])
+
+    async def fail(*args, **kwargs):
+        raise OperationalError("lock", {}, Exception(code, "database error"))
+
+    monkeypatch.setattr(session, "scalar", fail)
+    with pytest.raises(error):
+        await store.create_run(session, sess, "q2", [])
+    assert not session.in_transaction()
 
 
 # 终局第一终局者胜:第二次 finish 返回 False 且不覆盖 status(finish_run 只翻状态,不再写消息)

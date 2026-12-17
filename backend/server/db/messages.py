@@ -4,13 +4,14 @@
 role 不变量在此校验,写错直接 ValueError —— DB 只存真实发生过的正式消息。
 """
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db.models import Message
+from server.db.session_lock import session_write
 
 
-def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens: int | None = None) -> Message:
+def _to_row(message: dict, session_id: str, run_id: str, usage_tokens: int | None = None) -> Message:
     role = message.get("role")
     content = message.get("content")
     tool_calls = message.get("tool_calls")
@@ -34,7 +35,7 @@ def _to_row(message: dict, session_id: str, run_id: str, seq: int, usage_tokens:
     if not ok:
         raise ValueError(f"invalid message shape for role {role!r}: {message!r}")
     return Message(
-        id=Message.new_id(), session_id=session_id, run_id=run_id, seq=seq,
+        id=Message.new_id(), session_id=session_id, run_id=run_id,
         role=role, subtype=subtype, content=content, tool_calls=tool_calls, tool_call_id=tool_call_id,
         usage_tokens=usage_tokens,
     )
@@ -55,19 +56,35 @@ def message_to_dict(row: Message) -> dict:
     return message
 
 
-async def stage_message(session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None) -> Message:
-    """在调用方事务内追加一行(只 flush 不 commit),供建 run 时与 run 行同事务落库。"""
-    max_seq = await session.scalar(select(func.max(Message.seq)).where(Message.session_id == session_id))
-    row = _to_row(message, session_id, run_id, (max_seq or 0) + 1, usage_tokens=usage_tokens)
-    session.add(row)
-    await session.flush()
-    return row
+async def _next_seq(session: AsyncSession, session_id: str) -> int:
+    # 调用方可能已有 REPEATABLE READ 快照,拿到会话锁后仍须当前读。
+    last = await session.scalar(
+        select(Message.seq).where(Message.session_id == session_id)
+        .order_by(Message.seq.desc()).limit(1).with_for_update()
+    )
+    return (last or 0) + 1
+
+
+async def stage_initial_messages(
+    session: AsyncSession, session_id: str, run_id: str, messages: list, *, new_session: bool = False,
+) -> list[int]:
+    """仅供已插入或已锁定会话的建 run 事务调用;整批只分配一次序号。"""
+    if not messages:
+        return []
+    start = 1 if new_session else await _next_seq(session, session_id)
+    rows = [_to_row(msg, session_id, run_id) for msg in messages]
+    for seq, row in enumerate(rows, start):
+        row.seq = seq
+    session.add_all(rows)
+    return [row.seq for row in rows]
 
 
 async def append_message(session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None) -> Message:
     """逐条落库:独立事务,commit 成功才返回 —— 返回即正式历史。"""
-    row = await stage_message(session, session_id, run_id, message, usage_tokens=usage_tokens)
-    await session.commit()
+    row = _to_row(message, session_id, run_id, usage_tokens)
+    async with session_write(session, session_id):
+        row.seq = await _next_seq(session, session_id)
+        session.add(row)
     return row
 
 

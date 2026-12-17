@@ -1,5 +1,7 @@
 """agents 表的存取层(store):唯一碰 SQL 的地方,模块级 async 函数,session 由调用方传入。"""
 
+import sqlite3
+
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,5 +84,17 @@ async def seed_default(session: AsyncSession) -> None:
     session.add(Agent(id=DEFAULT_AGENT_ID, name="Default", is_default=True))
     try:
         await session.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await session.rollback()
+        # MySQL 可能返回 PRIMARY 或 agents.PRIMARY;不能把其他唯一键或非空失败当作并发成功。
+        err = exc.orig
+        duplicate_id = (
+            getattr(err, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+            and str(err) == "UNIQUE constraint failed: agents.id"
+        ) or (
+            len(err.args) >= 2 and err.args[0] == 1062
+            and f"'{DEFAULT_AGENT_ID}'" in str(err.args[1])
+            and str(err.args[1]).endswith(("'PRIMARY'", "'agents.PRIMARY'"))
+        )
+        if not duplicate_id or await get_agent(session, DEFAULT_AGENT_ID) is None:
+            raise

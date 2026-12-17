@@ -104,16 +104,19 @@ async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str
     return list(result.scalars())
 
 
-async def stage_mark_delivered(session: AsyncSession, task_ids: list[str], wakeup_run_id: str) -> None:
-    """在调用方事务内标记已投递(只 flush 不 commit),与建 run 同事务提交。"""
-    if not task_ids:
-        return
-    await session.execute(
+async def stage_mark_delivered(session: AsyncSession, session_id: str, task_ids: list[str], wakeup_run_id: str) -> bool:
+    """只认仍未投递的终局任务;任一项已变化,由建 run 事务整体回滚。"""
+    result = await session.execute(
         update(BackgroundTask)
-        .where(BackgroundTask.id.in_(task_ids))
+        .where(
+            BackgroundTask.id.in_(task_ids),
+            BackgroundTask.session_id == session_id,
+            BackgroundTask.status != "running",
+            BackgroundTask.notice_delivered.is_(False),
+        )
         .values(notice_delivered=True, wakeup_run_id=wakeup_run_id)
     )
-    await session.flush()
+    return result.rowcount == len(task_ids)
 
 
 async def list_running_task_owners(session: AsyncSession) -> list[tuple[str, str]]:

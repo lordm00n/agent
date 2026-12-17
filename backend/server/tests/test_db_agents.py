@@ -1,11 +1,16 @@
 """db/agents.py store 测试:SQLite async 内存库直测持久化逻辑,不连 MySQL、不起 HTTP。"""
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from server.db import agents as store
 from server.db.base import init_db
+from server.db.models import Agent
 
 
 @pytest.fixture
@@ -88,3 +93,41 @@ async def test_seed_is_idempotent(session):
     all_agents = await store.list_agents(session)
     defaults = [a for a in all_agents if a.is_default]
     assert len(defaults) == 1
+
+
+# 两个实例都读到空库后同时插入默认主键,败者也正常返回且不覆盖赢家
+async def test_seed_concurrent_insert(session_factory, monkeypatch):
+    get_agent = store.get_agent
+    barrier = asyncio.Barrier(2)
+
+    async def read_together(session, agent_id):
+        agent = await get_agent(session, agent_id)
+        if agent is None:
+            await asyncio.wait_for(barrier.wait(), 3)
+        return agent
+
+    monkeypatch.setattr(store, "get_agent", read_together)
+    async with session_factory() as first, session_factory() as second:
+        await asyncio.gather(store.seed_default(first), store.seed_default(second))
+        agents = await store.list_agents(first)
+        assert [(a.id, a.is_default) for a in agents] == [(store.DEFAULT_AGENT_ID, True)]
+
+
+# seed 提交遇到非默认主键的完整性错误时回滚并报错,不能假装启动成功
+async def test_seed_propagates_unrelated_integrity_error(session):
+    with session.no_autoflush:
+        session.add(Agent(id=Agent.new_id(), name=None))
+        with pytest.raises(IntegrityError, match="NOT NULL"):
+            await store.seed_default(session)
+    assert await store.list_agents(session) == []
+
+
+@pytest.mark.parametrize(("value", "key"), [("other", "PRIMARY"), (store.DEFAULT_AGENT_ID, "agents.name")])
+# 即使回查发现默认行已存在,MySQL 1062 若来自别的主键值或唯一索引也要向上抛出
+async def test_seed_rejects_other_mysql_duplicates(session, monkeypatch, value, key):
+    winner = Agent(id=store.DEFAULT_AGENT_ID, name="Default", is_default=True)
+    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, winner]))
+    err = IntegrityError("insert", {}, Exception(1062, f"Duplicate entry '{value}' for key '{key}'"))
+    monkeypatch.setattr(session, "commit", AsyncMock(side_effect=err))
+    with pytest.raises(IntegrityError):
+        await store.seed_default(session)
