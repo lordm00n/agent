@@ -11,8 +11,10 @@ Redis 和 JWT 密钥；凭据不要放进镜像。其他配置见 `.env.example`
 只允许受信任的入口访问，尤其不要将本地工作区模式直接暴露到公网。
 
 生产先创建数据库。升级存量库时，发布前由 DBA 按所用版本的迁移说明补齐列和索引
-（包括 `runs.trigger` 和 run/task 的属主字段），不要依赖应用迁移。初始化账号仅需建缺表和读写权限，
-不授予修改存量表的权限。**每次发布先跑一次独立 Job，成功后才启动 Web 副本**：
+（包括 `runs.trigger` 和 run/task 的属主字段），不要依赖应用迁移。MySQL 初始化账号在目标库需要
+`CREATE`（建缺表）、`INDEX`（独立建索引）、`REFERENCES`（外键引用）以及 `SELECT`、`INSERT`
+（查询和写入默认 agent），不授予 `ALTER`。Web 账号只需业务读写权限。
+**每次发布先跑一次独立 Job，成功后才启动 Web 副本**：
 
 ```sh
 uv run server --init-only

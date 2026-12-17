@@ -4,6 +4,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import StaticPool
 
 from server.settings import mysql_pool_options
 
@@ -20,6 +21,13 @@ def make_engine(database_url: str) -> AsyncEngine:
 
 async def ping_database(session_factory: async_sessionmaker) -> None:
     async with session_factory() as session:
+        engine = session.bind
+        if isinstance(engine, AsyncEngine) and engine.dialect.name == "sqlite" and isinstance(engine.pool, StaticPool):
+            # 内存库共用一条连接;用方言的只读游标探活,避免 Session 归还连接时回滚别人的事务。
+            ok = await session.run_sync(lambda _: engine.dialect.do_ping(engine.pool.connection.dbapi_connection))
+            if not ok:
+                raise ConnectionError
+            return
         await session.execute(text("SELECT 1"))
 
 

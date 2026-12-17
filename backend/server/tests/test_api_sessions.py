@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from server.api.app import create_app
 from server.api.deps import get_current_user
@@ -14,6 +15,7 @@ from server.auth.password import hash_password
 from server.db import agents as agent_store
 from server.db import sessions as session_store
 from server.db import users as user_store
+from server.db.base import init_db, make_session_factory
 from server.llm.openai_client import Finish, TextDelta
 from server.settings import Settings
 from server.tests.helpers import auth_bypass
@@ -251,6 +253,24 @@ async def test_events_synthetic_terminal(session_factory, tmp_path):
         assert (await client.get(f"/api/v1/runs/{run_id}/events", params={"after_seq": -1})).status_code == 422
         done_cancel = await client.post(f"/api/v1/runs/{run_id}/cancel")
         assert done_cancel.json()["status"] == "completed"
+
+
+# 单连接池下取消已终局 run:路由检查归属后先还连接,manager 可重新查询并幂等返回。
+async def test_cancel_with_single_connection(tmp_path):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'single.db'}", pool_size=1, max_overflow=0, pool_timeout=0.2,
+    )
+    try:
+        await init_db(engine)
+        app, _, agent = await _app(make_session_factory(engine), FakeLLM([[Finish(reason="stop")]]), tmp_path)
+        async with _client(app) as client:
+            start = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "q"})
+            run_id = start.headers["x-run-id"]
+            cancel = await client.post(f"/api/v1/runs/{run_id}/cancel")
+            assert cancel.status_code == 200
+            assert cancel.json() == {"id": run_id, "session_id": start.headers["x-session-id"], "status": "completed"}
+    finally:
+        await engine.dispose()
 
 
 # 删除 session:204 后详情 404、列表为空

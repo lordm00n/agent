@@ -266,17 +266,18 @@ async def cancel_run(
     run_id: str,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ):
-    owned = await store.get_owned_run(session, user.id, run_id)
-    if owned is None:
-        raise HTTPException(status_code=404, detail="run not found")
-    run, _sess = owned
+    # manager 查询或写入终局也需要连接,先释放归属查询的连接。
+    async with request.app.state.session_factory() as session:
+        owned = await store.get_owned_run(session, user.id, run_id)
+        if owned is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        run_id, session_id = owned[0].id, owned[0].session_id
     try:
         status = await request.app.state.run_manager.cancel(user_id=user.id, run_id=run_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="run not found") from None
-    return RunStatusOut(id=run.id, session_id=run.session_id, status=status)
+    return RunStatusOut(id=run_id, session_id=session_id, status=status)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

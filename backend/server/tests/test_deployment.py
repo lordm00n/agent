@@ -11,7 +11,8 @@ from sqlalchemy import event
 
 from server.api.app import create_app
 from server.db import agents
-from server.db.base import make_engine, make_session_factory
+from server.db.base import init_db, make_engine, make_session_factory
+from server.db.models import User
 from server.settings import load_settings
 
 entry = importlib.import_module("server.main")
@@ -123,6 +124,28 @@ async def test_public_probes(session_factory):
         assert (await client.get("/readyz")).status_code == 200
         assert statements
         redis.ping.assert_awaited_once()
+
+
+@pytest.mark.parametrize("commit", [True, False])
+# 内存 SQLite 共享物理连接:就绪探针不得替业务回滚或提交尚未结束的写事务。
+async def test_readiness_preserves_sqlite_transaction(commit):
+    engine = make_engine("sqlite+aiosqlite://")
+    try:
+        await init_db(engine)
+        factory = make_session_factory(engine)
+        app = create_app(session_factory=factory, redis_client=AsyncMock(), llm=object())
+        async with factory() as session, _client(app) as client:
+            session.add(User(id="u", username="tester", password_hash="unused"))
+            await session.flush()
+            assert (await client.get("/readyz")).status_code == 200
+            if commit:
+                await session.commit()
+            else:
+                await session.rollback()
+        async with factory() as reader:
+            assert (await reader.get(User, "u") is not None) == commit
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("failure", ["db", "redis", "false", "slow-db", "slow-redis"])
