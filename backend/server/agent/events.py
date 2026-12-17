@@ -62,6 +62,16 @@ _TYPE_NAMES = {
     ErrorEvent: "error",
     CancelledEvent: "cancelled",
 }
+_EVENT_TYPES = {name: cls for cls, name in _TYPE_NAMES.items()}
+
+
+def encode_event(event: AgentEvent) -> str:
+    return json.dumps([_TYPE_NAMES[type(event)], vars(event)], ensure_ascii=False)
+
+
+def decode_event(raw: str | bytes) -> AgentEvent:
+    name, fields = json.loads(raw)
+    return _EVENT_TYPES[name](**fields)
 
 
 def to_sse(event: AgentEvent, seq: int) -> str:

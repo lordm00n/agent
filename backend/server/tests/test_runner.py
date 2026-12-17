@@ -1045,8 +1045,8 @@ async def test_start_run_registration_failure_marks_committed_run_failed(session
     assert (await _wait_status(session_factory, rid3)).status == "completed"
 
 
-# 场景:DB 存在不在内存 _runs 中的僵尸 running 行时,cancel() 兜底翻为 cancelled 解锁会话
-async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory, tmp_path):
+# 没有句柄和属主不能判定为僵尸:取消提示重试,仅由 reaper 认定失联并解锁会话
+async def test_cancel_does_not_finish_ownerless_run(session_factory, tmp_path):
     llm = FakeLLM([[TextDelta("after"), Finish(reason="stop")]])
     user, agent, manager = await _setup(session_factory, llm, tmp_path)
     async with session_factory() as s:
@@ -1060,12 +1060,12 @@ async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory,
     with pytest.raises(RunConflict):
         await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
 
-    status = await manager.cancel(user.id, zombie.id)
-    assert status == "cancelled"
+    with pytest.raises(RunSetupFailed, match="重试"):
+        await manager.cancel(user.id, zombie.id)
     async with session_factory() as s:
         row = await store.get_run(s, zombie.id)
-        assert row is not None and row.status == "cancelled"
-        assert await store.has_running_run(s, sess.id) is False
+        assert row is not None and row.status == "running"
+        assert await store.interrupt_runs_by_ids(s, [zombie.id]) == 1
 
     # 解锁后同一会话可正常发起新 run
     _, rid2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")

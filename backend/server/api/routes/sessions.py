@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.agent.events import to_sse
+from server.agent.events import ErrorEvent, to_sse
 from server.agent.runner import RunBadRequest, RunConflict, RunNotFound, RunSetupFailed
 from server.api.deps import get_current_user, get_session
 from server.api.schemas.sessions import (
@@ -36,6 +36,7 @@ async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIte
     """把 RunManager 订阅转成 SSE 文本;等待超时发注释心跳,防中间层断连。"""
     manager = request.app.state.run_manager
     agen = manager.subscribe(run_id, after_seq)
+    seq = after_seq
     pending = None
     try:
         while True:
@@ -50,6 +51,13 @@ async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIte
                 seq, event = task.result()
             except StopAsyncIteration:
                 return
+            except RunSetupFailed as exc:
+                # HTTP 响应头已发出,通过流告知客户端刷新重连,不修改 run 状态。
+                yield to_sse(ErrorEvent(message=str(exc)), seq + 1)
+                return
+            except RunNotFound:
+                yield to_sse(ErrorEvent(message="会话已删除，请刷新列表。"), seq + 1)
+                return
             yield to_sse(event, seq)
     finally:
         # 先等 pending 的 anext 真正停下再关生成器,否则 aclose 会撞 already running
@@ -57,7 +65,7 @@ async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIte
             pending.cancel()
             try:
                 await pending
-            except (asyncio.CancelledError, StopAsyncIteration):
+            except (asyncio.CancelledError, StopAsyncIteration, RunSetupFailed, RunNotFound):
                 pass
         await agen.aclose()
 
@@ -92,8 +100,7 @@ async def _session_sse_stream(request: Request, session_id: str) -> AsyncIterato
 
 async def _wait_disconnect(request: Request) -> None:
     """挂起等待 ASGI http.disconnect 事件,供准备阶段感知客户端主动 abort。"""
-    if await request.is_disconnected():
-        return
+    # body 已读取。直接等 receive,避免 is_disconnected 的 CancelScope 吞掉快速失败时的取消。
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
@@ -106,7 +113,9 @@ async def start_run(
     req: CreateRunIn,
     request: Request,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> Response:
+    await session.close()
     manager = request.app.state.run_manager
     start_task = asyncio.create_task(
         manager.start_run(
@@ -152,16 +161,7 @@ async def start_run(
             session_id, run_id = await start_task
         except (asyncio.CancelledError, Exception):
             return Response(status_code=499)
-        if req.session_id is None:
-            try:
-                await manager.delete_session(user.id, session_id)
-            except RunNotFound:
-                pass
-        else:
-            try:
-                await manager.cancel(user.id, run_id)
-            except RunNotFound:
-                pass
+        await manager.discard_start(user.id, session_id, run_id, draft=req.session_id is None)
         return Response(status_code=499)
 
     try:
@@ -246,12 +246,13 @@ async def subscribe_session_events(
 async def subscribe_events(
     run_id: str,
     request: Request,
-    after_seq: int = Query(default=0, ge=0),
+    after_seq: int = Query(default=0, ge=0, le=2**63 - 1),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> StreamingResponse:
     if await store.get_owned_run(session, user.id, run_id) is None:
         raise HTTPException(status_code=404, detail="run not found")
+    await session.close()  # 阻塞订阅期间不能占用 DB 连接,否则属主可能拿不到连接写终局
     return StreamingResponse(_sse_stream(request, run_id, after_seq), media_type="text/event-stream")
 
 
@@ -266,10 +267,13 @@ async def cancel_run(
     if owned is None:
         raise HTTPException(status_code=404, detail="run not found")
     run, _sess = owned
+    await session.close()
     try:
         status = await request.app.state.run_manager.cancel(user_id=user.id, run_id=run_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="run not found") from None
+    except RunSetupFailed as e:
+        raise HTTPException(status_code=503, detail=str(e)) from None
     return RunStatusOut(id=run.id, session_id=run.session_id, status=status)
 
 
@@ -278,8 +282,12 @@ async def delete_session(
     session_id: str,
     request: Request,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> None:
+    await session.close()
     try:
         await request.app.state.run_manager.delete_session(user_id=user.id, session_id=session_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="session not found") from None
+    except RunSetupFailed as e:
+        raise HTTPException(status_code=503, detail=str(e)) from None

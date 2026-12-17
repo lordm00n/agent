@@ -58,6 +58,7 @@ def create_app(
     async def _lifespan(app_inst: FastAPI):
         await app_inst.state.liveness.start()
         try:
+            await app_inst.state.run_manager.start()
             yield
         finally:
             await app_inst.state.liveness.stop_reaper()
@@ -101,6 +102,7 @@ def create_app(
         hooks=app.state.hook_registry,
         task_manager=app.state.task_manager,
         instance_id=resolved_instance_id,
+        redis_client=shared_redis,
     )
     app.state.sessions = sessions_store or RedisSessionStore(shared_redis)
     app.state.workspace_root = settings.workspace_root
