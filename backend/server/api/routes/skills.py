@@ -116,6 +116,14 @@ async def create_draft(skill_id: str, request: Request, session: AsyncSession = 
     return SkillDraftOut(id=d.id, skill_id=d.skill_id, base_version_id=d.base_version_id, revision=d.revision, content_hash=d.content_hash, updated_at=d.updated_at)
 
 
+@router.delete("/{skill_id}/draft", status_code=204)
+async def discard_draft(
+    skill_id: str, draft_id: str, revision: int = Query(ge=1), session: AsyncSession = Depends(get_session),
+):
+    with library_errors():
+        await library.discard_draft(session, skill_id, draft_id, revision)
+
+
 @router.put("/{skill_id}/draft/files/{path:path}", response_model=SkillDraftOut)
 async def save_draft_file(skill_id: str, path: str, req: DraftFileIn, request: Request, session: AsyncSession = Depends(get_session)):
     storage = _storage(request)

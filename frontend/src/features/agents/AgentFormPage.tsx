@@ -81,7 +81,7 @@ export function AgentFormPage({
         await updateAgent(agent.id, {
           name: name.trim(),
           agents_md: agentsMd,
-          expected_agents_md_hash: agent.agents_md_hash,
+          expected_revision: agent.revision,
           skills: bindings,
           local_dirs: localDirs,
         })
@@ -98,7 +98,7 @@ export function AgentFormPage({
     if (!agent) return
     setDeleting(true)
     try {
-      await deleteAgent(agent.id)
+      await deleteAgent(agent.id, agent.revision)
       onBack(true)
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '删除失败')

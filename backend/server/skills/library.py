@@ -12,6 +12,7 @@ import tarfile
 import zipfile
 from datetime import datetime, timezone
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.exc import StaleDataError
 
 from server.db import skills as store
@@ -114,8 +115,12 @@ def _safe_zip_entries(data: bytes) -> dict[str, bytes]:
             if info.is_dir():
                 continue
             raise ValueError(f"unsafe path in zip: {info.filename!r}")
-        if name.startswith("__MACOSX/") or name.rsplit("/", 1)[-1].startswith("."):
+        # 与 storage.normalize_key 保持一致,不能让两份清单条目写进同一个 key。
+        name = "/".join(p for p in name.split("/") if p not in ("", "."))
+        if not name or name.startswith("__MACOSX/") or name.rsplit("/", 1)[-1].startswith("."):
             continue
+        if name in files:
+            raise ValueError(f"ZIP 内文件路径重复：{name}。请移除重复文件后重试。")
         files[name] = zf.read(info)
     if not files:
         raise ValueError("zip contains no files")
@@ -232,12 +237,23 @@ async def _put_snapshot(storage, skill_id, files):
     # 每次尝试独占一个前缀,不能只用 revision:竞争者可能基于同一 revision 同时上传。
     prefix = storage.full_key(f"skills/{skill_id}/drafts/{SkillDraft.new_id()}/files")
     for path, data in files.items():
+        _safe_rel_path(path)  # 存量版本也可能含未归一化的路径
         await put_verified(storage, f"{prefix}/{path}", data)
     return prefix
 
 
 async def create_draft(session, storage, skill_id: str) -> SkillDraft:
     """建草稿:物化当前最新版本文件到 draft 前缀;已有草稿直接返回。"""
+    try:
+        return await _create_draft_once(session, storage, skill_id)
+    except OperationalError as e:
+        # 不同 Skill 首次插入可能命中同一间隙;仅对 InnoDB 已回滚的死锁重跑一次。
+        if not e.orig.args or e.orig.args[0] != 1213:
+            raise
+        return await _create_draft_once(session, storage, skill_id)
+
+
+async def _create_draft_once(session, storage, skill_id: str) -> SkillDraft:
     async with committing(session):
         skill = await store.lock_skill(session, skill_id)
         if skill is None:
@@ -260,6 +276,17 @@ async def create_draft(session, storage, skill_id: str) -> SkillDraft:
 
 
 _DRAFT_CONFLICT = "草稿已更改或发布。请先复制本地修改，再刷新页面核对后重试。"
+
+
+async def discard_draft(session, skill_id: str, draft_id: str, revision: int) -> None:
+    """只移除用户确认过的那份草稿,快照与其他旧对象一起延迟回收。"""
+    async with committing(session):
+        if await store.lock_skill(session, skill_id) is None:
+            raise ValueError("skill not found")
+        draft = await store.get_draft(session, skill_id, lock=True)
+        if draft is None or draft.id != draft_id or draft.revision != revision:
+            raise RevisionConflict(_DRAFT_CONFLICT)
+        await store.delete_draft_row(session, draft)
 
 
 def _safe_rel_path(path: str) -> str:
@@ -319,7 +346,7 @@ async def publish(session, storage, skill_id: str, user_id: str | None = None, *
             raise PublishConflict(_DRAFT_CONFLICT)
         latest = await store.latest_version(session, skill_id, lock=True)
         if latest is None or draft.base_version_id != latest.id:
-            raise PublishConflict("草稿基于旧版本，请刷新核对最新版本，合并修改后通过 ZIP 导入。")
+            raise PublishConflict("草稿基于旧版本，请先复制需要保留的修改，刷新后放弃旧草稿，再基于最新版本编辑。")
         files = await _draft_files(storage, draft)
         parsed = validate_files(files, fallback_name=skill.name)
         if parsed.name != skill.name and await store.get_skill_by_name(session, parsed.name):

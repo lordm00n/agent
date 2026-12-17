@@ -8,6 +8,7 @@ import io
 import zipfile
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from server.db import skills as store
 from server.skills import library
@@ -124,6 +125,37 @@ async def test_draft_edit_isolated_and_revision_conflict(session_factory, tmp_pa
         await library.save_draft_file(s, storage, skill.id, "SKILL.md", "---\nname: demo\ndescription: Demo.\n---\nv2 body".encode(), revision=draft.revision)
         published_files = await library.get_version_files(storage, v1)
     assert published_files["SKILL.md"].decode().endswith("v1 body")
+
+
+# ZIP 中的路径别名归一到相同对象时整批拒绝,不能发布无法物化为草稿的版本。
+async def test_import_rejects_storage_key_aliases(session_factory, tmp_path):
+    storage = LocalObjectStorage(tmp_path / "obj")
+    async with session_factory() as s:
+        data = _skill_zip(extra={"demo/a/b.txt": "one", "demo/a/./b.txt": "two"})
+        with pytest.raises(ValueError, match="重复"):
+            await library.import_zip(s, storage, data)
+        assert await store.list_skills(s) == []
+        assert not await storage.list("agent/skills")
+
+
+# 不同 Skill 首次建草稿可能在间隙锁上死锁;只对已回滚的 1213 整体重试一次。
+async def test_create_draft_retries_mysql_deadlock_once(session_factory, tmp_path, monkeypatch):
+    storage = LocalObjectStorage(tmp_path / "obj")
+    async with session_factory() as s:
+        [(skill, _, _)] = await library.import_zip(s, storage, _skill_zip())
+        flush = s.flush
+        attempts = 0
+
+        async def deadlock_once():
+            nonlocal attempts
+            attempts += 1
+            await flush()
+            if attempts == 1:
+                raise OperationalError("INSERT", {}, Exception(1213, "deadlock"))
+
+        monkeypatch.setattr(s, "flush", deadlock_once)
+        draft = await library.create_draft(s, storage, skill.id)
+        assert attempts == 2 and (await store.get_draft(s, skill.id)).id == draft.id
 
 
 # 两个实例同时物化同一个 Skill:两个调用都成功且返回同一份草稿。

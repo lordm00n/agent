@@ -233,7 +233,7 @@ export async function createAgent(
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; agents_md?: string; expected_agents_md_hash?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
+  fields: { name?: string; agents_md?: string; expected_revision?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',
@@ -315,8 +315,16 @@ export async function publishSkill(id: string, draftId: string, revision: number
   return res.json()
 }
 
+/** 放弃已确认的草稿;服务端拒绝删除其他实例刚更新或重新创建的草稿。 */
+export async function discardSkillDraft(id: string, draftId: string, revision: number): Promise<void> {
+  const params = new URLSearchParams({ draft_id: draftId, revision: String(revision) })
+  const res = await authedFetch(`/api/v1/skills/${id}/draft?${params}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(await errorMessage(res))
+}
+
 /** DELETE /api/v1/agents/{id};成功 204 无响应体。 */
-export async function deleteAgent(id: string): Promise<void> {
-  const res = await authedFetch(`/api/v1/agents/${id}`, { method: 'DELETE' })
+export async function deleteAgent(id: string, revision?: string): Promise<void> {
+  const query = revision ? `?expected_revision=${encodeURIComponent(revision)}` : ''
+  const res = await authedFetch(`/api/v1/agents/${id}${query}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(await errorMessage(res))
 }

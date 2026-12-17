@@ -198,6 +198,26 @@ async def test_sync_up_conflict_preserves_local_copy(session_factory, tmp_path):
     assert await ws.read_text("AGENTS.md.conflict") == "# from agent"
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+# 另一实例下行新版并替换 marker 后,旧 run 的修改或删除仍只能按自己最初下行的 hash 做 CAS。
+async def test_sync_up_uses_run_base_even_if_marker_changes(session_factory, tmp_path, deleted):
+    storage = _CountingStorage(tmp_path / "obj")
+    agent = await _agent(session_factory, "first", storage)
+    ws = _ws(tmp_path)
+    _, base = await sync_down(ws, storage, session_factory, agent.id)
+    winner = await publish_agents_md(storage, agent.id, "winner")
+    async with session_factory() as s:
+        await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
+    await sync_down(ws, storage, session_factory, agent.id)
+    if deleted:
+        await ws.delete_file("AGENTS.md")
+    else:
+        await ws.write_text("AGENTS.md", "stale")
+    assert await sync_up(ws, storage, session_factory, agent.id, base, winner) == winner
+    assert await _db_hash(session_factory, agent.id) == winner
+    assert await ws.read_text("AGENTS.md") == "winner"
+
+
 # 回写失败不丢改动:PUT 失败时指针不动,下个 run 的 sync_down 补交成功
 async def test_failed_sync_up_is_retried_on_next_sync_down(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")

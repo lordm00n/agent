@@ -106,7 +106,7 @@ async def test_old_agents_md_readers_survive_pointer_changes(client, tmp_path):
     first = (await client.post("/api/v1/agents", json={"name": "a", "agents_md": "one"})).json()
     url = "/api/v1/agents/" + first["id"]
     second = (await client.patch(url, json={"agents_md": "two"})).json()
-    conflict = await client.patch(url, json={"expected_agents_md_hash": first["agents_md_hash"], "agents_md": "stale"})
+    conflict = await client.patch(url, json={"expected_revision": first["revision"], "agents_md": "stale"})
     assert conflict.status_code == 409 and "刷新" in conflict.json()["detail"]
     assert (await client.get(url)).json() == second
     assert (await client.patch(url, json={"agents_md": ""})).status_code == 200
@@ -114,6 +114,20 @@ async def test_old_agents_md_readers_survive_pointer_changes(client, tmp_path):
     assert (await client.delete(url)).status_code == 204
     for version in (first, second, third):
         assert await fetch_agents_md(storage, version["id"], version["agents_md_hash"]) == version["agents_md"]
+
+
+# 只改目录也会使旧表单过期,旧页面不得用完整表单覆盖目录或删除 Agent。
+async def test_agent_revision_covers_dirs_and_name(client, tmp_path):
+    first = (await client.post("/api/v1/agents", json={"name": "bot"})).json()
+    url = "/api/v1/agents/" + first["id"]
+    params = {"expected_revision": first["revision"]}
+    changed = (await client.patch(url, json={**params, "local_dirs": [str(tmp_path)]})).json()
+    assert changed["revision"] != first["revision"]
+    assert (await client.patch(url, json={**params, "name": "old", "local_dirs": []})).status_code == 409
+    assert (await client.delete(url, params=params)).status_code == 409
+    assert (await client.get(url)).json() == changed
+    renamed = await client.patch(url, json={"expected_revision": changed["revision"], "name": "new"})
+    assert renamed.json()["revision"] != changed["revision"]
 
 
 # 已缓存 Agent 被另一事务删除后,更新和侧表替换必须重新确认主行存在,不能写出孤儿。

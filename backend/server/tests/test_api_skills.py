@@ -131,6 +131,23 @@ async def test_stale_draft_requests_return_409(client):
     assert (await client.put(f"{url}/draft/files/a.txt", json={**params, "content": "b"})).status_code == 409
 
 
+# 导入新版后可明确放弃过期草稿;缺少条件、并发编辑或跨代旧请求均不能删除当前草稿。
+async def test_discard_stale_draft_is_conditional(client):
+    url = "/api/v1/skills/" + (await _upload(client)).json()[0]["skill"]["id"]
+    draft = (await client.post(f"{url}/draft")).json()
+    params = {"draft_id": draft["id"], "revision": draft["revision"]}
+    latest = (await _upload(client, "latest")).json()[0]["version"]
+    assert (await client.post(f"{url}/publish", params=params)).status_code == 409
+    assert (await client.delete(f"{url}/draft")).status_code == 422
+    await client.put(f"{url}/draft/files/a.txt", json={**params, "content": "a"})
+    assert (await client.delete(f"{url}/draft", params=params)).status_code == 409
+    assert (await client.delete(f"{url}/draft", params={**params, "revision": 2})).status_code == 204
+    assert (await client.get(url)).json()["draft"] is None
+    new = (await client.post(f"{url}/draft")).json()
+    assert new["base_version_id"] == latest["id"]
+    assert (await client.delete(f"{url}/draft", params=params)).status_code == 409
+
+
 @pytest.mark.parametrize("truncated", [False, True])
 # 上传中断或对象不完整时返回可重试的 503,不能泄漏底层错误或让已提交的文件发生变化。
 async def test_draft_partial_upload_failure(client, monkeypatch, truncated):
@@ -163,6 +180,11 @@ async def test_agent_binding_create_patch_and_echo(client):
     assert bad.status_code == 400
     patched = await client.patch(f"/api/v1/agents/{agent['id']}", json={"skills": []})
     assert patched.json()["skills"] == []
+    stale = await client.patch(f"/api/v1/agents/{agent['id']}", json={
+        "name": "edited elsewhere", "expected_revision": agent["revision"],
+        "skills": [{"skill_id": skill_id, "version_id": version_id}],
+    })
+    assert stale.status_code == 409 and "刷新" in stale.json()["detail"]
     detail = (await client.get(f"/api/v1/skills/{skill_id}")).json()
     assert detail["bindings"] == []
 

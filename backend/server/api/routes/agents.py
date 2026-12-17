@@ -71,15 +71,22 @@ async def get_agent(agent_id: str, request: Request, session: AsyncSession = Dep
     return await _out(session, agent, agents_md=agents_md)
 
 
+async def _lock_for_edit(session, agent_id, expected_revision):
+    agent = await store.lock_agent(session, agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    if expected_revision is not None:
+        current = await _out(session, agent, current=True)
+        if current.revision != expected_revision:
+            raise HTTPException(status_code=409, detail="Agent 配置已更新，请先复制本地修改，再刷新核对后重试。")
+    return agent
+
+
 @router.patch("/{agent_id}", response_model=AgentOut)
 async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session: AsyncSession = Depends(get_session)):
     with library_errors():
         async with committing(session):
-            agent = await store.lock_agent(session, agent_id)
-            if agent is None:
-                raise HTTPException(status_code=404, detail="agent not found")
-            if req.expected_agents_md_hash is not None and req.expected_agents_md_hash != agent.agents_md_hash:
-                raise HTTPException(status_code=409, detail="AGENTS.md 已更新，请先复制本地修改，再刷新核对后重试。")
+            agent = await _lock_for_edit(session, agent_id, req.expected_revision)
             if req.name is not None:
                 agent.name = req.name
             agents_md = req.agents_md
@@ -95,7 +102,9 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
 
 
 @router.delete("/{agent_id}", status_code=204)
-async def delete_agent(agent_id: str, session: AsyncSession = Depends(get_session)):
+async def delete_agent(agent_id: str, expected_revision: str | None = None, session: AsyncSession = Depends(get_session)):
     with library_errors():
+        if expected_revision is not None:
+            await _lock_for_edit(session, agent_id, expected_revision)
         if not await store.delete_agent(session, agent_id):
             raise HTTPException(status_code=404, detail="agent not found")

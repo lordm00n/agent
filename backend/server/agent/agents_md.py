@@ -157,7 +157,7 @@ async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash:
         if marker is None or not remote_hash:
             return remote_hash  # 未受管/无远端:删除与本地无关,不碰指针
         try:
-            if await _cas(session_factory, agent_id, marker, ""):
+            if await _cas(session_factory, agent_id, base_hash, ""):
                 await workspace.delete_file(MARKER)
                 return ""
         except Exception:
@@ -179,8 +179,9 @@ async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash:
         logger.exception("agents_md upload failed for agent %s; keeping local dirty copy", agent_id)
         return remote_hash
     try:
-        # 补交脏文件时 remote_hash 可能已经是别人的新版;只有 marker 是本地修改的基线。
-        won = await _cas(session_factory, agent_id, marker if marker is not None else remote_hash, new_hash)
+        # marker 可被另一实例刷新,不能据此推进 CAS 基线。补交时 sync_down 已把原 marker 作 base 传入。
+        expected = base_hash if marker is not None else remote_hash
+        won = await _cas(session_factory, agent_id, expected, new_hash)
     except Exception:
         logger.exception("agents_md pointer update failed for agent %s", agent_id)
         return remote_hash
