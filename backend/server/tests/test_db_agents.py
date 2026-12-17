@@ -122,6 +122,18 @@ async def test_seed_propagates_unrelated_integrity_error(session):
     assert await store.list_agents(session) == []
 
 
+# SQLite 不报告冲突主键的值;即使别的实例已 seed,也不能吞掉本事务其他 agent 的主键冲突
+async def test_seed_distinguishes_pending_sqlite_duplicate(session, monkeypatch):
+    await store.create_agent(session, "original", agent_id="other")
+    winner = Agent(id=store.DEFAULT_AGENT_ID, name="Default", is_default=True)
+    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, winner]))
+    with session.no_autoflush:
+        session.add(Agent(id="other", name="duplicate"))
+        with pytest.raises(IntegrityError, match="agents.id"):
+            await store.seed_default(session)
+    assert [a.name for a in await store.list_agents(session)] == ["original"]
+
+
 @pytest.mark.parametrize(("value", "key"), [("other", "PRIMARY"), (store.DEFAULT_AGENT_ID, "agents.name")])
 # 即使回查发现默认行已存在,MySQL 1062 若来自别的主键值或唯一索引也要向上抛出
 async def test_seed_rejects_other_mysql_duplicates(session, monkeypatch, value, key):

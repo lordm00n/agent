@@ -78,6 +78,12 @@ async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
 
 async def seed_default(session: AsyncSession) -> None:
     """若无 is_default 记录则补一条;幂等且容忍多实例同时启动的主键竞态。"""
+    # SQLite 只报告 agents.id 而不带冲突值,先隔离调用方的待写入行。
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise
     agent = await get_agent(session, DEFAULT_AGENT_ID)
     if agent is not None:
         return

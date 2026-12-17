@@ -37,6 +37,7 @@ from server.db import sessions as store
 from server.db import skills as skill_store
 from server.db import tasks as task_store
 from server.db.models import ChatSession, Run
+from server.db.session_lock import SessionLockConflict, retry_lock_conflicts
 from server.llm.openai_client import Finish, TextDelta
 from server.local.workspace import LocalWorkspace
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
@@ -313,6 +314,7 @@ class RunManager:
         finally:
             self._release_start_lock(session_id, lock)
 
+    @retry_lock_conflicts
     async def _start_wakeup_run_locked(self, session_id: str) -> str | None:
         if self._shutting_down or session_id in self._active_by_session:
             return None
@@ -382,6 +384,8 @@ class RunManager:
                 agents_md_base=agents_md_base, agents_md_remote=agents_md_remote,
             )
             registered = True
+        except SessionLockConflict:
+            raise  # 重新读取会话与未投递任务;重试耗尽由 BackgroundTaskManager 记录异常
         except (store.SessionGone, store.SessionBusy):
             # 其他实例已删除或抢先启动;事务已回滚,未投递任务留待会话空闲时处理。
             return None
@@ -812,7 +816,22 @@ class RunManager:
                 except Exception:
                     logger.exception("agents_md sync_up failed for run %s", state.run_id)
             async with self._factory() as s:
-                won = await store.finish_run(s, state.run_id, status, error=error)
+                try:
+                    won = await store.finish_run(s, state.run_id, status, error=error)
+                except SessionLockConflict:
+                    # 会话锁重试耗尽:只对本 run 做终局 CAS,不再争用 sessions.updated_at。
+                    logger.exception("run finish lock retries exhausted for %s", state.run_id)
+                    status = "interrupted"
+                    error = "Could not save the run outcome; refresh the session and check its status."
+                    event = ErrorEvent(message=error)
+                    try:
+                        won = bool(await store.interrupt_runs_by_ids(s, [state.run_id], error=error))
+                    except Exception:
+                        logger.exception("failed to interrupt run %s after lock retries", state.run_id)
+                        state.finished = True
+                        await self._publish(state, event)
+                        published = True
+                        return
                 if not won:
                     run = await store.get_run(s, state.run_id)
                     if run is not None:

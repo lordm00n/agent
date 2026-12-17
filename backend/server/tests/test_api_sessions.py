@@ -5,11 +5,13 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from server.api.app import create_app
 from server.api.deps import get_current_user
 from server.auth.password import hash_password
 from server.db import agents as agent_store
+from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import users as user_store
 from server.llm.openai_client import Finish, TextDelta
@@ -148,6 +150,23 @@ async def test_session_changes_after_precheck(session_factory, tmp_path, monkeyp
     assert resp.status_code == status
     assert action in resp.json()["detail"].lower()
     assert not llm.requests
+
+
+# 删除会话事务遇到锁等待超时,响应提示可重试,历史仍在
+async def test_delete_session_lock_timeout(session_factory, tmp_path, monkeypatch):
+    app, user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+
+    async def timeout(*args):
+        raise OperationalError("delete", {}, Exception(1205, "lock wait timeout"))
+
+    monkeypatch.setattr(sandbox_store, "delete_session_records", timeout)
+    async with _client(app) as client:
+        resp = await client.delete(f"/api/v1/sessions/{sess.id}")
+        assert resp.status_code == 409 and "retry" in resp.json()["detail"]
+        assert (await client.get(f"/api/v1/sessions/{sess.id}")).status_code == 200
 
 
 # 同 session 已有 running 时再发 → 409;cancel 后 run 落 cancelled 且幂等

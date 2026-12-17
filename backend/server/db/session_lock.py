@@ -1,7 +1,9 @@
 """会话写入的共同锁顺序:先锁 sessions 主键,再访问 runs/messages。"""
 
+import asyncio
 import sqlite3
 from contextlib import asynccontextmanager
+from functools import wraps
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
@@ -16,6 +18,24 @@ class SessionGone(Exception):
 
 class SessionBusy(Exception):
     """会话写入冲突,可稍后重试。"""
+
+
+class SessionLockConflict(SessionBusy):
+    """锁等待超时或死锁,事务已回滚,不能假设另一个请求已成功。"""
+
+
+def retry_lock_conflicts(operation):
+    """仅供可重放的终局 CAS 与后台唤醒使用;重新执行整笔操作,最多三次。"""
+    @wraps(operation)
+    async def retry(*args, **kwargs):
+        for delay in (0.02, 0.05):
+            try:
+                return await operation(*args, **kwargs)
+            except SessionLockConflict:
+                await asyncio.sleep(delay)
+        return await operation(*args, **kwargs)
+
+    return retry
 
 
 async def lock_session(session: AsyncSession, session_id: str) -> str | None:
@@ -33,10 +53,11 @@ async def lock_session(session: AsyncSession, session_id: str) -> str | None:
 
 
 @asynccontextmanager
-async def session_write(session: AsyncSession, session_id: str):
+async def session_write(session: AsyncSession, session_id: str, user_id: str | None = None):
     """已有会话的独立写事务;沿用调用方已开启的事务,不提前提交。"""
     try:
-        if await lock_session(session, session_id) is None:
+        owner = await lock_session(session, session_id)
+        if owner is None or (user_id is not None and owner != user_id):
             raise SessionGone("Session no longer exists; start a new session.")
         yield
         await session.commit()
@@ -46,7 +67,7 @@ async def session_write(session: AsyncSession, session_id: str):
         if exc.orig.args[:1] in ((1205,), (1213,)) or (
             code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
         ):
-            raise SessionBusy("Session is busy; refresh and retry.") from exc
+            raise SessionLockConflict("Session is busy; refresh and retry.") from exc
         raise
     except BaseException:
         await session.rollback()

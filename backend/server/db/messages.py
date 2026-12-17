@@ -7,8 +7,8 @@ role 不变量在此校验,写错直接 ValueError —— DB 只存真实发生�
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import Message
-from server.db.session_lock import session_write
+from server.db.models import Message, Run
+from server.db.session_lock import SessionBusy, session_write
 
 
 def _to_row(message: dict, session_id: str, run_id: str, usage_tokens: int | None = None) -> Message:
@@ -83,6 +83,13 @@ async def append_message(session: AsyncSession, session_id: str, run_id: str, me
     """逐条落库:独立事务,commit 成功才返回 —— 返回即正式历史。"""
     row = _to_row(message, session_id, run_id, usage_tokens)
     async with session_write(session, session_id):
+        # 被 Reaper 回收的旧实例即使恢复,也不能把迟到的消息写进新一轮历史。
+        active = await session.scalar(
+            select(Run.id).where(Run.id == run_id, Run.session_id == session_id, Run.status == "running")
+            .with_for_update()
+        )
+        if active is None:
+            raise SessionBusy("This run is no longer active; refresh the session to see the latest messages.")
         row.seq = await _next_seq(session, session_id)
         session.add(row)
     return row

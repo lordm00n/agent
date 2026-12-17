@@ -9,7 +9,7 @@ from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
 from server.db import tasks as task_store
 from server.db.models import ChatSession, Compaction, Message, Run
-from server.db.session_lock import SessionBusy, SessionGone, lock_session, session_write
+from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
 
 
 async def create_session_and_run(
@@ -72,7 +72,7 @@ async def create_run(
     seqs_out: list[int] | None = None,
 ) -> Run:
     """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
-    async with session_write(session, sess.id):
+    async with session_write(session, sess.id, sess.user_id):
         # 预检与待投递任务查询可能早已建立旧快照;锁后用当前读复核并取号。
         if await has_running_run(session, sess.id, for_update=True):
             raise SessionBusy("Session already has a running run; wait for it to finish and retry.")
@@ -147,27 +147,30 @@ async def has_running_run(session: AsyncSession, session_id: str, *, for_update:
     return found is not None
 
 
+@retry_lock_conflicts
 async def finish_run(session: AsyncSession, run_id: str, status: str, error=None) -> bool:
     """终局更新(第一终局者胜):条件 UPDATE(CAS)仅允许 running 进终局;同事务刷 session.updated_at。
     只翻状态 —— 消息已逐条落在 messages 表,这里不再写内容。"""
     # 只读不可变的关联 ID,锁顺序与建 run 和删除一致,避免 runs → sessions 反向等待。
     session_id = await session.scalar(select(Run.session_id).where(Run.id == run_id))
-    if session_id is None or await lock_session(session, session_id) is None:
+    if session_id is None:
         await session.commit()
         return False
-    now = datetime.now()
-    res = await session.execute(
-        update(Run)
-        .where(Run.id == run_id, Run.status == "running")
-        .values(status=status, error=error, finished_at=now)
-    )
-    if res.rowcount != 1:
-        await session.commit()
+    try:
+        async with session_write(session, session_id):
+            now = datetime.now()
+            res = await session.execute(
+                update(Run)
+                .where(Run.id == run_id, Run.status == "running")
+                .values(status=status, error=error, finished_at=now)
+            )
+            if res.rowcount != 1:
+                return False
+            await session.execute(
+                update(ChatSession).where(ChatSession.id == session_id).values(updated_at=now)
+            )
+    except SessionGone:
         return False
-    await session.execute(
-        update(ChatSession).where(ChatSession.id == session_id).values(updated_at=now)
-    )
-    await session.commit()
     return True
 
 
@@ -218,14 +221,14 @@ async def interrupt_instance_runs(
 async def delete_session(session: AsyncSession, user_id: str, session_id: str) -> bool:
     if await get_owned_session(session, user_id, session_id) is None:
         return False
-    if await lock_session(session, session_id) != user_id:
-        await session.rollback()
+    try:
+        async with session_write(session, session_id, user_id):
+            await sandbox_store.delete_session_records(session, session_id)
+            await task_store.stage_delete_session_tasks(session, session_id)
+            await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
+            await session.execute(delete(Message).where(Message.session_id == session_id))
+            await session.execute(delete(Run).where(Run.session_id == session_id))
+            await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
+    except SessionGone:
         return False
-    await sandbox_store.delete_session_records(session, session_id)
-    await task_store.stage_delete_session_tasks(session, session_id)
-    await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
-    await session.execute(delete(Message).where(Message.session_id == session_id))
-    await session.execute(delete(Run).where(Run.session_id == session_id))
-    await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
-    await session.commit()
     return True

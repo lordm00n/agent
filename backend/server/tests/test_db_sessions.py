@@ -136,6 +136,7 @@ async def test_mysql_session_writes_use_current_reads(session, monkeypatch):
     sql.clear()
     await msg_store.append_message(session, sess.id, run.id, {"role": "assistant", "content": "a"})
     assert "FROM sessions" in sql[0] and "FOR UPDATE" in sql[0]
+    assert "FROM runs" in sql[1] and "FOR UPDATE" in sql[1]
     assert any("messages.seq" in q and "FOR UPDATE" in q for q in sql)
 
 
@@ -151,6 +152,28 @@ async def test_create_run_only_translates_lock_errors(session, monkeypatch, code
     with pytest.raises(error):
         await store.create_run(session, sess, "q2", [])
     assert not session.in_transaction()
+
+
+@pytest.mark.parametrize("code", [1205, 1213])
+# 终局 CAS 后更新会话遇锁冲突,先整体回滚再重试,避免只更新 run 或遗留 running
+async def test_finish_run_retries_whole_transaction(session, monkeypatch, code):
+    _, run = await store.create_session_and_run(session, "u", "a", "t", "q", [])
+    rid = run.id
+    execute = session.execute
+    attempts = 0
+
+    async def fail_once(statement, *args, **kwargs):
+        nonlocal attempts
+        if str(statement).startswith("UPDATE sessions"):
+            attempts += 1
+            if attempts == 1:
+                raise OperationalError("update", {}, Exception(code, "lock conflict"))
+        return await execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(session, "execute", fail_once)
+    assert await store.finish_run(session, rid, "completed")
+    assert attempts == 2
+    assert (await store.get_run(session, rid)).status == "completed"
 
 
 # 终局第一终局者胜:第二次 finish 返回 False 且不覆盖 status(finish_run 只翻状态,不再写消息)

@@ -48,6 +48,21 @@ async def test_append_assigns_global_seq_and_round_trips(session):
     assert len(grouped[run1.id]) == 3 and len(grouped[run2.id]) == 1
 
 
+# 失联实例恢复后迟到的旧 run、其他会话的 run 都不能向当前会话追加消息或占号
+async def test_append_requires_current_running_run(session_factory):
+    async with session_factory() as s:
+        sess, old = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        _, foreign = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        await session_store.interrupt_runs_by_ids(s, [old.id])
+        current = await session_store.create_run(s, sess, "next", [])
+    msg = {"role": "assistant", "content": "reply"}
+    async with session_factory() as s:
+        for rid in (old.id, foreign.id, "missing"):
+            with pytest.raises(session_store.SessionBusy, match="refresh"):
+                await msg_store.append_message(s, sess.id, rid, msg)
+        assert (await msg_store.append_message(s, sess.id, current.id, msg)).seq == 1
+
+
 # 多个已读过相同历史的连接并行追加,每条消息只写一次且会话内序号连续
 async def test_concurrent_appends_allocate_distinct_seqs(session_factory):
     async with session_factory() as s:
