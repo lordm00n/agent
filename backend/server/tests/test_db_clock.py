@@ -90,7 +90,7 @@ async def test_draft_db_time(session_factory, tmp_path, tick):
     storage = LocalObjectStorage(tmp_path / "obj")
     async with session_factory() as db:
         db.add(Skill(id="s", name="demo"))
-        db.add(SkillDraft(id="d", skill_id="s", storage_prefix=storage.full_key("draft")))
+        db.add(SkillDraft(id="d", skill_id="s", storage_prefix=storage.full_key("draft"), manifest={"files": []}))
         await db.commit()
         expected = tick()
         saved = await library.save_draft_file(db, storage, "s", "note.md", b"hello", revision=1)
