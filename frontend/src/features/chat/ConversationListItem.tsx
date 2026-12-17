@@ -67,11 +67,17 @@ export function ConversationListItem({
             </span>
           )}
         </div>
+        {conversation.deleteError && (
+          <p role="alert" className="mt-1 text-xs text-destructive">{conversation.deleteError}</p>
+        )}
       </div>
       <button
         type="button"
-        aria-label="删除对话"
-        className="shrink-0 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-destructive"
+        aria-label={conversation.deleteError ? '重试删除对话' : '删除对话'}
+        className={cn(
+          'shrink-0 rounded-md p-1 text-muted-foreground transition-opacity hover:text-destructive',
+          !conversation.deleteError && 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+        )}
         onClick={(e) => {
           e.stopPropagation()
           onDelete()
