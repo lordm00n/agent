@@ -1,6 +1,7 @@
 """共享 fixtures:内存库 session factory + 假环境变量(DATABASE_URL 的值不会被真正使用)。"""
 
 import pytest
+from fakeredis import FakeAsyncRedis
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from server.db.base import init_db
@@ -24,6 +25,8 @@ def _fake_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    # 默认每个 app 独立,不访问开发机 Redis;多实例用例显式注入同一后端。
+    monkeypatch.setattr("server.api.app.redis_from_url", lambda *a, **kw: FakeAsyncRedis())
     for key in _SANDBOX_STORAGE_KEYS:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)

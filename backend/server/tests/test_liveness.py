@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from fakeredis import FakeAsyncRedis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -263,7 +264,7 @@ async def test_run_manager_graceful_shutdown_interrupts_only_own_runs(session_fa
 
 # 场景 7:双实例共享 DB 与 Redis:node-b 启动不误杀 node-a;node-a 崩溃心跳超时后由 node-b Reaper 接管回收
 async def test_two_instances_crash_recovery_via_reaper(session_factory, tmp_path):
-    redis = FakeRedis()
+    redis = FakeAsyncRedis(decode_responses=True)
     async with session_factory() as s:
         agent = await agent_store.create_agent(s, name="bot")
 
@@ -301,10 +302,8 @@ async def test_two_instances_crash_recovery_via_reaper(session_factory, tmp_path
             # 心跳尚未过期:Reaper 不动它
             assert await app_b.state.liveness.reap_once() == (0, 0)
 
-            # 31 秒后 node-crashed 心跳过期(顺便续租 node-a 与 node-b 存活),Reaper 精确回收 node-crashed
-            redis.advance(31)
-            await app_a.state.liveness.beat_once()
-            await app_b.state.liveness.beat_once()
+            # 模拟下一巡检窗口 node-crashed 心跳和本轮锁均过期,其余节点仍存活
+            await redis.delete(alive_key("node-crashed"), REAPER_LOCK_KEY)
             assert await app_b.state.liveness.reap_once() == (1, 1)
 
             async with session_factory() as s:

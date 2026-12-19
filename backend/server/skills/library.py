@@ -9,7 +9,6 @@ import io
 import json
 import tarfile
 import zipfile
-from datetime import datetime, timezone
 
 from server.db import skills as store
 from server.db.models import Skill, SkillDraft, SkillVersion
@@ -269,7 +268,6 @@ async def _refresh_draft_manifest(session, storage, draft: SkillDraft) -> SkillD
         draft.manifest = {"name": "", "description": "", "files": [{"path": p, "size": len(files[p]), "sha256": _sha(files[p])} for p in sorted(files)]}
     draft.content_hash = _sha(build_artifact(files)) if files else ""
     draft.revision += 1
-    draft.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await session.commit()
     await session.refresh(draft)  # 同上:commit 后 refresh 再返回
     return draft

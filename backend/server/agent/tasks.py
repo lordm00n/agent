@@ -4,16 +4,37 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
+
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from server.db import tasks as task_store
 from server.db.models import BackgroundTask
+from server.liveness import alive_key
 
 logger = logging.getLogger(__name__)
+_CANCEL_TIMEOUT = 5.0
+_REDIS_TIMEOUT = 2.0
 
 
 class TaskNotFound(Exception):
     """后台任务不存在或不属于当前用户 —— 路由统一转 404。"""
+
+
+class TaskUnavailable(Exception):
+    """无法确认后台任务状态,调用方不得继续删除会话。"""
+
+
+@asynccontextmanager
+async def _cancel_deadline():
+    try:
+        async with asyncio.timeout(_CANCEL_TIMEOUT):
+            yield
+    except (OSError, RedisError, SQLAlchemyError) as exc:
+        logger.warning("could not confirm background task cancellation", exc_info=True)
+        raise TaskUnavailable("暂时无法确认后台任务已停止，请稍后重试") from exc
 
 
 @dataclass
@@ -25,6 +46,12 @@ class BackgroundTaskHandle:
     watcher_task: asyncio.Task | None = None
     cancel_requested: bool = False
     suppress_wakeup: bool = False
+
+    def stop(self, *, deleting: bool) -> None:
+        # 手动取消晚于自然完成时保留唤醒;删会话则连等待写库的任务也不能唤醒。
+        self.suppress_wakeup |= deleting
+        if not self.cancel_requested:
+            self.cancel_requested = self.coro_task.cancel()
 
 
 def serialize_task(row: BackgroundTask) -> dict:
@@ -48,10 +75,15 @@ def serialize_task(row: BackgroundTask) -> dict:
 class BackgroundTaskManager:
     """进程内单例(挂 app.state):_live 仅持 running 任务防 GC 回收,终局落库后立刻移除。"""
 
-    def __init__(self, session_factory, wakeup_fn: Callable[[str], Awaitable[str | None]] | None = None, *, instance_id: str = ""):
+    def __init__(
+        self, session_factory, wakeup_fn: Callable[[str], Awaitable[str | None]] | None = None,
+        *, instance_id: str = "", redis_client=None,
+    ):
         self._factory = session_factory
         self._wakeup_fn = wakeup_fn
         self._instance_id = instance_id
+        self._redis = redis_client
+        self._cancel_listener: asyncio.Task | None = None
         self._shutting_down = False
         self._live: dict[str, BackgroundTaskHandle] = {}
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
@@ -73,73 +105,88 @@ class BackgroundTaskManager:
         tool_name: str,
         args: dict,
     ) -> str:
-        """接管超时未完的工具协程:落库 running → 注册 _live → 挂 watcher → 推 task_started。"""
-        async with self._db_lock:
-            async with self._factory() as s:
-                row = await task_store.create_task(
-                    s,
-                    session_id=session_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    origin_run_id=origin_run_id,
-                    tool_call_id=tool_call_id,
-                    tool_name=tool_name,
-                    args=args,
-                    owner_instance_id=self._instance_id,
-                )
-                task_id = row.id
-                task_payload = serialize_task(row)
+        """接管超时未完的工具协程:登记句柄 → 落库 running → 挂 watcher 顺序推送事件。"""
+        task_id = BackgroundTask.new_id()
         handle = BackgroundTaskHandle(
             task_id=task_id,
             session_id=session_id,
             user_id=user_id,
             coro_task=coro_task,
         )
+        # 先登记再提交,不能让远端在 commit 与 refresh 之间误以为本机没有活任务。
         self._live[task_id] = handle
-        handle.watcher_task = asyncio.create_task(self._watch(handle))
-        self._emit(session_id, {"type": "task_started", "task": task_payload})
+        if self._redis is not None and self._instance_id and self._cancel_listener is None:
+            self._cancel_listener = asyncio.create_task(self._listen_for_cancels())
+        try:
+            async with self._db_lock, self._factory() as s:
+                row = await task_store.create_task(
+                    s, task_id=task_id, session_id=session_id, user_id=user_id, agent_id=agent_id,
+                    origin_run_id=origin_run_id, tool_call_id=tool_call_id, tool_name=tool_name,
+                    args=args, owner_instance_id=self._instance_id,
+                )
+                task_payload = serialize_task(row)
+        except (asyncio.CancelledError, Exception):
+            # commit 可能已成功。停止工具,由独立 watcher 重试补偿,不让调用方等待 DB 恢复。
+            handle.stop(deleting=True)
+            handle.watcher_task = asyncio.create_task(self._watch(handle, None))
+            await asyncio.gather(coro_task, return_exceptions=True)
+            raise
+        handle.watcher_task = asyncio.create_task(self._watch(handle, task_payload))
         return task_id
 
-    async def _watch(self, handle: BackgroundTaskHandle) -> None:
+    async def _watch(self, handle: BackgroundTaskHandle, started: dict | None) -> None:
         status = "completed"
         result_json: str | None = None
         error: str | None = None
         task_payload: dict | None = None
         try:
+            # 由同一个 watcher 顺序发布,即使工具在接管时已结束也不会先收到终局。
+            if started is not None:
+                await self._emit(handle.session_id, {"type": "task_started", "task": started})
             try:
                 value = await handle.coro_task
                 result_json = json.dumps(value, ensure_ascii=False)
             except asyncio.CancelledError:
-                if handle.cancel_requested:
-                    status = "cancelled"
-                    error = "cancelled by user"
-                else:
-                    status = "interrupted"
-                    error = "server shutdown"
+                status = "interrupted"
+                error = "server shutdown"
             except Exception as e:
                 status = "failed"
                 error = str(e)
-
-            async with self._db_lock:
-                async with self._factory() as s:
-                    row = await task_store.finish_task(
-                        s, handle.task_id, status=status, result=result_json, error=error
-                    )
-                    if row is not None:
-                        task_payload = serialize_task(row)
+            # 工具可能捕获取消后返回清理结果。已接受取消就不能再产生可唤醒的 completed/failed。
+            if handle.cancel_requested:
+                status, result_json, error = "cancelled", None, "cancelled by user"
+            task_payload = await self._finish(handle.task_id, status, result_json, error)
         finally:
             self._live.pop(handle.task_id, None)
 
         if task_payload is None:
             return
         if status == "cancelled":
-            self._emit(handle.session_id, {"type": "task_cancelled", "task": task_payload})
+            await self._emit(handle.session_id, {"type": "task_cancelled", "task": task_payload})
             return
         if status == "interrupted":
             return
-        self._emit(handle.session_id, {"type": "task_finished", "task": task_payload})
+        await self._emit(handle.session_id, {"type": "task_finished", "task": task_payload})
         if not handle.suppress_wakeup:
             await self._try_wakeup(handle.session_id)
+
+    async def _finish(self, task_id: str, status: str, result: str | None, error: str | None) -> dict | None:
+        """工具只执行一次。写库断线时保留结果并退避重试,不占用其他任务的写锁。"""
+        delay = 0
+        while True:
+            try:
+                async with self._db_lock, self._factory() as s:
+                    row = await task_store.finish_task(s, task_id, status=status, result=result, error=error)
+                    if row is None and delay:
+                        # 上一次可能已 commit,只是读取结果失败。Reaper 抢先写入的终局不广播。
+                        row = await task_store.get_task(s, task_id)
+                    return serialize_task(row) if row is not None and row.status == status else None
+            except (OSError, SQLAlchemyError):
+                logger.warning("failed to persist background task %s; retrying", task_id, exc_info=True)
+                if self._shutting_down:
+                    return None
+                delay = min(2 * delay, 2) if delay else 0.1
+                await asyncio.sleep(delay)
 
     async def _try_wakeup(self, session_id: str) -> str | None:
         if self._shutting_down or self._wakeup_fn is None:
@@ -150,7 +197,7 @@ class BackgroundTaskManager:
             logger.exception("wakeup run failed to start for session %s", session_id)
             return None
         if run_id:
-            self._emit(session_id, {"type": "wakeup_run_started", "session_id": session_id, "run_id": run_id})
+            await self._emit(session_id, {"type": "wakeup_run_started", "session_id": session_id, "run_id": run_id})
         return run_id
 
     async def on_session_idle(self, session_id: str) -> None:
@@ -158,57 +205,93 @@ class BackgroundTaskManager:
         await self._try_wakeup(session_id)
 
     async def cancel_task(self, user_id: str, task_id: str) -> BackgroundTask:
-        """幂等终止后台任务:非本人 404;running 取消协程并等终局落库,已终局直接返回现状。"""
-        async with self._factory() as s:
-            row = await task_store.get_owned_task(s, user_id, task_id)
-        if row is None:
-            raise TaskNotFound("background task not found")
-        if row.status != "running":
-            return row
-        handle = self._live.get(task_id)
-        if handle is not None:
-            handle.cancel_requested = True
-            handle.coro_task.cancel()
-            if handle.watcher_task is not None:
-                try:
-                    await handle.watcher_task
-                except BaseException:
-                    pass
-        else:
-            # 进程内无句柄但 DB 仍为 running(兜底):直接翻 cancelled
-            task_payload: dict | None = None
-            session_id_out = row.session_id
-            async with self._factory() as s:
-                finished = await task_store.finish_task(
-                    s, task_id, status="cancelled", error="cancelled by user"
-                )
-                if finished is not None:
-                    task_payload = serialize_task(finished)
-            if task_payload is not None:
-                self._emit(session_id_out, {"type": "task_cancelled", "task": task_payload})
-        async with self._factory() as s:
-            updated = await task_store.get_task(s, task_id)
-        return updated or row
+        """只信任新事务读出的终局,不把发出取消指令当作已停止。"""
+        async with _cancel_deadline():
+            while True:
+                async with self._factory() as s:
+                    row = await task_store.get_owned_task(s, user_id, task_id)
+                if row is None:
+                    raise TaskNotFound("background task not found")
+                if row.status not in ("running", "interrupted"):
+                    return row
+                if not await self._stop_pending([row], deleting=False):
+                    return row
+                await asyncio.sleep(0.1)
 
     async def cancel_session_tasks(self, session_id: str) -> None:
-        """删 session 前先停并等待该 session 全部 running 后台任务(不触发唤醒)。"""
-        handles = [h for h in list(self._live.values()) if h.session_id == session_id]
-        for h in handles:
-            h.suppress_wakeup = True
-            h.cancel_requested = True
-            h.coro_task.cancel()
-        watchers = [h.watcher_task for h in handles if h.watcher_task is not None]
-        if watchers:
-            await asyncio.gather(*watchers, return_exceptions=True)
+        """RunManager 持会话锁并已停 run;每轮重查以覆盖正在接管的任务。"""
+        async with _cancel_deadline():
+            while True:
+                for handle in self._live.values():
+                    if handle.session_id == session_id:
+                        handle.stop(deleting=True)
+                async with self._factory() as s:
+                    rows = await task_store.list_session_tasks_to_stop(s, session_id)
+                pending = await self._stop_pending(rows, deleting=True)
+                # 工具已退出也可能还在提交接管事务。不能先删会话、再落下一条孤立的 running。
+                if not pending and not any(h.session_id == session_id for h in self._live.values()):
+                    return
+                await asyncio.sleep(0.1)
+
+    def _stop_local(self, task_id: str, user_id: str, session_id: str, *, deleting: bool) -> bool:
+        handle = self._live.get(task_id)
+        if handle is None:
+            return True
+        if (handle.user_id, handle.session_id) != (user_id, session_id):
+            return False
+        handle.stop(deleting=deleting)
+        return handle.coro_task.done()
+
+    async def _stop_pending(self, rows: list[BackgroundTask], *, deleting: bool) -> bool:
+        """running 等 DB 终局;已被回收但属主恢复在线的任务还要等本人确认工具退出。"""
+        pending = False
+        by_owner: dict[str, list] = {}
+        for row in rows:
+            pending |= row.status == "running"
+            owner = row.owner_instance_id
+            if owner == self._instance_id:
+                pending |= not self._stop_local(row.id, row.user_id, row.session_id, deleting=deleting)
+            elif owner:
+                by_owner.setdefault(owner, []).append([row.id, row.user_id, row.session_id, row.status == "interrupted"])
+
+        # Pub/Sub 可能丢包或先于属主建立订阅。重发是幂等的,超时交给调用方重试。
+        for owner, targets in by_owner.items():
+            if self._redis is None:
+                raise TaskUnavailable("暂时无法联系后台任务所在的服务，请稍后重试")
+            command = json.dumps({"deleting": deleting, "tasks": targets})
+            receivers = await self._redis.publish(f"task:cancel:{owner}", command)
+            checks = [f"task:stopped:{owner}:{tid}" for tid, _, _, confirm in targets if confirm]
+            if checks:
+                alive, *acks = await self._redis.mget([alive_key(owner), *checks])
+                if receivers or alive is not None:
+                    pending |= None in acks
+        return pending
+
+    async def _listen_for_cancels(self) -> None:
+        while not self._shutting_down:
+            try:
+                async with self._subscription(f"task:cancel:{self._instance_id}") as messages:
+                    async for command in messages:
+                        for tid, uid, sid, confirm in command["tasks"]:
+                            stopped = self._stop_local(tid, uid, sid, deleting=command["deleting"])
+                            if confirm and stopped:
+                                async with asyncio.timeout(_REDIS_TIMEOUT):
+                                    await self._redis.set(f"task:stopped:{self._instance_id}:{tid}", "1", ex=15)
+            except Exception:
+                logger.warning("background task cancel subscription lost; retrying", exc_info=True)
+                await asyncio.sleep(0.5)
 
     async def shutdown(self, timeout: float = 10.0) -> None:
         """应用关停:取消全部活跃后台任务并等待子进程清理完成(标 interrupted,不唤醒),DB 兜底清本实例残留。"""
         self._shutting_down = True
+        if self._cancel_listener is not None:
+            self._cancel_listener.cancel()
+            await asyncio.gather(self._cancel_listener, return_exceptions=True)
+            self._cancel_listener = None
         handles = list(self._live.values())
         for h in handles:
             h.suppress_wakeup = True
-            if not h.coro_task.done():
-                h.cancel_requested = False
+            if not h.coro_task.done() and not h.cancel_requested:
                 h.coro_task.cancel()
         watchers = [h.watcher_task for h in handles if h.watcher_task is not None]
         if watchers:
@@ -229,11 +312,62 @@ class BackgroundTaskManager:
         if watchers:
             await asyncio.wait_for(asyncio.gather(*watchers, return_exceptions=True), timeout=timeout)
 
-    def _emit(self, session_id: str, event: dict) -> None:
+    async def _emit(self, session_id: str, event: dict) -> None:
+        if self._redis is not None:
+            try:
+                async with asyncio.timeout(_REDIS_TIMEOUT):
+                    await self._redis.publish(f"session:events:{session_id}", json.dumps(event, ensure_ascii=False))
+            except Exception:
+                # 事件是实时通知,详情可从 DB 重载;发布故障不能阻止落库、清理或唤醒。
+                logger.warning("failed to publish %s for session %s", event["type"], session_id, exc_info=True)
+            return
         for q in list(self._subscribers.get(session_id) or ()):
             q.put_nowait(event)
 
+    @asynccontextmanager
+    async def _subscription(self, channel: str):
+        async with aclosing(self._redis.pubsub()) as pubsub:
+            try:
+                async with asyncio.timeout(_REDIS_TIMEOUT):
+                    await pubsub.subscribe(channel)
+                    # subscribe 只发送命令;确认服务端已完成订阅后才能返回 SSE 响应头。
+                    ack = await pubsub.get_message(timeout=None)
+                    if not ack or ack["type"] != "subscribe":
+                        raise ConnectionError("missing subscription acknowledgement")
+            except (OSError, RedisError) as exc:
+                logger.warning("failed to subscribe to %s", channel, exc_info=True)
+                raise TaskUnavailable("暂时无法接收后台任务通知，请稍后重试") from exc
+            yield self._messages(pubsub)
+
+    async def _messages(self, pubsub) -> AsyncIterator:
+        try:
+            while True:
+                msg = await pubsub.get_message(timeout=15)
+                if msg is None:
+                    async with asyncio.timeout(_REDIS_TIMEOUT):
+                        await pubsub.ping()
+                        msg = await pubsub.get_message(timeout=None)
+                if msg and msg["type"] == "message":
+                    yield json.loads(msg["data"])
+        except (OSError, RedisError, ValueError) as exc:
+            logger.warning("background task subscription lost", exc_info=True)
+            raise TaskUnavailable("后台任务通知连接已断开，请重试") from exc
+
+    @asynccontextmanager
+    async def session_events(self, session_id: str):
+        if self._redis is None:
+            async with aclosing(self._local_events(session_id)) as events:
+                yield events
+            return
+        async with self._subscription(f"session:events:{session_id}") as events:
+            yield events
+
     async def subscribe_session(self, session_id: str) -> AsyncIterator[dict]:
+        async with self.session_events(session_id) as events:
+            async for event in events:
+                yield event
+
+    async def _local_events(self, session_id: str) -> AsyncIterator[dict]:
         q: asyncio.Queue = asyncio.Queue()
         self._subscribers.setdefault(session_id, set()).add(q)
         try:

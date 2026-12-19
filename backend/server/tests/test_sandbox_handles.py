@@ -5,6 +5,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fakeredis import FakeAsyncRedis
 from opensandbox import Sandbox
 
 from server.agent.runner import RunManager, RunSetupFailed
@@ -15,6 +16,7 @@ from server.sandbox.manager import SandboxHandle, SandboxManager, SandboxUnavail
 from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
 from server.settings import load_settings
 from server.skills.loader import scan_workspace_catalog
+from server.tests.test_api_sessions import GatedLLM
 from server.tools.dispatcher import Tool
 
 
@@ -183,6 +185,36 @@ async def test_cancel_before_registration_releases_lease(session_factory, tmp_pa
     assert not rm._runs
 
 
+# Redis 会话锁在注册后即可释放,但工作区必须持续借用直到旧属主发现执行权已被收回。
+async def test_revoked_run_releases_evicted_workspace(session_factory, tmp_path):
+    async with session_factory() as s:
+        agent = await agents.create_agent(s, "bot")
+    manager = _manager(tmp_path)
+    llm = GatedLLM()
+    async with FakeAsyncRedis() as redis:
+        rm = RunManager(session_factory, llm, sandbox_manager=manager, redis_client=redis, instance_id="a")
+        sid, rid = await rm.start_run("u", agent.id, None, "hi")
+        task = rm._runs[rid].task
+        handle = manager._handles[sid]
+        try:
+            async with asyncio.timeout(3):
+                stream = rm.subscribe(rid)
+                await anext(stream)
+                await stream.aclose()
+                assert not await redis.exists(f"lock:session:{sid}")
+                await manager.ensure("other")
+                handle.sandbox.close.assert_not_called()
+                async with session_factory() as s:
+                    await sessions.interrupt_runs_by_ids(s, [rid])
+                llm.gate.set()
+                await task
+                handle.sandbox.close.assert_awaited_once()
+                handle.sandbox.kill.assert_not_called()
+        finally:
+            llm.gate.set()
+            await rm.shutdown()
+
+
 async def _pending_session(session_factory):
     async with session_factory() as s:
         agent = await agents.create_agent(s, "bot")
@@ -245,7 +277,7 @@ async def test_shutdown_aborts_workspace_preparation(session_factory, tmp_path, 
         await resume.wait()
         return await scan_workspace_catalog(workspace)
 
-    monkeypatch.setattr("server.agent.runner.scan_workspace_catalog", scan)
+    monkeypatch.setattr("server.agent.run_start.scan_workspace_catalog", scan)
     tm = BackgroundTaskManager(session_factory)
     llm = Mock()
     rm = RunManager(session_factory, llm, sandbox_manager=manager, task_manager=tm)

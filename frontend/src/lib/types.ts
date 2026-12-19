@@ -235,6 +235,7 @@ export interface Conversation {
   backgroundTasks: BackgroundTask[]
   runningTaskCount: number
   streamingWakeup?: boolean
+  deleteError?: string
 }
 
 export type SessionSseEvent =
