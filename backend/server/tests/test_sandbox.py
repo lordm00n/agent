@@ -180,7 +180,50 @@ async def test_opensandbox_backend_maps_sdk(tmp_path):
     await ws.write_bytes("x.bin", b"\x00\x01")
     assert await ws.read_bytes("x.bin") == b"\x00\x01"
     code, out = await ws.run("whatever", 5)
-    assert code == 7 and out == "outerr"
+    assert code == 7 and out == "out\nerr"
+
+
+# OpenSandbox 多行 stdout:execd 按行发不带换行的 OutputMessage,list_files 与 scan_workspace_catalog 必须正确切分出每个 SKILL.md
+async def test_opensandbox_multiline_stdout_and_skill_scan():
+    from server.skills.loader import scan_workspace_catalog
+
+    skill_md = b"---\nname: demo\ndescription: Demo skill.\n---\nbody"
+
+    class FakeFiles:
+        async def read_bytes(self, path):
+            if path == "/workspace/.agents/skills/demo/SKILL.md":
+                return skill_md
+            raise FileNotFoundError(path)
+
+    class FakeCommands:
+        async def run(self, command, opts=None):
+            class Msg:
+                def __init__(self, t): self.text = t
+            class Logs:
+                stdout = [
+                    Msg("/workspace/.agents/skills/.managed-skills.json"),
+                    Msg("/workspace/.agents/skills/demo/SKILL.md"),
+                    Msg("/workspace/.agents/skills/demo/README.md"),
+                ]
+                stderr = []
+            class Exec:
+                logs = Logs()
+                exit_code = 0
+                error = None
+            return Exec()
+
+    class FakeSandbox:
+        files = FakeFiles()
+        commands = FakeCommands()
+
+    ws = SandboxWorkspace(OpenSandboxBackend(FakeSandbox()))
+    assert await ws.list_files(".agents/skills") == [
+        ".agents/skills/.managed-skills.json",
+        ".agents/skills/demo/README.md",
+        ".agents/skills/demo/SKILL.md",
+    ]
+    catalog = await scan_workspace_catalog(ws)
+    assert [(s.name, s.description) for s in catalog.skills] == [("demo", "Demo skill.")]
 
 
 # OpenSandbox exists:走 test -e 命令而不调 get_file_info,避免文件不存在时 SDK 刷 404 ERROR 日志

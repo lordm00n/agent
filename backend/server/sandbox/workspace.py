@@ -342,7 +342,7 @@ class OpenSandboxBackend:
 
     async def list_files(self, path: str) -> list[str]:
         # 用 find 递归列文件:search 的 pattern 语义各版本不一,find 结果稳定可解析
-        exit_code, output = await self.run(f"find {path} -type f -print 2>/dev/null", 30)
+        exit_code, output = await self.run(f"find {shlex.quote(path)} -type f -print 2>/dev/null", 30)
         if exit_code not in (0, None):
             return []
         return [line.strip() for line in output.splitlines() if line.strip()]
@@ -389,13 +389,24 @@ class OpenSandboxBackend:
         return EndpointInfo(url=url, headers=dict(ep.headers or {}))
 
     @staticmethod
+    def _join_logs(messages) -> str:
+        # execd 按行推送 OutputMessage 且不带尾部换行;未自带换行的分片之间补 \n
+        parts: list[str] = []
+        for m in messages:
+            if parts and not parts[-1].endswith(("\n", "\r")) and not m.text.startswith(("\n", "\r")):
+                parts.append("\n")
+            parts.append(m.text)
+        return "".join(parts)
+
+    @staticmethod
     def _execution_result(execution) -> tuple[int | None, str]:
-        stdout = "".join(m.text for m in execution.logs.stdout)
-        stderr = "".join(m.text for m in execution.logs.stderr)
-        output = stdout + stderr
+        stdout = OpenSandboxBackend._join_logs(execution.logs.stdout)
+        stderr = OpenSandboxBackend._join_logs(execution.logs.stderr)
+        output = f"{stdout}\n{stderr}" if stdout and stderr and not stdout.endswith("\n") else stdout + stderr
         exit_code = execution.exit_code
         if exit_code is None and execution.error is not None:
             exit_code = execution.error.exit_code
             if execution.error.value and execution.error.value not in output:
-                output += f"{execution.error.name}: {execution.error.value}"
+                err_line = f"{execution.error.name}: {execution.error.value}"
+                output = f"{output}\n{err_line}" if output and not output.endswith("\n") else output + err_line
         return exit_code, output
