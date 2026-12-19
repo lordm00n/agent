@@ -67,11 +67,34 @@ export function dirBasename(path: string): string {
   return idx === -1 ? trimmed : trimmed.slice(idx + 1)
 }
 
+/** 对话列表筛选(设计规范 IXHHM / aieba §3):Agent 下拉与关键词取交集(AND),
+ * 关键词按对话标题(无标题回退「新对话」)与 Agent 名称不区分大小写匹配,结果按 updatedAt 降序。 */
+export function filterConversations(
+  conversations: Conversation[],
+  opts: {
+    agentFilter: string
+    searchQuery: string
+    agentName: (agentId: string) => string
+  },
+): Conversation[] {
+  const q = opts.searchQuery.trim().toLowerCase()
+  return conversations
+    .filter((c) => {
+      if (opts.agentFilter !== 'all' && c.agentId !== opts.agentFilter) return false
+      if (!q) return true
+      const title = (c.title?.trim() || '新对话').toLowerCase()
+      const agent = opts.agentName(c.agentId).toLowerCase()
+      return title.includes(q) || agent.includes(q)
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
 /** 按运行环境分组:固定首位 Sandbox,其后依次为各本地项目目录。
- * 筛选单 Agent 时其配置的空目录也显示为空分组;历史会话指向被移除目录时保留分组。 */
+ * 筛选单 Agent 时其配置的空目录也显示为空分组;历史会话指向被移除目录时保留分组;
+ * 搜索激活时(hideEmptyGroups=true)仅展示有命中对话的分组。 */
 export function groupConversations(
   conversations: Conversation[],
-  opts: { agentFilter: string; agents: Agent[] | null },
+  opts: { agentFilter: string; agents: Agent[] | null; hideEmptyGroups?: boolean },
 ): ConversationGroup[] {
   const sandboxConvs: Conversation[] = []
   const localByDir = new Map<string, Conversation[]>()
@@ -84,7 +107,7 @@ export function groupConversations(
     }
   }
 
-  if (opts.agentFilter !== 'all' && opts.agents) {
+  if (!opts.hideEmptyGroups && opts.agentFilter !== 'all' && opts.agents) {
     const selected = opts.agents.find((a) => a.id === opts.agentFilter)
     for (const dir of selected?.local_dirs ?? []) ensureDir(dir)
   }
@@ -101,16 +124,25 @@ export function groupConversations(
     }
   }
 
-  const groups: ConversationGroup[] = [
-    { key: 'sandbox', mode: 'sandbox', workspaceDir: null, label: 'Sandbox', conversations: sandboxConvs },
-  ]
+  const groups: ConversationGroup[] = []
+  if (!opts.hideEmptyGroups || sandboxConvs.length > 0) {
+    groups.push({
+      key: 'sandbox',
+      mode: 'sandbox',
+      workspaceDir: null,
+      label: 'Sandbox',
+      conversations: sandboxConvs,
+    })
+  }
   for (const dir of orderedDirs) {
+    const list = localByDir.get(dir) ?? []
+    if (opts.hideEmptyGroups && list.length === 0) continue
     groups.push({
       key: `local:${dir}`,
       mode: 'local',
       workspaceDir: dir,
       label: dirBasename(dir),
-      conversations: localByDir.get(dir) ?? [],
+      conversations: list,
     })
   }
   return groups

@@ -15,6 +15,7 @@ import {
   deriveTitle,
   dirBasename,
   entriesFromRuns,
+  filterConversations,
   formatDurationMs,
   formatRelativeTime,
   formatTaskResultSummary,
@@ -556,4 +557,48 @@ it('uses background_tasks as the single source of truth for matching tool_call_i
     taskId: 't_no_msg',
     status: 'running',
   })
+})
+
+// 场景 23:filterConversations —— 按标题(无标题回退「新对话」)与 Agent 名称不区分大小写过滤,且与 agentFilter 取交集(AND)并按 updatedAt 降序
+it('filters conversations by search query (title or agent name) combined with agentFilter', () => {
+  const names: Record<string, string> = { a1: '代码审查员', a2: '翻译官' }
+  const agentName = (id: string) => names[id] ?? '未知 Agent'
+  const c1 = { ...createConversation('a1'), title: '审查 Agent Loop 并发逻辑', updatedAt: 100 }
+  const c2 = { ...createConversation('a1'), title: '权限边界梳理', updatedAt: 300 }
+  const c3 = { ...createConversation('a2'), title: 'README 英文翻译', updatedAt: 200 }
+  const c4 = { ...createConversation('a2'), title: null, updatedAt: 400 }
+
+  // 仅关键词:大小写不敏感匹配标题
+  expect(
+    filterConversations([c1, c2, c3, c4], { agentFilter: 'all', searchQuery: 'agent loop', agentName }).map((c) => c.id),
+  ).toEqual([c1.id])
+
+  // 按 Agent 名称搜索并保持 updatedAt 降序
+  expect(
+    filterConversations([c1, c2, c3, c4], { agentFilter: 'all', searchQuery: '审查员', agentName }).map((c) => c.id),
+  ).toEqual([c2.id, c1.id])
+
+  // 无标题会话可被「新对话」命中
+  expect(
+    filterConversations([c1, c2, c3, c4], { agentFilter: 'all', searchQuery: '新对话', agentName }).map((c) => c.id),
+  ).toEqual([c4.id])
+
+  // 搜索词与 Agent 筛选取交集(AND)
+  expect(
+    filterConversations([c1, c2, c3, c4], { agentFilter: 'a1', searchQuery: '并发', agentName }).map((c) => c.id),
+  ).toEqual([c1.id])
+  expect(
+    filterConversations([c1, c2, c3, c4], { agentFilter: 'a2', searchQuery: '并发', agentName }),
+  ).toEqual([])
+})
+
+// 场景 24:groupConversations 开启 hideEmptyGroups —— 搜索态仅保留有命中会话的分组,不展示空 Sandbox 与空本地目录
+it('hides empty Sandbox and configured local directory groups when hideEmptyGroups is true', () => {
+  const agents = [
+    { id: 'a1', name: '代码审查员', agents_md_hash: '', is_default: true, local_dirs: ['/work/agent', '/work/empty'] },
+  ]
+  const cLoc = createConversation('a1', { mode: 'local', workspaceDir: '/work/agent' })
+  const groups = groupConversations([cLoc], { agentFilter: 'a1', agents, hideEmptyGroups: true })
+  expect(groups.map((g) => g.key)).toEqual(['local:/work/agent'])
+  expect(groups[0].conversations).toEqual([cLoc])
 })

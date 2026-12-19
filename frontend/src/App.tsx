@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from 'react'
 
 import { GlobalSidebar, type SidebarTab } from '@/components/layout/GlobalSidebar'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { AgentsPage } from '@/features/agents/AgentsPage'
 import { ChatPage } from '@/features/chat/ChatPage'
 import { SkillsPage } from '@/features/skills/SkillsPage'
@@ -73,29 +74,31 @@ function App() {
   const activeTab: SidebarTab = isChat ? 'chat' : isSkills ? 'skills' : 'agents'
 
   return (
-    <div className="flex h-dvh overflow-hidden">
-      <GlobalSidebar
-        activeTab={activeTab}
-        onTabChange={(tab: SidebarTab) =>
-          navigate(tab === 'agents' ? AGENTS_PATH : tab === 'skills' ? SKILLS_PATH : CHAT_PATH)
-        }
-        user={auth.user}
-        onLogout={() => {
-          void logout()
-          setAuth({ phase: 'login' })
-          navigate(LOGIN_PATH, { replace: true })
-        }}
-      />
-      <div className={isChat ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <ChatPage tabActive={isChat} onNavigate={navigate} />
+    <TooltipProvider delayDuration={150}>
+      <div className="flex h-dvh overflow-hidden">
+        <GlobalSidebar
+          activeTab={activeTab}
+          onTabChange={(tab: SidebarTab) =>
+            navigate(tab === 'agents' ? AGENTS_PATH : tab === 'skills' ? SKILLS_PATH : CHAT_PATH)
+          }
+          user={auth.user}
+          onLogout={() => {
+            void logout()
+            setAuth({ phase: 'login' })
+            navigate(LOGIN_PATH, { replace: true })
+          }}
+        />
+        <div className={isChat ? 'flex min-w-0 flex-1' : 'hidden'}>
+          <ChatPage tabActive={isChat} onNavigate={navigate} />
+        </div>
+        <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
+          <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />
+        </div>
+        <div className={isSkills ? 'flex min-w-0 flex-1' : 'hidden'}>
+          <SkillsPage route={route} tabActive={isSkills} onNavigate={navigate} />
+        </div>
       </div>
-      <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />
-      </div>
-      <div className={isSkills ? 'flex min-w-0 flex-1' : 'hidden'}>
-        <SkillsPage route={route} tabActive={isSkills} onNavigate={navigate} />
-      </div>
-    </div>
+    </TooltipProvider>
   )
 }
 
