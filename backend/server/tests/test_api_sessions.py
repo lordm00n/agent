@@ -53,6 +53,7 @@ def _settings(tmp_path) -> Settings:
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True, local_mode_enabled=True,
     )
 
 

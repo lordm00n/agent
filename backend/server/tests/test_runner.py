@@ -104,6 +104,7 @@ class CompactionLLM(FakeLLM):
 def _isolate_home(monkeypatch, tmp_path):
     """HOME 指向空目录:隔离 user root ~/.agents/skills,不受本机真实 skill 干扰。"""
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
 
 
 async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None, sandbox_manager=None):

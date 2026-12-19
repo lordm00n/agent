@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 
 from server.agent.agents_md import MAX_CHARS as AGENTS_MD_MAX_CHARS
@@ -16,8 +17,9 @@ from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import skills as skill_store
 from server.db import tasks as task_store
-from server.db.models import ChatSession, Compaction
+from server.db.models import ChatSession, Compaction, SandboxBinding
 from server.local.workspace import LocalWorkspace
+from server.sandbox.manager import SandboxHandle, SandboxManager, SandboxUnavailable
 from server.skills.loader import SkillCatalog, scan_local_catalog, scan_workspace_catalog
 from server.skills.prompt import render_skills_section
 from server.skills.sync import manifest_hash, sync_skills
@@ -44,8 +46,9 @@ class RunSetup:
     history_seqs: list = field(default_factory=list)
     latest: Compaction | None = None
     binding_pairs: list = field(default_factory=list)
-    provider_id: str | None = None
+    binding: SandboxBinding | None = None
     agents_md_hash: str = ""
+    workspace_lease: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def load(self, s, agents_md_hash: str) -> None:
         if self.session is not None:
@@ -53,8 +56,7 @@ class RunSetup:
         if self.mode == "sandbox":
             bindings = await skill_store.list_agent_skills(s, self.agent_id)
             self.binding_pairs = [(skill, version) for _b, skill, version in bindings]
-            binding = await sandbox_store.get_binding(s, self.session_id)
-            self.provider_id = binding.provider_sandbox_id if binding else None
+            self.binding = await sandbox_store.get_binding(s, self.session_id)
         self.agents_md_hash = agents_md_hash
 
     async def cleanup_unregistered_run(self, session_factory, run_id: str) -> None:
@@ -76,9 +78,14 @@ class RunSetup:
             pass  # 调用方会重抛原异常,补偿任务继续运行
 
 
+def _require_local_mode(enabled: bool) -> None:
+    if not enabled:
+        raise RunBadRequest("当前部署已禁用 Local 模式。请新建沙箱会话，或联系管理员启用本地目录。")
+
+
 async def user_setup(
     s, *, user_id: str, agent_id: str, session_id: str | None, out_session_id: str,
-    mode: str, workspace_dir: str | None, active_by_session: dict[str, str],
+    mode: str, workspace_dir: str | None, active_by_session: dict[str, str], local_enabled: bool,
 ) -> RunSetup:
     agent = await agent_store.get_agent(s, agent_id)
     if agent is None:
@@ -92,6 +99,7 @@ async def user_setup(
             raise RunConflict("session already has a running run")
         mode, workspace_dir = session.mode, session.workspace_dir
     elif mode == "local":
+        _require_local_mode(local_enabled)
         if not workspace_dir or not workspace_dir.strip():
             raise RunBadRequest("workspace_dir is required for local mode")
         raw_dir = workspace_dir.strip()
@@ -133,7 +141,7 @@ class PreparedWorkspace:
     workspace: object
     catalog: SkillCatalog
     agents_md_text: str
-    agents_md_workspace: object = None
+    sandbox_handle: SandboxHandle | None = None
     agents_md_base: str = ""
     agents_md_remote: str = ""
 
@@ -143,9 +151,10 @@ class PreparedWorkspace:
         return [system_message(system)] if system else []
 
 
-async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager, storage) -> PreparedWorkspace:
+async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager, storage, local_enabled: bool) -> PreparedWorkspace:
     """准备 Local 或 Sandbox 工作区。使用启动校验时的绑定快照,不跨沙箱调用持有 DB 连接。"""
     if setup.mode == "local":
+        _require_local_mode(local_enabled)  # 续聊和后台唤醒以 DB 中的模式为准
         directory = setup.workspace_dir
         if not directory or not os.path.isabs(directory) or not os.path.isdir(directory):
             raise RunSetupFailed(f"local workspace directory does not exist: {directory}")
@@ -163,10 +172,19 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
 
     sid, user_id, agent_id = setup.session_id, setup.user_id, setup.agent_id
     try:
-        handle = await sandbox_manager.ensure(sid, user_id, agent_id, setup.provider_id)
+        binding = setup.binding
+        if binding and isinstance(sandbox_manager, SandboxManager) and not sandbox_manager.matches_mount(binding):
+            # connect 无法改变旧实例的挂载;缓存和 DB 的旧 id 都不能再复用。
+            logger.warning("sandbox mount changed for session %s, recreating", sid)
+            await sandbox_manager.release(sid)
+            binding = None
+        handle = await sandbox_manager.ensure(sid, user_id, agent_id, binding.provider_sandbox_id if binding else None)
+        await setup.workspace_lease.enter_async_context(handle.lease())
         workspace = handle.workspace
         async with session_factory() as s:
-            await sandbox_store.upsert_binding(s, sid, user_id, agent_id, handle.provider_sandbox_id, handle.host_path)
+            await sandbox_store.upsert_binding(
+                s, sid, user_id, agent_id, handle.provider_sandbox_id, handle.host_path, workspace.root,
+            )
         if setup.binding_pairs and storage is None:
             raise RunSetupFailed("object storage is not configured for skill sync")
         if storage is not None:
@@ -180,8 +198,11 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
         async with session_factory() as s:
             refreshed = await agent_store.get_agent(s, agent_id)
         remote = refreshed.agents_md_hash if refreshed else setup.agents_md_hash
-        return PreparedWorkspace(workspace, catalog, text, workspace, base, remote)
+        return PreparedWorkspace(workspace, catalog, text, handle, base, remote)
     except RunSetupFailed:
         raise
+    except SandboxUnavailable as e:
+        raise RunSetupFailed(str(e)) from e
     except Exception as e:
-        raise RunSetupFailed(f"sandbox setup failed: {e}") from e
+        logger.exception("sandbox setup failed for session %s", sid)
+        raise RunSetupFailed("沙箱工作区准备失败，请重试；若仍失败，请联系管理员检查沙箱和存储配置。") from e

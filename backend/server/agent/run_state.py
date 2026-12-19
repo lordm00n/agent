@@ -1,6 +1,7 @@
 """Run 的共享状态和领域异常。调用方仍从 runner 导入。"""
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 
 
@@ -43,6 +44,7 @@ class RunState:
     summary: str | None = None
     compaction_created_at: object = None
     registry: object = None  # 本 run 的 registry(绑该 session 沙箱 + catalog 快照)
+    workspace_lease: AsyncExitStack | None = None
     agents_md_workspace: object = None  # 本 run 沙箱(AGENTS.md 回写用;None = 不回写)
     agents_md_agent_id: str = ""
     agents_md_base_hash: str = ""  # run 开始同步后的本地基线 hash

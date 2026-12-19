@@ -17,6 +17,8 @@ FastAPI + SSE streaming agent service, one chat endpoint per agent.
     DATABASE_URL=mysql+asyncmy://user:password@localhost:3306/agent
     ```
 
+    默认使用真实 OpenSandbox（包括 `localhost:8080`）。填写 `OPEN_SANDBOX_DOMAIN`、`OPEN_SANDBOX_API_KEY`，并将 `SANDBOX_HOST_ROOT` 设为 **OpenSandbox 主机**的存储根目录。没有 OpenSandbox 时，仅在可信开发环境显式设置 `SANDBOX_LOCAL_SIMULATION=true`，命令会在本机执行。详见[沙箱配置与迁移](../docs/arch/sandbox-multi-instance.md)。
+
 3. 安装依赖并启动:
 
     ```bash

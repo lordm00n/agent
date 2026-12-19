@@ -26,6 +26,7 @@ from server.db import sessions as store
 from server.db import tasks as task_store
 from server.db.models import ChatSession, Run
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
+from server.settings import load_settings
 from server.skills.expand import expand_skill_commands
 from server.tools.builtin import build_registry
 from server.tools.dispatcher import ExecutionContext
@@ -48,7 +49,7 @@ class RunManager:
     """每实例一份;只有直接构造且未注入 Redis 时使用单机缓冲和锁。"""
 
     def __init__(
-        self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini",
+        self, session_factory, llm, registry=None, workspace_root: str | None = None, model: str = "gpt-4o-mini",
         compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None,
         *, instance_id: str = "", redis_client=None,
     ):
@@ -57,6 +58,7 @@ class RunManager:
         self._instance_id = instance_id
         self._redis = redis_client
         self._starting: set[asyncio.Future] = set()
+        self._preparing: set[asyncio.Task] = set()
         self._hooks = hooks if hooks is not None else HookRegistry()
         self._task_manager = task_manager
         if task_manager is not None:
@@ -65,12 +67,15 @@ class RunManager:
         self._model = model
         self._compaction_profile = compaction_profile
         self._storage = storage
-        if sandbox_manager is not None:
-            self._sandbox_manager = sandbox_manager
-        elif settings is not None and getattr(settings, "open_sandbox_domain", ""):
-            self._sandbox_manager = SandboxManager(settings)
-        else:
-            self._sandbox_manager = local_sandbox_manager(settings, os.path.join(workspace_root, ".sandbox-sessions"))
+        if sandbox_manager is None:
+            settings = settings or load_settings()
+            if settings.sandbox_local_simulation:
+                root = os.path.join(workspace_root or settings.workspace_root, ".sandbox-sessions")
+                sandbox_manager = local_sandbox_manager(settings, root)
+            else:
+                sandbox_manager = SandboxManager(settings)
+        self._sandbox_manager = sandbox_manager
+        self._local_enabled = settings is not None and settings.local_mode_enabled
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
@@ -82,7 +87,12 @@ class RunManager:
         await self._control.start()
 
     async def shutdown(self, timeout: float = 10.0) -> None:
+        # 取消尚在准备的启动;进入建 run 事务后必须等注册或补偿完成。
+        for task in self._preparing:
+            task.cancel()
         await self._control.shutdown(self._starting, timeout)
+        if isinstance(self._sandbox_manager, SandboxManager):
+            await self._sandbox_manager.close()
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[tuple[int, AgentEvent]]:
         """按游标重放再转实时;断开订阅不取消后台执行。"""
@@ -127,15 +137,23 @@ class RunManager:
             await lease.reacquire()
 
     @asynccontextmanager
-    async def _start_guard(self, session_id: str):
+    async def _start_guard(self, session_id: str, *, wakeup: bool = False):
         if self._control.shutting_down:
             raise RunSetupFailed("server is shutting down")
+        task = asyncio.current_task()
         done = asyncio.get_running_loop().create_future()
         self._starting.add(done)
         try:
             async with self._session_lock(session_id) as lease:
+                self._preparing.add(task)
                 yield lease
+        except asyncio.CancelledError:
+            if not self._control.shutting_down or task not in self._preparing:
+                raise
+            if not wakeup:
+                raise RunSetupFailed("服务正在重启，请稍后重试。") from None
         finally:
+            self._preparing.discard(task)
             done.set_result(None)
             self._starting.remove(done)
 
@@ -166,8 +184,10 @@ class RunManager:
                     setup = await user_setup(
                         s, user_id=user_id, agent_id=agent_id, session_id=session_id, out_session_id=out_session_id,
                         mode=mode, workspace_dir=workspace_dir, active_by_session=self._active_by_session,
+                        local_enabled=self._local_enabled,
                     )
-                started = await self._start_run_locked(setup, content, lease)
+                async with setup.workspace_lease:
+                    started = await self._start_run_locked(setup, content, lease)
             return started
         except asyncio.CancelledError:
             if started is not None:  # 注册后等待 Redis 解锁时断连,路由还拿不到 ID
@@ -177,6 +197,7 @@ class RunManager:
     async def _prepare_workspace(self, setup: RunSetup) -> PreparedWorkspace:
         return await prepare_workspace(
             setup, session_factory=self._factory, sandbox_manager=self._sandbox_manager, storage=self._storage,
+            local_enabled=self._local_enabled,
         )
 
     def _registry_for(self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str):
@@ -185,6 +206,7 @@ class RunManager:
             ExecutionContext(
                 user_id=setup.user_id, agent_id=setup.agent_id, session_id=setup.session_id,
                 run_id=run_id, workspace=prepared.workspace, task_manager=self._task_manager,
+                sandbox_handle=prepared.sandbox_handle,
             ),
         )
 
@@ -203,6 +225,7 @@ class RunManager:
             ))
         registry = self._registry_for(setup, prepared, run_id)
         await self._check_lease(lease)
+        self._preparing.discard(asyncio.current_task())
         try:
             initial_seqs: list[int] = []
             async with self._factory() as s:
@@ -239,20 +262,22 @@ class RunManager:
         """后台任务完成/失败后串行唤醒 Agent;忙或无待投递的完成/失败任务直接空返。"""
         if self._control.shutting_down:
             return None
-        async with self._start_guard(session_id) as lease:
+        async with self._start_guard(session_id, wakeup=True) as lease:
             if self._control.shutting_down or session_id in self._active_by_session:
                 return None
             async with self._factory() as s:
                 setup = await wakeup_setup(s, session_id)
             if setup is None:
                 return None
-            return await self._start_wakeup_run_locked(setup, lease)
+            async with setup.workspace_lease:
+                return await self._start_wakeup_run_locked(setup, lease)
 
     async def _start_wakeup_run_locked(self, setup: RunSetup, lease) -> str | None:
         sid = setup.session_id
         prepared = await self._prepare_workspace(setup)
         prefix = prepared.system_prefix()
         await self._check_lease(lease)
+        self._preparing.discard(asyncio.current_task())
         run_id = Run.new_id()
         try:
             initial_seqs: list[int] = []
@@ -290,7 +315,7 @@ class RunManager:
         state = RunState(
             run_id=run_id, session_id=setup.session_id, user_id=setup.user_id, registry=registry,
             agent_id=setup.agent_id, prompt=prompt, messages=messages, seqs=seqs,
-            agents_md_workspace=prepared.agents_md_workspace, agents_md_agent_id=setup.agent_id,
+            agents_md_workspace=prepared.workspace if prepared.sandbox_handle else None, agents_md_agent_id=setup.agent_id,
             agents_md_base_hash=prepared.agents_md_base, agents_md_remote_hash=prepared.agents_md_remote,
         )
         if setup.latest is not None:
@@ -300,6 +325,8 @@ class RunManager:
         self._runs[run_id] = state
         self._active_by_session[setup.session_id] = run_id
         state.task = asyncio.create_task(self._execute(state))
+        # 会话锁只保护启动,工作区借用则随 run 保留至终局或属主失效。
+        state.workspace_lease = setup.workspace_lease.pop_all()
         return state
 
     async def discard_start(self, user_id: str, session_id: str, run_id: str, *, draft: bool) -> None:
@@ -394,7 +421,7 @@ class RunManager:
         except _RunRevoked:
             # 终局由 DB 的胜方决定,缺帧由订阅方按 Stream 尾号补,旧属主不得再发一帧。
             state.finished = True
-            self._unregister(state)
+            await self._unregister(state)
         except asyncio.CancelledError:
             if state.shutdown_requested:
                 await self._finish_and_publish(
@@ -431,10 +458,12 @@ class RunManager:
                 await asyncio.sleep(delay)
                 delay = min(5, delay * 2)
 
-    def _unregister(self, state: RunState) -> None:
+    async def _unregister(self, state: RunState) -> None:
         self._runs.pop(state.run_id, None)
         if self._active_by_session.get(state.session_id) == state.run_id:
             self._active_by_session.pop(state.session_id, None)
+        if state.workspace_lease is not None:
+            await state.workspace_lease.aclose()
 
     async def _do_finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
         """终局执行体:回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
@@ -473,6 +502,6 @@ class RunManager:
                 async with state.condition:
                     state.finished = True
                     state.condition.notify_all()
-            self._unregister(state)
+            await self._unregister(state)
         if self._task_manager is not None and not state.suppress_idle_wakeup:
             asyncio.create_task(self._task_manager.on_session_idle(state.session_id))

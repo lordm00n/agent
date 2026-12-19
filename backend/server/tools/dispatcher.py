@@ -7,10 +7,12 @@ LLM 直接调用经 ToolRegistry.execute()(JSON 包装)进入 dispatch();
 
 import asyncio
 import inspect
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from server.agent.context import backgrounded_placeholder
+from server.sandbox.manager import SandboxHandle
 
 ExecutionMode = Literal["parallel", "sequential"]
 
@@ -39,6 +41,7 @@ class ExecutionContext:
     workspace: object = None  # Workspace | None
     source: str = "llm"  # llm | codemode
     task_manager: object = None  # BackgroundTaskManager | None
+    sandbox_handle: SandboxHandle | None = None
 
 
 @dataclass
@@ -130,7 +133,8 @@ class ToolDispatcher:
     async def _invoke(self, tool: Tool, args: dict, *, should_bg: bool, tool_call_id: str | None) -> ToolOutcome:
         if not should_bg:
             return ToolOutcome(ok=True, value=await _call(tool, args))
-        coro_task = asyncio.create_task(_call(tool, args))
+        # 租约跟随工具协程而非 run:移交后台后,直至工具结束或取消清理完成才释放。
+        coro_task = asyncio.create_task(_call(tool, args, self.context.sandbox_handle))
         try:
             # 严禁用 wait_for:超时不得取消原协程,原地移交 BackgroundTaskManager
             done, _ = await asyncio.wait({coro_task}, timeout=tool.background_timeout)
@@ -168,8 +172,7 @@ class ToolDispatcher:
         )
 
 
-async def _call(tool: Tool, args: dict):
-    result = tool.fn(args)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
+async def _call(tool: Tool, args: dict, handle: SandboxHandle | None = None):
+    async with handle.lease() if handle is not None else nullcontext():
+        result = tool.fn(args)
+        return await result if inspect.isawaitable(result) else result

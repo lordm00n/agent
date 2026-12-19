@@ -4,7 +4,7 @@ import logging
 import os
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from dotenv import load_dotenv
 
@@ -35,13 +35,17 @@ class Settings:
     token_ttl_secs: int
     compaction_profile: CompactionProfile | None = None
     # OpenSandbox:session 沙箱连接与固定镜像(见 opensandbox-skills spec §7)
-    # 空 = 未配置 OpenSandbox:本地模式(workspace 下模拟挂载);生产在 .env 设域名走真实沙箱
+    # 沙箱模拟和直接访问本机项目的 Local 模式分别显式开启。
+    sandbox_local_simulation: bool = False
+    local_mode_enabled: bool = False
     open_sandbox_domain: str = ""
     open_sandbox_api_key: str = ""
     sandbox_image: str = "python:3.13-slim"  # 须带 python3(codemode)且有 bash/find(既有工具)
     sandbox_host_root: str = "/data/opensandbox"
     sandbox_workspace_root: str = "/workspace"
     sandbox_idle_timeout_seconds: int = 1800
+    sandbox_handle_cache_size: int = 128
+    sandbox_handle_idle_seconds: int = 300
     # S3 兼容对象存储(私有空间):AK/SK 只在后端,走 SigV4 鉴权
     s3_endpoint_url: str = ""
     s3_region: str = ""
@@ -49,6 +53,41 @@ class Settings:
     s3_secret_key: str = ""
     s3_bucket: str = ""
     s3_prefix: str = "agent/"
+
+    def __post_init__(self):
+        if self.sandbox_handle_cache_size <= 0:
+            raise ValueError("SANDBOX_HANDLE_CACHE_SIZE must be positive")
+        if self.sandbox_handle_idle_seconds <= 0:
+            raise ValueError("SANDBOX_HANDLE_IDLE_SECONDS must be positive")
+        if self.sandbox_local_simulation:
+            return
+        if not self.open_sandbox_domain.strip():
+            raise ValueError("请配置 OPEN_SANDBOX_DOMAIN；仅在可信开发环境中可设 SANDBOX_LOCAL_SIMULATION=true")
+        # 路径属于 OpenSandbox 主机和容器,不能在 Agent 上 resolve、探测或建目录。
+        for name, value in (
+            ("SANDBOX_HOST_ROOT", self.sandbox_host_root),
+            ("SANDBOX_WORKSPACE_ROOT", self.sandbox_workspace_root),
+        ):
+            path = PurePosixPath(value)
+            if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts or any(c in value for c in "\\:\x00"):
+                raise ValueError(f"{name} 必须是非根的 POSIX 绝对路径，不能包含 ..、反斜杠、冒号或空字符")
+
+
+def _env_bool(name: str) -> bool:
+    match os.environ.get(name, "false").strip().lower():
+        case "true" | "1" | "yes" | "on":
+            return True
+        case "false" | "0" | "no" | "off":
+            return False
+        case _:
+            raise ValueError(f"{name} must be true or false")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError as e:
+        raise ValueError(f"{name} must be an integer") from e
 
 
 def _positive_int(value) -> int | None:
@@ -107,12 +146,16 @@ def load_settings() -> Settings:
         redis_url=redis_url,
         token_ttl_secs=int(os.environ.get("TOKEN_TTL_SECS") or DEFAULT_TOKEN_TTL_SECS),
         compaction_profile=_load_compaction_profile(model),
-        open_sandbox_domain=os.environ.get("OPEN_SANDBOX_DOMAIN") or "",
+        sandbox_local_simulation=_env_bool("SANDBOX_LOCAL_SIMULATION"),
+        local_mode_enabled=_env_bool("ENABLE_LOCAL_MODE"),
+        open_sandbox_domain=os.environ.get("OPEN_SANDBOX_DOMAIN", "").strip(),
         open_sandbox_api_key=os.environ.get("OPEN_SANDBOX_API_KEY") or "",
         sandbox_image=os.environ.get("SANDBOX_IMAGE") or "python:3.13-slim",
-        sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT") or "/data/opensandbox",
-        sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT") or "/workspace",
+        sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT", Settings.sandbox_host_root),
+        sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT", Settings.sandbox_workspace_root),
         sandbox_idle_timeout_seconds=int(os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS") or 1800),
+        sandbox_handle_cache_size=_env_int("SANDBOX_HANDLE_CACHE_SIZE", Settings.sandbox_handle_cache_size),
+        sandbox_handle_idle_seconds=_env_int("SANDBOX_HANDLE_IDLE_SECONDS", Settings.sandbox_handle_idle_seconds),
         s3_endpoint_url=os.environ.get("S3_ENDPOINT_URL") or "",
         s3_region=os.environ.get("S3_REGION") or "",
         s3_access_key=os.environ.get("S3_ACCESS_KEY") or "",
