@@ -2,7 +2,9 @@
 
 import pytest
 from fakeredis import FakeAsyncRedis
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Session
 
 from server.db.base import init_db
 
@@ -42,6 +44,21 @@ async def session_factory(tmp_path):
         connect_args={"timeout": 30},
     )
     await init_db(engine)
+
+    # SQLite 会忽略 FOR UPDATE;在测试层把带行锁的查询升级为写事务,避免业务代码夹杂 SQLite 兼容分支
+    def _sqlite_for_update_lock(state):
+        if (
+            state.session.get_bind() is engine.sync_engine
+            and getattr(state.statement, "_for_update_arg", None) is not None
+        ):
+            conn = state.session.connection()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    event.listen(Session, "do_orm_execute", _sqlite_for_update_lock)
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    yield factory
-    await engine.dispose()
+    try:
+        yield factory
+    finally:
+        event.remove(Session, "do_orm_execute", _sqlite_for_update_lock)
+        await engine.dispose()

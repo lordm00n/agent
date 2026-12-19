@@ -335,7 +335,7 @@ async def test_message_owner_check_locks_session_first(nodes, session_factory):
     finally:
         event.remove(Session, "do_orm_execute", record)
     writes = next(sql for sql in queries.values() if any("SELECT messages.seq " in q for q in sql))
-    assert "UPDATE sessions" in writes[0]  # SQLite 等效写锁
+    assert "FROM sessions" in writes[0] and "FOR UPDATE" in writes[0]
     assert any("FROM runs" in q and "owner_instance_id" in q for q in writes)
 
 

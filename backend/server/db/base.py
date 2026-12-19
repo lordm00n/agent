@@ -25,8 +25,6 @@ async def init_db(engine: AsyncEngine) -> None:
 
     async with engine.begin() as conn:
         if conn.dialect.name != "mysql":
-            if conn.dialect.name == "sqlite":
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
             await conn.run_sync(Base.metadata.create_all)
             return
 

@@ -4,16 +4,31 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from server.db.base import Base, init_db
 
 
+def _sqlite_serial_engine(url: str):
+    """测试层给 SQLite 建表事务加 BEGIN IMMEDIATE,模拟 MySQL GET_LOCK 的串行语义。"""
+    engine = create_async_engine(url, connect_args={"timeout": 30})
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _disable_implicit_begin(dbapi_conn, _):
+        dbapi_conn.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _begin_immediate(conn):
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
+
+
 # 多实例同时冷启动同一空库,所有初始化都成功且所有表都建齐
 async def test_concurrent_init_creates_all_tables(tmp_path):
     url = f"sqlite+aiosqlite:///{tmp_path / 'cold.db'}"
-    engines = [create_async_engine(url) for _ in range(3)]
+    engines = [_sqlite_serial_engine(url) for _ in range(3)]
     try:
         results = await asyncio.gather(*(init_db(e) for e in engines), return_exceptions=True)
         assert results == [None] * len(engines)

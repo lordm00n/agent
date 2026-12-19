@@ -1,11 +1,10 @@
 """会话写入的共同锁顺序:先锁 sessions 主键,再访问 runs/messages。"""
 
 import asyncio
-import sqlite3
 from contextlib import asynccontextmanager
 from functools import wraps
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,13 +39,6 @@ def retry_lock_conflicts(operation):
 
 async def lock_session(session: AsyncSession, session_id: str) -> str | None:
     """锁到当前事务结束,返回最新的归属用户;查标量避免命中 ORM 旧对象。"""
-    if session.get_bind().dialect.name == "sqlite":
-        # SQLite 忽略 FOR UPDATE。空更新先取得写锁,显式保留 updated_at 以免触发 onupdate。
-        return await session.scalar(
-            update(ChatSession).where(ChatSession.id == session_id)
-            .values(updated_at=ChatSession.updated_at).returning(ChatSession.user_id)
-            .execution_options(synchronize_session=False)
-        )
     return await session.scalar(
         select(ChatSession.user_id).where(ChatSession.id == session_id).with_for_update()
     )
@@ -62,10 +54,7 @@ async def locked_session(session: AsyncSession, session_id: str, user_id: str | 
         yield
     except OperationalError as exc:
         await session.rollback()
-        code = getattr(exc.orig, "sqlite_errorcode", None)
-        if exc.orig.args[:1] in ((1205,), (1213,)) or (
-            code is not None and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-        ):
+        if exc.orig.args[:1] in ((1205,), (1213,)):
             raise SessionLockConflict("Session is busy; refresh and retry.") from exc
         raise
     except BaseException:

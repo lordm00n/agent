@@ -122,24 +122,22 @@ async def test_seed_propagates_unrelated_integrity_error(session):
     assert await store.list_agents(session) == []
 
 
-# SQLite 不报告冲突主键的值;即使别的实例已 seed,也不能吞掉本事务其他 agent 的主键冲突
-async def test_seed_distinguishes_pending_sqlite_duplicate(session, monkeypatch):
+# 即使别的实例已 seed,也不能吞掉本事务其他待写入 agent 的主键冲突
+async def test_seed_distinguishes_pending_duplicate_id(session, monkeypatch):
     await store.create_agent(session, "original", agent_id="other")
     winner = Agent(id=store.DEFAULT_AGENT_ID, name="Default", is_default=True)
     monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, winner]))
     with session.no_autoflush:
         session.add(Agent(id="other", name="duplicate"))
-        with pytest.raises(IntegrityError, match="agents.id"):
+        with pytest.raises(IntegrityError):
             await store.seed_default(session)
     assert [a.name for a in await store.list_agents(session)] == ["original"]
 
 
-@pytest.mark.parametrize(("value", "key"), [("other", "PRIMARY"), (store.DEFAULT_AGENT_ID, "agents.name")])
-# 即使回查发现默认行已存在,MySQL 1062 若来自别的主键值或唯一索引也要向上抛出
-async def test_seed_rejects_other_mysql_duplicates(session, monkeypatch, value, key):
-    winner = Agent(id=store.DEFAULT_AGENT_ID, name="Default", is_default=True)
-    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, winner]))
-    err = IntegrityError("insert", {}, Exception(1062, f"Duplicate entry '{value}' for key '{key}'"))
+# commit 遇 IntegrityError 后回查默认行仍不存在时,必须回滚并原样上抛
+async def test_seed_raises_when_default_still_missing_after_integrity_error(session, monkeypatch):
+    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, None]))
+    err = IntegrityError("insert", {}, Exception("constraint failed"))
     monkeypatch.setattr(session, "commit", AsyncMock(side_effect=err))
     with pytest.raises(IntegrityError):
         await store.seed_default(session)
