@@ -5,14 +5,18 @@ import hashlib
 import httpx
 import pytest
 
+from server.agent.agents_md import fetch_agents_md
 from server.api.app import create_app
+from server.db import agents as store
+from server.db import skills as skill_store
 from server.storage.local import LocalObjectStorage
 from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
-async def client(session_factory, tmp_path):
+async def client(session_factory, tmp_path, monkeypatch):
     """起 app + ASGI client;内存库由 conftest 的 session_factory 提供,对象存储用本地目录。"""
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
     app = create_app(session_factory=session_factory, storage=LocalObjectStorage(tmp_path / "obj"))
     await auth_bypass(app, session_factory)
     transport = httpx.ASGITransport(app=app)
@@ -95,6 +99,64 @@ async def test_patch_agent_clears_agents_md(client):
 async def test_patch_missing_agent_404(client):
     resp = await client.patch("/api/v1/agents/no-such-id", json={"name": "x"})
     assert resp.status_code == 404
+
+
+# 切换、清空和删除 Agent 后,已取到旧 hash 的读者仍可下载每份正文;过期编辑不能覆盖胜者。
+async def test_old_agents_md_readers_survive_pointer_changes(client, tmp_path):
+    storage = LocalObjectStorage(tmp_path / "obj")
+    first = (await client.post("/api/v1/agents", json={"name": "a", "agents_md": "one"})).json()
+    url = "/api/v1/agents/" + first["id"]
+    second = (await client.patch(url, json={"agents_md": "two"})).json()
+    conflict = await client.patch(url, json={"expected_revision": first["revision"], "agents_md": "stale"})
+    assert conflict.status_code == 409 and "刷新" in conflict.json()["detail"]
+    assert (await client.get(url)).json() == second
+    assert (await client.patch(url, json={"agents_md": ""})).status_code == 200
+    third = (await client.patch(url, json={"agents_md": "three"})).json()
+    assert (await client.delete(url)).status_code == 204
+    for version in (first, second, third):
+        assert await fetch_agents_md(storage, version["id"], version["agents_md_hash"]) == version["agents_md"]
+
+
+# 只改目录也会使旧表单过期,旧页面不得用完整表单覆盖目录或删除 Agent。
+async def test_agent_revision_covers_dirs_and_name(client, tmp_path):
+    first = (await client.post("/api/v1/agents", json={"name": "bot"})).json()
+    url = "/api/v1/agents/" + first["id"]
+    params = {"expected_revision": first["revision"]}
+    changed = (await client.patch(url, json={**params, "local_dirs": [str(tmp_path)]})).json()
+    assert changed["revision"] != first["revision"]
+    assert (await client.patch(url, json={**params, "name": "old", "local_dirs": []})).status_code == 409
+    assert (await client.delete(url, params=params)).status_code == 409
+    assert (await client.get(url)).json() == changed
+    renamed = await client.patch(url, json={"expected_revision": changed["revision"], "name": "new"})
+    assert renamed.json()["revision"] != changed["revision"]
+
+
+# 已缓存 Agent 被另一事务删除后,更新和侧表替换必须重新确认主行存在,不能写出孤儿。
+async def test_stale_agent_after_delete(session_factory, tmp_path):
+    async with session_factory() as a, session_factory() as b:
+        agent = await store.create_agent(a, "old")
+        sid = agent.id
+        assert await store.delete_agent(b, sid)
+        assert await store.update_agent(a, sid, name="bad") is None
+        with pytest.raises(ValueError, match="agent not found"):
+            await store.replace_local_dirs(a, sid, [str(tmp_path)])
+        with pytest.raises(ValueError, match="agent not found"):
+            await skill_store.replace_agent_skills(a, sid, [])
+        assert await store.list_local_dirs(a, sid) == []
+
+
+# 存储层只写入了部分 AGENTS.md 时,不能切换指针,按相同内容重试仍应能修复孤儿对象。
+async def test_incomplete_agents_md_upload_can_retry(client, monkeypatch):
+    agent = (await client.post("/api/v1/agents", json={"name": "bot", "agents_md": "old"})).json()
+    url = "/api/v1/agents/" + agent["id"]
+    put = LocalObjectStorage.put
+    with monkeypatch.context() as m:
+        m.setattr(LocalObjectStorage, "put", lambda self, key, data: put(self, key, data[:-1]))
+        failed = await client.patch(url, json={"agents_md": "new"})
+        assert failed.status_code == 503
+    assert (await client.get(url)).json() == agent
+    assert (await client.patch(url, json={"agents_md": "new"})).status_code == 200
+    assert (await client.get(url)).json()["agents_md"] == "new"
 
 
 # 删除:204 无 body;删后单查 404;重复删 404

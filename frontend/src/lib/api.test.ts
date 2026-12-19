@@ -12,11 +12,14 @@ import {
   createAgent,
   deleteAgent,
   deleteSession,
+  discardSkillDraft,
   fetchAgent,
   fetchLocalDirectories,
   fetchSessionDetail,
   fetchSessions,
   parseSseFrame,
+  publishSkill,
+  saveSkillDraftFile,
   startRun,
   subscribeRunEvents,
   updateAgent,
@@ -35,6 +38,26 @@ function sseResponse(body: string, headers: Record<string, string> = {}): Respon
     { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } },
   )
 }
+
+// 保存、发布、丢弃草稿和删除 Agent 必须携带页面版本,冲突时展示后端恢复提示。
+it('sends preconditions for draft and agent writes', async () => {
+  const fetchMock = vi.fn().mockImplementation(() =>
+    Promise.resolve(new Response(JSON.stringify({ detail: '请刷新后重试' }), { status: 409 })),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await expect(saveSkillDraftFile('s', 'a.txt', 'hi', 2, 'd')).rejects.toThrow('请刷新后重试')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ content: 'hi', revision: 2, draft_id: 'd' })
+    await expect(publishSkill('s', 'd', 2)).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/skills/s/publish?draft_id=d&revision=2')
+    await expect(discardSkillDraft('s', 'd', 2)).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/skills/s/draft?draft_id=d&revision=2')
+    await expect(deleteAgent('a', 'rev')).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/agents/a?expected_revision=rev')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 // 场景 1:完整一帧(data: JSON + \n\n)应解析出带 seq 的事件
 it('parses a complete frame into an event', () => {
@@ -135,6 +158,21 @@ it('subscribes run events with after_seq and cancels a run', async () => {
   const status = await cancelRun('r1')
   expect(status).toEqual({ id: 'r1', session_id: 's1', status: 'cancelled' })
   vi.unstubAllGlobals()
+})
+
+// 读流故障是可重试的传输错误,不能作为终局传给聊天状态或覆盖最后一个真实游标
+it('keeps transport failures out of the run sequence', async () => {
+  const body =
+    'data: {"type":"text_delta","seq":2,"content":"hi"}\n\n' +
+    'event: stream_error\ndata: {"type":"stream_error","message":"请刷新重试","retryable":true}\n\n'
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse(body)))
+  const received: number[] = []
+  try {
+    await expect(subscribeRunEvents('r1', 1, (e) => received.push(e.seq))).rejects.toThrow('请刷新重试')
+    expect(received).toEqual([2])
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })
 
 // 场景 8:sessions 列表/详情/删除的请求形态:列表带 agent_id 过滤、详情 GET、删除 DELETE

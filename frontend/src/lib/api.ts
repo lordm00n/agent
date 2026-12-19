@@ -37,20 +37,22 @@ export async function fetchAgent(id: string): Promise<Agent> {
   return res.json()
 }
 
+type SseFrame = SseEvent | SessionSseEvent | { type: 'stream_error'; message: string; retryable: boolean }
+
 /** 单帧 → 事件;data: 前缀剥离,坏帧/注释行(心跳)返回 null(容错不中断流)。 */
-export function parseSseFrame(frame: string): SseEvent | null {
+export function parseSseFrame(frame: string): SseFrame | null {
   const line = frame.split('\n').find((l) => l.startsWith('data: '))
   if (!line) return null
   try {
-    return JSON.parse(line.slice('data: '.length)) as SseEvent
+    return JSON.parse(line.slice('data: '.length)) as SseFrame
   } catch {
     return null
   }
 }
 
 /** 消费一块字节流文本:完整帧解析为事件,半帧留缓冲。 */
-export function consumeSseChunk(buffer: string): { events: SseEvent[]; rest: string } {
-  const events: SseEvent[] = []
+export function consumeSseChunk(buffer: string): { events: SseFrame[]; rest: string } {
+  const events: SseFrame[] = []
   let rest = buffer
   for (;;) {
     const idx = rest.indexOf('\n\n')
@@ -79,7 +81,10 @@ async function readSse<T>(res: Response, onEvent: (event: T) => void): Promise<v
     buffer += decoder.decode(value, { stream: true })
     const { events, rest } = consumeSseChunk(buffer)
     buffer = rest
-    for (const event of events) onEvent(event as unknown as T)
+    for (const event of events) {
+      if (event.type === 'stream_error') throw new Error(event.message)
+      onEvent(event as T)
+    }
   }
 }
 
@@ -233,7 +238,7 @@ export async function createAgent(
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; agents_md?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
+  fields: { name?: string; agents_md?: string; expected_revision?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',
@@ -296,25 +301,35 @@ export async function saveSkillDraftFile(
   path: string,
   content: string,
   revision: number,
+  draftId: string,
 ): Promise<SkillDraft> {
   const res = await authedFetch(`/api/v1/skills/${id}/draft/files/${path}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ content, revision }),
+    body: JSON.stringify({ content, revision, draft_id: draftId }),
   })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
 }
 
 /** POST /api/v1/skills/{id}/publish:发布草稿为下一版本;无变更返回 409。 */
-export async function publishSkill(id: string): Promise<SkillVersion> {
-  const res = await authedFetch(`/api/v1/skills/${id}/publish`, { method: 'POST' })
+export async function publishSkill(id: string, draftId: string, revision: number): Promise<SkillVersion> {
+  const params = new URLSearchParams({ draft_id: draftId, revision: String(revision) })
+  const res = await authedFetch(`/api/v1/skills/${id}/publish?${params}`, { method: 'POST' })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
 }
 
+/** 放弃已确认的草稿;服务端拒绝删除其他实例刚更新或重新创建的草稿。 */
+export async function discardSkillDraft(id: string, draftId: string, revision: number): Promise<void> {
+  const params = new URLSearchParams({ draft_id: draftId, revision: String(revision) })
+  const res = await authedFetch(`/api/v1/skills/${id}/draft?${params}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(await errorMessage(res))
+}
+
 /** DELETE /api/v1/agents/{id};成功 204 无响应体。 */
-export async function deleteAgent(id: string): Promise<void> {
-  const res = await authedFetch(`/api/v1/agents/${id}`, { method: 'DELETE' })
+export async function deleteAgent(id: string, revision?: string): Promise<void> {
+  const query = revision ? `?expected_revision=${encodeURIComponent(revision)}` : ''
+  const res = await authedFetch(`/api/v1/agents/${id}${query}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(await errorMessage(res))
 }

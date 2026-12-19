@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.api.deps import get_current_user, get_session
+from server.api.library_errors import library_errors
 from server.api.schemas.skills import (
     BoundAgentOut,
     DraftFileIn,
@@ -20,7 +21,6 @@ from server.db import agents as agent_store
 from server.db import skills as store
 from server.db.models import User
 from server.skills import library
-from server.storage.base import StorageError
 
 router = APIRouter(prefix="/api/v1/skills", dependencies=[Depends(get_current_user)])
 
@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/v1/skills", dependencies=[Depends(get_current_us
 def _storage(request: Request):
     storage = getattr(request.app.state, "storage", None)
     if storage is None:
-        raise HTTPException(status_code=503, detail="object storage is not configured")
+        raise HTTPException(status_code=503, detail="文件存储尚未配置，请联系管理员配置后重试。")
     return storage
 
 
@@ -52,11 +52,9 @@ async def _summary(session: AsyncSession, skill) -> SkillSummaryOut:
 async def upload_skills(request: Request, file: UploadFile, user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
     storage = _storage(request)
     data = await file.read()
-    try:
+    with library_errors():
         results = await library.import_zip(session, storage, data, user_id=user.id)
-    except (ValueError, StorageError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from None
-    return [{"skill": (await _summary(session, skill)).model_dump(mode="json"), "version": _version_out(version).model_dump(mode="json"), "created": created} for skill, version, created in results]
+        return [{"skill": (await _summary(session, skill)).model_dump(mode="json"), "version": _version_out(version).model_dump(mode="json"), "created": created} for skill, version, created in results]
 
 
 @router.get("", response_model=list[SkillSummaryOut])
@@ -88,7 +86,7 @@ async def get_skill_files(skill_id: str, request: Request, version_id: str | Non
     skill = await store.get_skill(session, skill_id)
     if skill is None:
         raise HTTPException(status_code=404, detail="skill not found")
-    try:
+    with library_errors():
         if draft:
             d = await store.get_draft(session, skill_id)
             if d is None:
@@ -102,8 +100,6 @@ async def get_skill_files(skill_id: str, request: Request, version_id: str | Non
         files = await library.get_version_files(storage, version)
         manifest_files = {f["path"]: f for f in (version.manifest or {}).get("files", [])}
         return SkillFilesOut(source="version", version_id=version.id, files=[_file_out(p, files[p], manifest_files.get(p, {})) for p in sorted(files)])
-    except StorageError as e:
-        raise HTTPException(status_code=503, detail=str(e)) from None
 
 
 def _file_out(path: str, data: bytes, meta: dict) -> SkillFileOut:
@@ -115,48 +111,44 @@ def _file_out(path: str, data: bytes, meta: dict) -> SkillFileOut:
 @router.post("/{skill_id}/draft", response_model=SkillDraftOut)
 async def create_draft(skill_id: str, request: Request, session: AsyncSession = Depends(get_session)):
     storage = _storage(request)
-    try:
+    with library_errors():
         d = await library.create_draft(session, storage, skill_id)
-    except ValueError as e:
-        status = 404 if "not found" in str(e) else 400
-        raise HTTPException(status_code=status, detail=str(e)) from None
-    except StorageError as e:
-        raise HTTPException(status_code=503, detail=str(e)) from None
     return SkillDraftOut(id=d.id, skill_id=d.skill_id, base_version_id=d.base_version_id, revision=d.revision, content_hash=d.content_hash, updated_at=d.updated_at)
+
+
+@router.delete("/{skill_id}/draft", status_code=204)
+async def discard_draft(
+    skill_id: str, draft_id: str, revision: int = Query(ge=1), session: AsyncSession = Depends(get_session),
+):
+    with library_errors():
+        await library.discard_draft(session, skill_id, draft_id, revision)
 
 
 @router.put("/{skill_id}/draft/files/{path:path}", response_model=SkillDraftOut)
 async def save_draft_file(skill_id: str, path: str, req: DraftFileIn, request: Request, session: AsyncSession = Depends(get_session)):
     storage = _storage(request)
-    try:
-        d = await library.save_draft_file(session, storage, skill_id, path, req.content.encode("utf-8"), req.revision)
-    except library.RevisionConflict as e:
-        raise HTTPException(status_code=409, detail=str(e)) from None
-    except (ValueError, StorageError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from None
+    with library_errors():
+        d = await library.save_draft_file(session, storage, skill_id, path, req.content.encode("utf-8"), req.revision, req.draft_id)
     return SkillDraftOut(id=d.id, skill_id=d.skill_id, base_version_id=d.base_version_id, revision=d.revision, content_hash=d.content_hash, updated_at=d.updated_at)
 
 
 @router.delete("/{skill_id}/draft/files/{path:path}", response_model=SkillDraftOut)
-async def delete_draft_file(skill_id: str, path: str, request: Request, revision: int = Query(ge=1), session: AsyncSession = Depends(get_session)):
+async def delete_draft_file(
+    skill_id: str, path: str, request: Request, revision: int = Query(ge=1),
+    draft_id: str | None = None, session: AsyncSession = Depends(get_session),
+):
     storage = _storage(request)
-    try:
-        d = await library.delete_draft_file(session, storage, skill_id, path, revision)
-    except library.RevisionConflict as e:
-        raise HTTPException(status_code=409, detail=str(e)) from None
-    except (ValueError, StorageError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from None
+    with library_errors():
+        d = await library.delete_draft_file(session, storage, skill_id, path, revision, draft_id)
     return SkillDraftOut(id=d.id, skill_id=d.skill_id, base_version_id=d.base_version_id, revision=d.revision, content_hash=d.content_hash, updated_at=d.updated_at)
 
 
 @router.post("/{skill_id}/publish", response_model=SkillVersionOut)
-async def publish(skill_id: str, request: Request, user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
+async def publish(
+    skill_id: str, request: Request, draft_id: str | None = None, revision: int | None = Query(None, ge=1),
+    user: User = Depends(get_current_user), session: AsyncSession = Depends(get_session),
+):
     storage = _storage(request)
-    try:
-        version = await library.publish(session, storage, skill_id, user_id=user.id)
-    except library.PublishConflict as e:
-        raise HTTPException(status_code=409, detail=str(e)) from None
-    except (ValueError, StorageError) as e:
-        status = 404 if "not found" in str(e) else 400
-        raise HTTPException(status_code=status, detail=str(e)) from None
+    with library_errors():
+        version = await library.publish(session, storage, skill_id, user_id=user.id, draft_id=draft_id, revision=revision)
     return _version_out(version)

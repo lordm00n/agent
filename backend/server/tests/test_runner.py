@@ -104,6 +104,7 @@ class CompactionLLM(FakeLLM):
 def _isolate_home(monkeypatch, tmp_path):
     """HOME 指向空目录:隔离 user root ~/.agents/skills,不受本机真实 skill 干扰。"""
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
 
 
 async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None, sandbox_manager=None):
@@ -331,6 +332,37 @@ async def test_cancel_running_run(session_factory, tmp_path):
     await agen.aclose()
 
 
+# 事务内三次锁冲突耗尽后,属主保留收尾任务,恢复时只广播一次真实终局
+async def test_finish_lock_exhaustion_retries_until_confirmed(session_factory, tmp_path, monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    from server.db import session_lock
+
+    llm = GatedLLM()
+    user, agent, manager = await _setup(session_factory, llm, tmp_path)
+    _, rid = await manager.start_run(user.id, agent.id, None, "q")
+    stream = manager.subscribe(rid)
+    await anext(stream)
+    lock = session_lock.lock_session
+    calls = 0
+
+    async def block_finish(*args):
+        nonlocal calls
+        calls += 1
+        if 2 <= calls <= 4:  # 首次是正常写入定稿消息,随后一轮终局事务持续受阻
+            raise OperationalError("lock", {}, Exception(1205, "timeout"))
+        return await lock(*args)
+
+    monkeypatch.setattr(session_lock, "lock_session", block_finish)
+    llm.gate.set()
+    events = await asyncio.wait_for(_collect(stream), 3)
+    assert calls == 5
+    assert [type(event).__name__ for _, event in events] == ["TextDeltaEvent", "DoneEvent"]
+    assert rid in caplog.text
+    async with session_factory() as s:
+        assert (await store.get_run(s, rid)).status == "completed"
+
+
 # 同 session 已有 running 时再发 → RunConflict;跨 session 不受影响
 async def test_same_session_conflict(session_factory, tmp_path):
     llm = GatedLLM()
@@ -385,7 +417,7 @@ async def test_failed_run_persisted_messages_in_context(session_factory, tmp_pat
 
 # 消息落库失败 → run 立即 failed 且指明 persistence;此前已落库的 user 保留,其后不再产生消息
 async def test_persistence_failure_fails_run(session_factory, tmp_path, monkeypatch):
-    async def failing_append(session, session_id, run_id, message, usage_tokens=None):
+    async def failing_append(session, session_id, run_id, message, usage_tokens=None, *, owner_instance_id=None):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(msg_store, "append_message", failing_append)
@@ -916,6 +948,50 @@ async def test_delete_session_waits_for_inflight_start_run_no_orphans(session_fa
         assert await msg_store.list_session_messages(s, sid) == []
 
 
+@pytest.mark.parametrize("failures", [1, 3])
+# 唤醒投递遇死锁应重读重试且只投递一次;连续失败时停止重试、记录异常并保留回执
+async def test_wakeup_retries_transient_lock_conflict(session_factory, tmp_path, monkeypatch, caplog, failures):
+    from sqlalchemy.exc import OperationalError
+
+    from server.agent.tasks import BackgroundTaskManager
+    from server.db import tasks as task_store
+
+    user, agent, manager = await _setup(session_factory, FakeLLM([[TextDelta("ok"), Finish("stop")]]), tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+        task = await task_store.create_task(
+            s, session_id=sess.id, user_id=user.id, agent_id=agent.id,
+            origin_run_id=run.id, tool_call_id="c", tool_name="bash", args={},
+        )
+        await task_store.finish_task(s, task.id, status="completed", result="ok")
+
+    deliver = task_store.stage_mark_delivered
+    attempts = 0
+
+    async def flaky_delivery(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= failures:
+            raise OperationalError("delivery", {}, Exception(1213, "deadlock"))
+        return await deliver(*args)
+
+    monkeypatch.setattr(task_store, "stage_mark_delivered", flaky_delivery)
+    tm = BackgroundTaskManager(session_factory, wakeup_fn=manager.start_wakeup_run)
+    await tm.on_session_idle(sess.id)
+    async with session_factory() as s:
+        runs = await store.list_runs(s, sess.id)
+        saved = await task_store.get_task(s, task.id)
+    if failures == 1:
+        assert attempts == 2 and len(runs) == 2
+        assert saved.wakeup_run_id == runs[-1].id
+        await _collect(manager.subscribe(runs[-1].id))
+    else:
+        assert attempts == 3 and len(runs) == 1
+        assert not saved.notice_delivered
+        assert "wakeup run failed" in caplog.text
+
+
 # delete_session 持锁期间后台任务恰好正常完成:抑制唤醒避免 AB-BA 死锁,且不残留活跃 run/任务
 async def test_delete_session_while_bg_task_finishing_does_not_deadlock(session_factory, tmp_path, monkeypatch):
     from server.agent.tasks import BackgroundTaskManager
@@ -1045,8 +1121,8 @@ async def test_start_run_registration_failure_marks_committed_run_failed(session
     assert (await _wait_status(session_factory, rid3)).status == "completed"
 
 
-# 场景:DB 存在不在内存 _runs 中的僵尸 running 行时,cancel() 兜底翻为 cancelled 解锁会话
-async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory, tmp_path):
+# 没有句柄和属主不能判定为僵尸:取消提示重试,仅由 reaper 认定失联并解锁会话
+async def test_cancel_does_not_finish_ownerless_run(session_factory, tmp_path):
     llm = FakeLLM([[TextDelta("after"), Finish(reason="stop")]])
     user, agent, manager = await _setup(session_factory, llm, tmp_path)
     async with session_factory() as s:
@@ -1060,12 +1136,12 @@ async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory,
     with pytest.raises(RunConflict):
         await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
 
-    status = await manager.cancel(user.id, zombie.id)
-    assert status == "cancelled"
+    with pytest.raises(RunSetupFailed, match="重试"):
+        await manager.cancel(user.id, zombie.id)
     async with session_factory() as s:
         row = await store.get_run(s, zombie.id)
-        assert row is not None and row.status == "cancelled"
-        assert await store.has_running_run(s, sess.id) is False
+        assert row is not None and row.status == "running"
+        assert await store.interrupt_runs_by_ids(s, [zombie.id]) == 1
 
     # 解锁后同一会话可正常发起新 run
     _, rid2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
@@ -1073,4 +1149,19 @@ async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory,
     assert (await _wait_status(session_factory, rid2)).status == "completed"
 
 
+# system_prefix 拼装日志:有内容时打印完整系统提示词(含 AGENTS.md 与 skills 段),为空时打印 <empty>
+def test_system_prefix_logs_assembled_prompt(caplog):
+    import logging
+    from server.agent.run_start import PreparedWorkspace
+    from server.skills.loader import Skill, SkillCatalog
+
+    catalog = SkillCatalog([Skill(name="demo", description="Demo skill", body="body", root="/ws/.agents/skills/demo")])
+    with caplog.at_level(logging.INFO, logger="server.agent.run_start"):
+        PreparedWorkspace(workspace=None, catalog=catalog, agents_md_text="# rules").system_prefix()
+        PreparedWorkspace(workspace=None, catalog=SkillCatalog([]), agents_md_text="").system_prefix()
+
+    msgs = [r.getMessage() for r in caplog.records if "assembled system prompt" in r.getMessage()]
+    assert len(msgs) == 2
+    assert "# rules" in msgs[0] and "- demo: Demo skill" in msgs[0]
+    assert "<empty>" in msgs[1]
 

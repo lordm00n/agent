@@ -197,7 +197,7 @@ async def test_not_ready_during_shutdown(session_factory):
             pass
 
 
-@pytest.mark.parametrize("failure", ["start", "run", "redis"])
+@pytest.mark.parametrize("failure", ["start", "run_start", "run", "redis"])
 # 启动或某步关停抛错时,后续步骤仍按序执行,并向服务进程报告失败。
 async def test_lifespan_failure_still_cleans_up(monkeypatch, failure):
     calls = []
@@ -215,12 +215,13 @@ async def test_lifespan_failure_still_cleans_up(monkeypatch, failure):
     monkeypatch.setattr("server.api.app.redis_from_url", lambda *a, **kw: redis)
     app = create_app(llm=object())
     app.state.liveness = Mock(start=step("start"), stop_reaper=step("reaper"), stop=step("heartbeat"))
-    app.state.run_manager = AsyncMock(shutdown=step("run"))
+    app.state.run_manager = AsyncMock(start=step("run_start"), shutdown=step("run"))
     app.state.task_manager.shutdown = step("task")
     with pytest.raises(RuntimeError, match=failure):
         async with app.router.lifespan_context(app):
             pass
-    assert calls == ["start", "reaper", "run", "task", "heartbeat", "redis", "engine"]
+    expected_start = ["start"] if failure == "start" else ["start", "run_start"]
+    assert calls == expected_start + ["reaper", "run", "task", "heartbeat", "redis", "engine"]
 
 
 # 管理器收尾卡住时有界退出,继续停心跳与后续任务,不关闭注入的 Redis 和数据库。

@@ -9,7 +9,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph host["宿主机 · 后端进程（单进程假设）"]
+    subgraph host["Agent 后端实例"]
         API["FastAPI<br/>api/app.py:create_app"]
         RM["RunManager<br/>agent/runner.py"]
         SM["SandboxManager<br/>sandbox/manager.py<br/>_handles 进程内缓存"]
@@ -28,7 +28,7 @@ flowchart TB
 
     subgraph persist["持久层（跨沙箱重建存活）"]
         MYSQL[("MySQL<br/>sandbox_bindings<br/>session_skill_states")]
-        HOSTFS[("宿主机目录<br/>SANDBOX_HOST_ROOT/sessions/&lt;session_id&gt;/")]
+        HOSTFS[("OpenSandbox 主机目录<br/>SANDBOX_HOST_ROOT/sessions/&lt;session_id&gt;/")]
     end
 
     subgraph ext["外部服务"]
@@ -46,6 +46,7 @@ flowchart TB
 
     DBS --> MYSQL
     SM -->|"Sandbox.connect / create<br/>Volume 只挂单个 session 子目录"| OSB
+    OSB -->|"创建会话子目录"| HOSTFS
     OSB --> EXECD
     HOSTFS -.->|"挂载"| WORK
     SYNC -->|"下载 artifact、校验 SHA-256"| QINIU
@@ -61,15 +62,15 @@ SDK 类型只许出现在 `OpenSandboxBackend` 与 `SandboxManager._ensure_opens
 
 模式在 `RunManager.__init__` 一次性选定，运行中不切换、不互相回退：
 
-| | 生产模式 | 本地模式（模拟挂载） |
+| | 真实 OpenSandbox（含 localhost） | 本地模拟 |
 |---|---|---|
-| 触发条件 | 注入了 `sandbox_manager`，或 `OPEN_SANDBOX_DOMAIN` 非空 | 其余情况（未配置 OpenSandbox） |
+| 触发条件 | 默认；必须配置 `OPEN_SANDBOX_DOMAIN` | `SANDBOX_LOCAL_SIMULATION=true` |
 | 后端 | `OpenSandboxBackend`（远程 execd） | `LocalWorkspaceBackend`（宿主机目录 + 本地子进程） |
 | 工作区实体 | 沙箱内 `/workspace` ← 挂载 `SANDBOX_HOST_ROOT/sessions/<session_id>` | `workspace_root/.sandbox-sessions/<session_id>`，逻辑根仍为 `/workspace` |
 | `provider_sandbox_id` | OpenSandbox 返回的实例 id | 伪造 `local-<session_id>` |
 | 隔离强度 | 进程/文件系统级沙箱隔离 | **无安全隔离**：命令在宿主机执行，仅路径围栏 + cwd 限制，只用于开发/测试语义对齐 |
 
-注意：本地模式是显式的配置选择，不是生产模式失败时的降级。生产模式下沙箱创建失败抛
+本地模拟与用户选择项目目录的 Local 模式互相独立。真实沙箱创建失败抛
 `SandboxUnavailable` → run 失败（见 §5），禁止回退宿主机执行。
 
 ## 3. Run 时序：ensure → 注入 → 执行
@@ -87,8 +88,8 @@ sequenceDiagram
     R->>DB: 验 agent/归属/串行（同 session 只许一个 running run）
     R->>DB: get_binding(session_id) → 旧 provider_sandbox_id
     R->>M: ensure(session_id, user_id, agent_id, provider_id)
-    alt 进程内缓存命中
-        M-->>R: 直接返回缓存 handle（不做健康检查）
+    alt 挂载和 provider 一致且缓存客户端健康
+        M-->>R: 复用缓存 handle
     else 有旧 provider_id
         M->>S: Sandbox.connect + is_healthy
         alt 健康检查失败/异常
@@ -120,12 +121,12 @@ sequenceDiagram
 |---|---|
 | 身份 | 沙箱、目录、绑定记录、skill 状态全部以 `session_id`（服务端 uuid）为键 |
 | 宿主机路径 | `host_path_for()` = `SANDBOX_HOST_ROOT/sessions/<session_id>`；含 `/`、`\`、`.`、`..` 的 id 直接拒绝 |
-| 挂载范围 | 只挂该 session 子目录到 `/workspace`，**严禁挂整个 `SANDBOX_HOST_ROOT`**（防跨 session 泄漏） |
+| 挂载范围 | Agent 仅发送 `host.path=SANDBOX_HOST_ROOT` 和 `subPath=sessions/<session_id>`，由 OpenSandbox 创建子目录并单独挂到 `/workspace`，**严禁挂整个根** |
 | 创建参数 | 固定镜像 `SANDBOX_IMAGE`、idle timeout、metadata `{agent.session_id, agent.user_id, agent.agent_id}`（便于对账找回）、单个 `Volume(name="workspace")` |
 | 复用 | 同进程同 session 复用缓存 handle；跨进程/缓存未命中时用 DB 里的 provider_id 重连 |
 | 重建 | connect 失败或不健康 → 丢弃句柄、按同一 `host_path` 新建实例重挂，文件不丢 |
 | 回收 | 计算实例由 OpenSandbox 按 idle timeout 销毁；宿主机目录与 `sandbox_bindings` 行保留，下次 run 重挂恢复。删 session 只清 DB 侧表，不删宿主机目录 |
-| 释放接口 | `SandboxManager.release(kill=False)` 仅弹缓存、默认不 kill；当前无调用方（run 结束不调用） |
+| 释放接口 | `SandboxManager.release(session_id)` 只淘汰客户端；在用的连接等 run 和后台工具都归还后才关闭，不销毁远端 |
 
 `sandbox_bindings` 表：`session_id` PK，`provider_sandbox_id` 唯一可空，`host_path` 唯一，
 `workspace_path=/workspace`，`status`，`last_used_at`。
@@ -176,22 +177,20 @@ flowchart LR
 
 | 环境变量 | 默认 | 含义 |
 |---|---|---|
-| `OPEN_SANDBOX_DOMAIN` | 空（→本地模式） | OpenSandbox Server 地址 |
+| `SANDBOX_LOCAL_SIMULATION` | `false` | 仅可信开发环境可启用宿主机模拟 |
+| `ENABLE_LOCAL_MODE` | `false` | 独立控制用户能否使用本机项目目录 |
+| `OPEN_SANDBOX_DOMAIN` | 无 | 真实 OpenSandbox Server 地址，未开启模拟时必填 |
 | `OPEN_SANDBOX_API_KEY` | 空 | 服务端 API key，仅后端持有 |
 | `SANDBOX_IMAGE` | `python:3.13-slim` | 固定镜像，须带 `python3`（codemode）与 `bash`/`find` |
-| `SANDBOX_HOST_ROOT` | `/data/opensandbox` | 宿主机长期目录根，只挂其 `sessions/<id>` 子目录 |
+| `SANDBOX_HOST_ROOT` | `/data/opensandbox` | OpenSandbox 主机的目录根，Agent 不访问该路径 |
 | `SANDBOX_WORKSPACE_ROOT` | `/workspace` | 沙箱内挂载点/逻辑根 |
 | `SANDBOX_IDLE_TIMEOUT_SECONDS` | `1800` | 计算实例空闲销毁超时 |
 
-部署侧前置（非本仓库代码）：OpenSandbox Server 须设 `server.api_key` 与
-`storage.allowed_host_paths=["/data/opensandbox"]`，生产建议 gVisor（`runsc`）runtime。
+OpenSandbox Server 须配置 API key 和对应的 `storage.allowed_host_paths`，见[沙箱配置与迁移](sandbox-multi-instance.md)。
 
 ## 8. 已知现状与风险
 
-- **单进程假设**：`RunManager` 与 `SandboxManager._handles` 都是进程内状态，
-  多 worker 部署下缓存不共享；跨进程靠 DB 的 provider_id 重连，但同进程缓存命中时
-  不做健康检查，实例在进程外被销毁后要等工具调用失败才暴露。
-- **`release()` 无调用方**：沙箱回收完全依赖服务端 idle timeout，没有主动 kill/续期管理。
-- **本地模式无隔离**：命令以宿主机进程权限执行，误把开发配置带到共享环境即等于裸奔。
+- 客户端缓存按进程限制容量和空闲时间，跨实例靠 DB 的 provider_id 重连；实际工作区持久性取决于 OpenSandbox 节点使用的存储。
+- **本地模拟无隔离**：命令以宿主机进程权限执行，仅用于可信开发环境。
 - **沙箱不持有任何凭证**：七牛 AK/SK、OpenSandbox API key 只在后端；沙箱不直连对象存储，
   skill artifact 一律由后端下载校验后经 workspace 写入。

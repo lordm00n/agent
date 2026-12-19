@@ -198,6 +198,8 @@ class SkillDraft(Base):
     manifest: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # ORM flush 时 UPDATE / DELETE 都带原 revision,未命中抛 StaleDataError。
+    __mapper_args__ = {"version_id_col": revision}
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 

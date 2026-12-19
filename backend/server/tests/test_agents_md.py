@@ -140,6 +140,7 @@ async def test_sync_up_uploads_edit(session_factory, tmp_path):
     assert final == _sha("# v2")
     assert await _db_hash(session_factory, agent.id) == _sha("# v2")
     assert await fetch_agents_md(storage, agent.id, final) == "# v2"
+    assert await fetch_agents_md(storage, agent.id, base) == "# v1"
 
 
 # 回写:内容没变时零上传,返回原指针
@@ -165,6 +166,7 @@ async def test_sync_up_agent_deletion_clears_pointer(session_factory, tmp_path):
     assert final == ""
     assert await _db_hash(session_factory, agent.id) == ""
     assert not await ws.exists(".agents/.managed-agents-md.json")
+    assert await fetch_agents_md(storage, agent.id, base) == "# v1"
 
 
 # 回写:原先没有 AGENTS.md,agent 在沙箱新建后被采纳
@@ -196,6 +198,26 @@ async def test_sync_up_conflict_preserves_local_copy(session_factory, tmp_path):
     assert await ws.read_text("AGENTS.md.conflict") == "# from agent"
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+# 另一实例下行新版并替换 marker 后,旧 run 的修改或删除仍只能按自己最初下行的 hash 做 CAS。
+async def test_sync_up_uses_run_base_even_if_marker_changes(session_factory, tmp_path, deleted):
+    storage = _CountingStorage(tmp_path / "obj")
+    agent = await _agent(session_factory, "first", storage)
+    ws = _ws(tmp_path)
+    _, base = await sync_down(ws, storage, session_factory, agent.id)
+    winner = await publish_agents_md(storage, agent.id, "winner")
+    async with session_factory() as s:
+        await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
+    await sync_down(ws, storage, session_factory, agent.id)
+    if deleted:
+        await ws.delete_file("AGENTS.md")
+    else:
+        await ws.write_text("AGENTS.md", "stale")
+    assert await sync_up(ws, storage, session_factory, agent.id, base, winner) == winner
+    assert await _db_hash(session_factory, agent.id) == winner
+    assert await ws.read_text("AGENTS.md") == "winner"
+
+
 # 回写失败不丢改动:PUT 失败时指针不动,下个 run 的 sync_down 补交成功
 async def test_failed_sync_up_is_retried_on_next_sync_down(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
@@ -211,6 +233,34 @@ async def test_failed_sync_up_is_retried_on_next_sync_down(session_factory, tmp_
     text, base2 = await sync_down(ws, storage, session_factory, agent.id)
     assert (text, base2) == ("# v2", _sha("# v2"))
     assert await _db_hash(session_factory, agent.id) == _sha("# v2")
+
+
+# 脏副本补交时远端已更新:只能以本地原始 marker 为 CAS 条件,不能覆盖新版。
+async def test_dirty_retry_respects_original_hash(session_factory, tmp_path):
+    storage = _CountingStorage(tmp_path / "obj")
+    agent = await _agent(session_factory, "first", storage)
+    ws = _ws(tmp_path)
+    await sync_down(ws, storage, session_factory, agent.id)
+    await ws.write_text("AGENTS.md", "dirty")
+    winner = await publish_agents_md(storage, agent.id, "winner")
+    async with session_factory() as s:
+        await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
+    assert await sync_down(ws, storage, session_factory, agent.id) == ("winner", winner)
+    assert await ws.read_text("AGENTS.md.conflict") == "dirty"
+    assert await _db_hash(session_factory, agent.id) == winner
+
+
+# 另一实例清空指针后,不再把受管旧版注入下一轮,但在途请求仍能按原 hash 读取对象。
+async def test_remote_clear_retires_only_managed_copy(session_factory, tmp_path):
+    storage = _CountingStorage(tmp_path / "obj")
+    agent = await _agent(session_factory, "old", storage)
+    ws = _ws(tmp_path)
+    await sync_down(ws, storage, session_factory, agent.id)
+    async with session_factory() as s:
+        await agent_store.set_agents_md_hash(s, agent.id, agent.agents_md_hash, "")
+    assert await sync_down(ws, storage, session_factory, agent.id) == ("", "")
+    assert not await ws.exists("AGENTS.md")
+    assert await fetch_agents_md(storage, agent.id, agent.agents_md_hash) == "old"
 
 
 class FakeLLM:

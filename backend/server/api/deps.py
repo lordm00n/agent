@@ -10,6 +10,11 @@ from server.db import users as user_store
 from server.db.models import User
 
 
+async def require_local_mode(request: Request) -> None:
+    if not request.app.state.settings.local_mode_enabled:
+        raise HTTPException(status_code=403, detail="当前部署已禁用 Local 模式。请使用沙箱，或联系管理员启用本地目录。")
+
+
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     """每请求一个 session,来自 app.state.session_factory。"""
     async with request.app.state.session_factory() as session:

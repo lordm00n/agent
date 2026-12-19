@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 
 import uvicorn
 
@@ -15,6 +16,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--init-only", action="store_true", help="仅初始化数据库并写入默认 agent,不启动 HTTP 服务")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("server").setLevel(logging.INFO)
     settings = load_settings()
 
     # init 用独立的 engine,跑完就释放 —— 不跨 event loop 持有连接

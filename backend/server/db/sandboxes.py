@@ -1,8 +1,6 @@
 """sandbox_bindings / session_skill_states 存取层:唯一碰 SQL 的地方。"""
 
-from datetime import datetime
-
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db.models import SandboxBinding, SessionSkillState
@@ -22,8 +20,9 @@ async def upsert_binding(session: AsyncSession, session_id: str, user_id: str, a
         if provider_sandbox_id:
             row.provider_sandbox_id = provider_sandbox_id
         row.host_path, row.workspace_path, row.status = host_path, workspace_path, status
-        row.last_used_at = datetime.now()
+        row.last_used_at = func.now()
     await session.commit()
+    await session.refresh(row)
     return row
 
 
@@ -37,8 +36,9 @@ async def upsert_skill_state(session: AsyncSession, session_id: str, manifest: d
         row = SessionSkillState(session_id=session_id, manifest=manifest, manifest_hash=manifest_hash)
         session.add(row)
     else:
-        row.manifest, row.manifest_hash, row.applied_at = manifest, manifest_hash, datetime.now()
+        row.manifest, row.manifest_hash, row.applied_at = manifest, manifest_hash, func.now()
     await session.commit()
+    await session.refresh(row)
     return row
 
 

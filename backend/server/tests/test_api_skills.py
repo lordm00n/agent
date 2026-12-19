@@ -7,12 +7,14 @@ import httpx
 import pytest
 
 from server.api.app import create_app
+from server.storage.base import StorageError
 from server.storage.local import LocalObjectStorage
 from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
-async def client(session_factory, tmp_path):
+async def client(session_factory, tmp_path, monkeypatch):
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
     storage = LocalObjectStorage(tmp_path / "obj")
     app = create_app(session_factory=session_factory, storage=storage)
     await auth_bypass(app, session_factory)
@@ -105,7 +107,7 @@ async def test_revision_conflict_409_and_publish(client):
         f"/api/v1/skills/{skill_id}/draft/files/SKILL.md",
         json={"content": "x", "revision": 99},
     )
-    assert conflict.status_code == 409
+    assert conflict.status_code == 409 and "刷新" in conflict.json()["detail"]
     await client.put(
         f"/api/v1/skills/{skill_id}/draft/files/SKILL.md",
         json={"content": "---\nname: demo\ndescription: Demo.\n---\nv2", "revision": draft["revision"]},
@@ -114,6 +116,57 @@ async def test_revision_conflict_409_and_publish(client):
     assert published.status_code == 200 and published.json()["version_no"] == 2
     detail = (await client.get(f"/api/v1/skills/{skill_id}")).json()
     assert detail["draft"] is None and detail["latest_version"]["version_no"] == 2
+
+
+# 旧页面发布及跨草稿代际保存/删除都要拒绝,即使新草稿也从 revision=1 开始。
+async def test_stale_draft_requests_return_409(client):
+    url = "/api/v1/skills/" + (await _upload(client)).json()[0]["skill"]["id"]
+    old = (await client.post(f"{url}/draft")).json()
+    params = {"draft_id": old["id"], "revision": 1}
+    assert (await client.put(f"{url}/draft/files/a.txt", json={**params, "content": "a"})).status_code == 200
+    stale = await client.post(f"{url}/publish", params=params)
+    assert stale.status_code == 409 and "刷新" in stale.json()["detail"]
+    assert (await client.post(f"{url}/publish")).status_code == 200
+    assert (await client.post(f"{url}/draft")).json()["id"] != old["id"]
+    assert (await client.delete(f"{url}/draft/files/a.txt", params=params)).status_code == 409
+    assert (await client.put(f"{url}/draft/files/a.txt", json={**params, "content": "b"})).status_code == 409
+
+
+# 导入新版后可明确放弃过期草稿;缺少条件、并发编辑或跨代旧请求均不能删除当前草稿。
+async def test_discard_stale_draft_is_conditional(client):
+    url = "/api/v1/skills/" + (await _upload(client)).json()[0]["skill"]["id"]
+    draft = (await client.post(f"{url}/draft")).json()
+    params = {"draft_id": draft["id"], "revision": draft["revision"]}
+    latest = (await _upload(client, "latest")).json()[0]["version"]
+    assert (await client.post(f"{url}/publish", params=params)).status_code == 409
+    assert (await client.delete(f"{url}/draft")).status_code == 422
+    await client.put(f"{url}/draft/files/a.txt", json={**params, "content": "a"})
+    assert (await client.delete(f"{url}/draft", params=params)).status_code == 409
+    assert (await client.delete(f"{url}/draft", params={**params, "revision": 2})).status_code == 204
+    assert (await client.get(url)).json()["draft"] is None
+    new = (await client.post(f"{url}/draft")).json()
+    assert new["base_version_id"] == latest["id"]
+    assert (await client.delete(f"{url}/draft", params=params)).status_code == 409
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+# 上传中断或对象不完整时返回可重试的 503,不能泄漏底层错误或让已提交的文件发生变化。
+async def test_draft_partial_upload_failure(client, monkeypatch, truncated):
+    url = "/api/v1/skills/" + (await _upload(client)).json()[0]["skill"]["id"]
+    await client.post(f"{url}/draft")
+    before = (await client.get(f"{url}/files?draft=true")).json()
+    put = LocalObjectStorage.put
+
+    async def fail_after_put(self, key, data):
+        if truncated:
+            return await put(self, key, data[:-1])
+        await put(self, key, data)
+        raise StorageError("internal storage failure")
+
+    monkeypatch.setattr(LocalObjectStorage, "put", fail_after_put)
+    resp = await client.put(f"{url}/draft/files/SKILL.md", json={"revision": 1, "content": "bad"})
+    assert resp.status_code == 503 and "重试" in resp.json()["detail"] and "internal" not in resp.text
+    assert (await client.get(f"{url}/files?draft=true")).json() == before
 
 
 # Agent 创建时绑定 skill 版本、PATCH 整表替换、详情回显;非法绑定 400
@@ -128,5 +181,34 @@ async def test_agent_binding_create_patch_and_echo(client):
     assert bad.status_code == 400
     patched = await client.patch(f"/api/v1/agents/{agent['id']}", json={"skills": []})
     assert patched.json()["skills"] == []
+    stale = await client.patch(f"/api/v1/agents/{agent['id']}", json={
+        "name": "edited elsewhere", "expected_revision": agent["revision"],
+        "skills": [{"skill_id": skill_id, "version_id": version_id}],
+    })
+    assert stale.status_code == 409 and "刷新" in stale.json()["detail"]
     detail = (await client.get(f"/api/v1/skills/{skill_id}")).json()
     assert detail["bindings"] == []
+
+
+# Agent 回填正文失败不能只提交名称/绑定/目录的一部分,删除时两个侧表同事务清空。
+async def test_agent_patch_is_atomic(client, tmp_path, monkeypatch):
+    uploaded = (await _upload(client)).json()[0]
+    binding = {"skill_id": uploaded["skill"]["id"], "version_id": uploaded["version"]["id"]}
+    body = {"name": "bot", "agents_md": "old", "skills": [binding], "local_dirs": [str(tmp_path)]}
+    created = await client.post("/api/v1/agents", json=body)
+    assert created.status_code == 201
+    agent = created.json()
+    url = "/api/v1/agents/" + agent["id"]
+
+    async def fail_read(*args):
+        raise StorageError("read failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(LocalObjectStorage, "get", fail_read)
+        failed = await client.patch(url, json={"name": "changed", "skills": [], "local_dirs": []})
+        assert failed.status_code == 503
+    invalid = await client.patch(url, json={"name": "changed", "skills": [], "local_dirs": ["relative"]})
+    assert invalid.status_code == 400
+    assert (await client.get(url)).json() == agent
+    assert (await client.delete(url)).status_code == 204
+    assert (await client.get("/api/v1/skills/" + binding["skill_id"])).json()["bindings"] == []

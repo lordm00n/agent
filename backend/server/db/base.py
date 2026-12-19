@@ -1,6 +1,6 @@
 """SQLAlchemy async 基础设施:Base、engine/session 工厂、启动建表。"""
 
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -36,21 +36,26 @@ def make_session_factory(engine: AsyncEngine) -> async_sessionmaker:
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
-def _ensure_runs_trigger(sync_conn) -> None:
-    """存量库 runs 表缺 trigger 列时幂等补列,老数据零破坏(trigger 为 MySQL 保留字须转义)。"""
-    insp = inspect(sync_conn)
-    if "runs" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("runs")}
-    if "trigger" not in cols:
-        col = sync_conn.dialect.identifier_preparer.quote("trigger")
-        sync_conn.execute(text(f"ALTER TABLE runs ADD COLUMN {col} VARCHAR(16) NOT NULL DEFAULT 'user'"))
-
-
 async def init_db(engine: AsyncEngine) -> None:
-    """创建缺失的表,存量表仅兼容补齐 runs.trigger。"""
+    """串行执行检查和建表;已有表的迁移由发布流程负责。"""
     from server.db import models  # noqa: F401  确保模型注册进 Base.metadata
 
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(_ensure_runs_trigger)
+        if conn.dialect.name != "mysql":
+            await conn.run_sync(Base.metadata.create_all)
+            return
+
+        # MySQL DDL 隐式提交,用同一连接持有库级命名锁,锁名不超过 64 字符。
+        name = "CONCAT('agent.init.', MD5(DATABASE()))"
+        try:
+            if await conn.scalar(text(f"SELECT GET_LOCK({name}, 30)")) != 1:
+                raise RuntimeError("Cannot acquire database init lock; check MySQL and retry startup")
+            try:
+                await conn.run_sync(Base.metadata.create_all)
+            finally:
+                if await conn.scalar(text(f"SELECT RELEASE_LOCK({name})")) != 1:
+                    raise RuntimeError("Cannot release database init lock; check MySQL and retry startup")
+        except BaseException:
+            # 取消或网络错误时锁状态可能未知,不能将可能持锁的连接还给池。
+            await conn.invalidate()
+            raise

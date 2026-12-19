@@ -1,5 +1,7 @@
 """db/messages.py store 测试:逐条消息的 seq 分配、role 不变量、分组读取。"""
 
+import asyncio
+
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -29,6 +31,7 @@ async def test_append_assigns_global_seq_and_round_trips(session):
         "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
     })
     await msg_store.append_message(session, sess.id, run1.id, {"role": "tool", "tool_call_id": "c1", "content": "res"})
+    await session_store.finish_run(session, run1.id, "completed")
     run2 = await session_store.create_run(session, sess, prompt="q2", initial_messages=[{"role": "user", "content": "q2"}])
 
     rows = await msg_store.list_session_messages(session, sess.id)
@@ -43,6 +46,42 @@ async def test_append_assigns_global_seq_and_round_trips(session):
     grouped = msg_store.messages_by_run(rows)
     assert list(grouped) == [run1.id, run2.id]
     assert len(grouped[run1.id]) == 3 and len(grouped[run2.id]) == 1
+
+
+# 失联实例恢复后迟到的旧 run、其他会话的 run 都不能向当前会话追加消息或占号
+async def test_append_requires_current_running_run(session_factory):
+    async with session_factory() as s:
+        sess, old = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        _, foreign = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        await session_store.interrupt_runs_by_ids(s, [old.id])
+        current = await session_store.create_run(s, sess, "next", [])
+    msg = {"role": "assistant", "content": "reply"}
+    async with session_factory() as s:
+        for rid in (old.id, foreign.id, "missing"):
+            with pytest.raises(session_store.SessionBusy, match="refresh"):
+                await msg_store.append_message(s, sess.id, rid, msg)
+        assert (await msg_store.append_message(s, sess.id, current.id, msg)).seq == 1
+
+
+# 多个已读过相同历史的连接并行追加,每条消息只写一次且会话内序号连续
+async def test_concurrent_appends_allocate_distinct_seqs(session_factory):
+    async with session_factory() as s:
+        sess, run = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+
+    barrier = asyncio.Barrier(4)
+
+    async def append(index):
+        async with session_factory() as s:
+            assert await msg_store.list_session_messages(s, sess.id) == []
+            await asyncio.wait_for(barrier.wait(), 3)
+            return await msg_store.append_message(s, sess.id, run.id, {"role": "assistant", "content": str(index)})
+
+    results = await asyncio.gather(*(append(i) for i in range(4)), return_exceptions=True)
+    assert not [r for r in results if isinstance(r, BaseException)]
+    async with session_factory() as s:
+        rows = await msg_store.list_session_messages(s, sess.id)
+        assert [r.seq for r in rows] == [1, 2, 3, 4]
+        assert {r.content for r in rows} == {"0", "1", "2", "3"}
 
 
 # usage_tokens 只随 assistant 落库(Provider 真实总量),且不进发给 LLM 的 message dict
