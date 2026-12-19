@@ -10,7 +10,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 _NAME_RE = re.compile(r"^[a-z0-9-]+$")
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 MAX_NAME_LENGTH = 64
 SKILLS_REL_ROOT = ".agents/skills"
 MANIFEST_NAME = ".managed-skills.json"
@@ -37,18 +40,23 @@ class SkillCatalog:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """解析 `---` 包裹的平铺 key: value;格式不对返回 ({}, 原文)。"""
-    if not text.startswith("---"):
+    """解析 `---` 包裹的 YAML frontmatter(含多行块标量 > / |);格式不对返回 ({}, 原文)。"""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
         return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
+    body = text[match.end():].lstrip("\r\n")
+    try:
+        data = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
         return {}, text
-    fields: dict[str, str] = {}
-    for line in parts[1].splitlines():
-        if ":" in line:
-            key, _, value = line.partition(":")
-            fields[key.strip()] = value.strip()
-    return fields, parts[2].lstrip("\n")
+    if not isinstance(data, dict):
+        return {}, body
+    fields = {
+        str(k).strip(): (v.strip() if isinstance(v, str) else str(v).strip())
+        for k, v in data.items()
+        if v is not None and not isinstance(v, (dict, list))
+    }
+    return fields, body
 
 
 # 兼容旧私有命名(既有代码/测试可能引用)

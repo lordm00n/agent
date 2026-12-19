@@ -48,6 +48,30 @@ async def test_loader_finds_skill_with_frontmatter(tmp_path):
     assert skills["github-work"].body == "rule one"
 
 
+# 多行 YAML frontmatter:支持 > 折叠块、| 字面块、引号与嵌套字段共存;非法 YAML 宽容跳过
+async def test_loader_parses_multiline_yaml_frontmatter(tmp_path):
+    root = _skills_root(tmp_path)
+    (root / "folded").mkdir()
+    (root / "folded" / "SKILL.md").write_text(
+        '---\nname: folded\ndescription: >\n  Line one\n  line two with --- inside.\nmetadata:\n  author: x\n---\n\nbody one\n',
+        encoding="utf-8",
+    )
+    (root / "literal").mkdir()
+    (root / "literal" / "SKILL.md").write_text(
+        '---\nname: literal\ndescription: |\n  First\n  Second\n---\nbody two',
+        encoding="utf-8",
+    )
+    (root / "broken").mkdir()
+    (root / "broken" / "SKILL.md").write_text("---\nname: [unclosed\n---\nbody", encoding="utf-8")
+
+    skills = await _load(tmp_path)
+    assert set(skills) == {"folded", "literal"}
+    assert skills["folded"].description == "Line one line two with --- inside."
+    assert skills["folded"].body == "body one\n"
+    assert skills["literal"].description == "First\nSecond"
+    assert skills["literal"].body == "body two"
+
+
 # 缺 description 的 skill 不加载:没有路由信息,进了 prompt 也没法被模型选中
 async def test_loader_skips_skill_without_description(tmp_path):
     d = _skills_root(tmp_path) / "no-desc"

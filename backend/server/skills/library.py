@@ -10,7 +10,6 @@ import io
 import json
 import tarfile
 import zipfile
-from datetime import datetime, timezone
 
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.exc import StaleDataError
@@ -313,7 +312,6 @@ async def _edit_draft(session, storage, skill_id, path, content: bytes | None, r
     draft.content_hash = _sha(build_artifact(files)) if files else ""
     draft.manifest = build_manifest(files, parsed)
     draft.storage_prefix = prefix
-    draft.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     try:
         async with committing(session):
             await _snapshot(session, draft)  # flush 用 SkillDraft.version_id_col 做 CAS

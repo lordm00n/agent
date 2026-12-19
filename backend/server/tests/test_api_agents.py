@@ -14,8 +14,9 @@ from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
-async def client(session_factory, tmp_path):
+async def client(session_factory, tmp_path, monkeypatch):
     """起 app + ASGI client;内存库由 conftest 的 session_factory 提供,对象存储用本地目录。"""
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
     app = create_app(session_factory=session_factory, storage=LocalObjectStorage(tmp_path / "obj"))
     await auth_bypass(app, session_factory)
     transport = httpx.ASGITransport(app=app)

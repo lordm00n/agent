@@ -13,7 +13,8 @@ from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
-async def client(session_factory, tmp_path):
+async def client(session_factory, tmp_path, monkeypatch):
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
     storage = LocalObjectStorage(tmp_path / "obj")
     app = create_app(session_factory=session_factory, storage=storage)
     await auth_bypass(app, session_factory)
@@ -194,7 +195,9 @@ async def test_agent_patch_is_atomic(client, tmp_path, monkeypatch):
     uploaded = (await _upload(client)).json()[0]
     binding = {"skill_id": uploaded["skill"]["id"], "version_id": uploaded["version"]["id"]}
     body = {"name": "bot", "agents_md": "old", "skills": [binding], "local_dirs": [str(tmp_path)]}
-    agent = (await client.post("/api/v1/agents", json=body)).json()
+    created = await client.post("/api/v1/agents", json=body)
+    assert created.status_code == 201
+    agent = created.json()
     url = "/api/v1/agents/" + agent["id"]
 
     async def fail_read(*args):

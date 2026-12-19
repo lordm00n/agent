@@ -1,7 +1,5 @@
 """background_tasks 表存取层(store):任务 CRUD、未投递查询、启动中断清扫。"""
 
-from datetime import datetime
-
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,6 +56,16 @@ async def list_session_tasks(session: AsyncSession, session_id: str) -> list[Bac
     return list(result.scalars())
 
 
+async def list_session_tasks_to_stop(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    """心跳失联时 Reaper 能标记 interrupted,却不能确认工具协程已经退出。"""
+    rows = await session.scalars(
+        select(BackgroundTask).where(
+            BackgroundTask.session_id == session_id, BackgroundTask.status.in_(("running", "interrupted"))
+        )
+    )
+    return list(rows)
+
+
 async def count_running_by_session(session: AsyncSession, session_ids: list[str]) -> dict[str, int]:
     if not session_ids:
         return {}
@@ -78,17 +86,16 @@ async def finish_task(
     error: str | None = None,
 ) -> BackgroundTask | None:
     """第一终局者胜:条件 UPDATE(CAS)仅允许 running 进终局,防止完成/取消/Reaper 并发覆写。"""
-    now = datetime.now()
     res = await session.execute(
         update(BackgroundTask)
         .where(BackgroundTask.id == task_id, BackgroundTask.status == "running")
-        .values(status=status, result=result, error=error, finished_at=now)
+        .values(status=status, result=result, error=error, finished_at=func.now())
     )
     if res.rowcount != 1:
         await session.commit()
         return None
     await session.commit()
-    return await session.get(BackgroundTask, task_id)
+    return await get_task(session, task_id)
 
 
 async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
@@ -104,16 +111,19 @@ async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str
     return list(result.scalars())
 
 
-async def stage_mark_delivered(session: AsyncSession, task_ids: list[str], wakeup_run_id: str) -> None:
-    """在调用方事务内标记已投递(只 flush 不 commit),与建 run 同事务提交。"""
-    if not task_ids:
-        return
-    await session.execute(
+async def stage_mark_delivered(session: AsyncSession, session_id: str, task_ids: list[str], wakeup_run_id: str) -> bool:
+    """只认仍未投递的终局任务;任一项已变化,由建 run 事务整体回滚。"""
+    result = await session.execute(
         update(BackgroundTask)
-        .where(BackgroundTask.id.in_(task_ids))
+        .where(
+            BackgroundTask.id.in_(task_ids),
+            BackgroundTask.session_id == session_id,
+            BackgroundTask.status != "running",
+            BackgroundTask.notice_delivered.is_(False),
+        )
         .values(notice_delivered=True, wakeup_run_id=wakeup_run_id)
     )
-    await session.flush()
+    return result.rowcount == len(task_ids)
 
 
 async def list_running_task_owners(session: AsyncSession) -> list[tuple[str, str]]:
@@ -133,7 +143,7 @@ async def interrupt_tasks_by_ids(
     """Reaper 回收失联实例的 running 任务:保留 notice_delivered=False 待下次静默带入。"""
     if not task_ids:
         return 0
-    now = datetime.now()
+    now = await session.scalar(select(func.now()))
     res = await session.execute(
         update(BackgroundTask)
         .where(BackgroundTask.id.in_(task_ids), BackgroundTask.status == "running")
@@ -152,7 +162,7 @@ async def interrupt_instance_tasks(
     """优雅停机兜底:仅清理当前实例名下残余 running 任务,绝不触碰其他健康实例。"""
     if not owner_instance_id:
         return 0
-    now = datetime.now()
+    now = await session.scalar(select(func.now()))
     res = await session.execute(
         update(BackgroundTask)
         .where(BackgroundTask.status == "running", BackgroundTask.owner_instance_id == owner_instance_id)

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.agents_md import fetch_agents_md, publish_agents_md
-from server.api.deps import get_current_user, get_session
+from server.api.deps import get_current_user, get_session, require_local_mode
 from server.api.library_errors import library_errors
 from server.api.schemas.agents import AgentCreate, AgentOut, AgentUpdate
 from server.api.schemas.skills import SkillBindingOut
@@ -41,6 +41,8 @@ async def _out(session: AsyncSession, agent, agents_md: str | None = None, *, cu
 
 @router.post("", status_code=201, response_model=AgentOut)
 async def create_agent(req: AgentCreate, request: Request, session: AsyncSession = Depends(get_session)):
+    if req.local_dirs:
+        await require_local_mode(request)
     with library_errors():
         local_dirs = validate_local_dirs(req.local_dirs)
         agent_id = Agent.new_id()
@@ -87,6 +89,12 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
     with library_errors():
         async with committing(session):
             agent = await _lock_for_edit(session, agent_id, req.expected_revision)
+            local_dirs = req.local_dirs
+            if local_dirs and not request.app.state.settings.local_mode_enabled:
+                # 编辑页会原样提交已有目录;在主行锁内核对当前值,不探测宿主机。
+                if local_dirs != await store.list_local_dirs(session, agent_id, current=True):
+                    await require_local_mode(request)
+                local_dirs = None
             if req.name is not None:
                 agent.name = req.name
             agents_md = req.agents_md
@@ -96,8 +104,8 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
                 agents_md = await fetch_agents_md(_storage(request), agent_id, agent.agents_md_hash)
             if req.skills is not None:
                 await skill_store.replace_agent_skills(session, agent_id, [s.model_dump() for s in req.skills])
-            if req.local_dirs is not None:
-                await store.replace_local_dirs(session, agent_id, validate_local_dirs(req.local_dirs), commit=False)
+            if local_dirs is not None:
+                await store.replace_local_dirs(session, agent_id, validate_local_dirs(local_dirs), commit=False)
             return await _out(session, agent, agents_md=agents_md, current=True)
 
 

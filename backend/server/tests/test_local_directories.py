@@ -72,6 +72,7 @@ async def test_api_list_local_directories(session_factory, tmp_path, monkeypatch
     (fake_home / "repo-a").mkdir()
     (fake_home / ".hidden").mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
 
     app = create_app(session_factory=session_factory)
     transport = httpx.ASGITransport(app=app)

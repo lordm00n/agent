@@ -146,19 +146,19 @@ self._handles: dict[session_id, SandboxHandle]
 
 产物 `SandboxHandle` 是进程内打包对象：`session_id`、`provider_sandbox_id`、
 `host_path`（宿主机长期目录）、`workspace`（已绑后端的 `SandboxWorkspace` 窄接口）、
-`sandbox`（原始 SDK 实例，仅适配层与 kill 用，本地模式为 `None`）。
+`sandbox`（原始 SDK 实例，本地模拟为 `None`）。
 详见 [sandbox-architecture.md §4](sandbox-architecture.md)。
 
 ### 3.2 ensure：取或建入口，不是纯查询
 
 `ensure(session_id, user_id, agent_id, provider_sandbox_id)` 的语义是
 **“保证调用返回时这个 session 有沙箱可用”**（类似 `get_or_create`）：先找可复用的，
-没有就当场重连或新建。它有副作用——建宿主机目录、建沙箱、写缓存——只可能有两种结果：
+没有就当场重连或新建。真实模式由 OpenSandbox 在其主机创建目录，Agent 只传挂载参数。只可能有两种结果：
 返回 `SandboxHandle`，或抛 `SandboxUnavailable`，没有“查不到”这个返回值。
 
 | 条件 | 行为 |
 |---|---|
-| `_handles` 命中 | 直接返回缓存（不做健康检查） |
+| `_handles` 命中 | 挂载和 provider 一致且真实客户端通过健康检查时复用 |
 | 未命中、有旧 `provider_sandbox_id` | `Sandbox.connect` + `is_healthy`；失败/不健康只打 warning，落到重建 |
 | 未命中、无旧句柄或重连失败 | `Sandbox.create`：固定镜像、idle timeout、session metadata、只挂 `sessions/<session_id>` 子目录到 `/workspace` |
 
@@ -171,12 +171,12 @@ self._handles: dict[session_id, SandboxHandle]
 
 ### 3.3 可复用的标准
 
-复用判定不是“有没有空闲沙箱”，而是 **session 身份相同 + 旧句柄仍有效**，两层标准强度不同：
+复用判定不是“有没有空闲沙箱”，而是 **session 身份相同 + 旧句柄仍有效**：
 
-| 层 | 标准 | 强度 |
+| 层 | 标准 | 失效时 |
 |---|---|---|
-| 进程内缓存 | `_handles` 里有这个 `session_id` 即复用 | 弱：不验活、不核对 user/agent、不看 DB 的 `status` 与 `last_used_at` |
-| 跨进程/缓存未命中 | 该 session 绑定的 `provider_sandbox_id` 能 `Sandbox.connect` 且 `is_healthy()` 为真 | 强：实例不存在、连接失败或不健康都判定不可复用，转新建 |
+| 进程内缓存 | 绑定未变化且 `is_healthy()` 为真 | 旧客户端移出缓存，优先使用 DB 中的新 provider ID |
+| 跨进程/缓存未命中 | 该 session 的挂载路径匹配，`Sandbox.connect` 且 `is_healthy()` 为真 | 实例不存在、连接失败或不健康则新建 |
 
 两层都不满足时的“新建”按同一 `host_path` 重挂：此时复用的是**工作区文件**，
 不是原来的计算实例——这是理解生命周期的关键区分（实例可换，目录不变）。
@@ -197,25 +197,21 @@ self._handles: dict[session_id, SandboxHandle]
 
 ### 3.5 数量增长与回收
 
-沙箱数量随 **session 数**线性增长，不随 run/消息数增长。当前没有任何配额、池上限或主动回收：
+沙箱按 **session** 分配，不按 run/消息分配。进程内缓存上限不限制远端沙箱数量：
 
 | 资源 | 增长方式 | 当前回收方式 |
 |---|---|---|
 | 沙箱计算实例 | 每个新 session 首次 run 创建一个 | 预期靠 OpenSandbox 服务端 timeout（默认 1800s）回收 |
-| `SandboxHandle` 缓存 | 每个被访问过的 session 在进程内留一份 | **无淘汰**：`release` 无调用方，只能随进程重启消失 |
+| `SandboxHandle` 缓存 | 每个进程默认最多 128 项 | LRU 和空闲淘汰；在用客户端归还后才关闭 |
 | 宿主机 session 目录 | 每个 session 一个 | **长期保留**：删 session 只清 DB 行，不删目录（设计即如此） |
-
-推论：100 个 session 反复聊天约创建 100 个沙箱；100 个 session 同时活跃就可能同时存在
-近 100 个实例。还有一个反面问题：缓存永不失效，实例被服务端 timeout 销毁后，
-同进程内再 `ensure` 同一 session 仍返回旧 handle，要等工具调用失败才暴露（见 §6）。
 
 ### 3.6 模式选择（在 RunManager 构造时定死）
 
 | 优先级 | 条件 | 结果 |
 |---|---|---|
 | 1 | 注入了 `sandbox_manager` | 用注入的（测试） |
-| 2 | `OPEN_SANDBOX_DOMAIN` 非空 | `SandboxManager(settings)`，`_factory=None` 走真实 OpenSandbox |
-| 3 | 其余 | `local_sandbox_manager(settings, workspace_root/.sandbox-sessions)`：同类 + 本地 factory，每 session 一个子目录、伪造 `local-<session_id>` 句柄 |
+| 2 | `SANDBOX_LOCAL_SIMULATION=true` | `local_sandbox_manager` 在 `WORKSPACE_ROOT/.sandbox-sessions` 模拟，每 session 一个子目录 |
+| 3 | 默认 | 真实 OpenSandbox，`localhost` 也一样；缺少 `OPEN_SANDBOX_DOMAIN` 则启动失败 |
 
 ### 3.7 本地模式的“复用”：只剩 handle 与目录
 
@@ -234,14 +230,13 @@ provider id 是伪造的 `local-<session_id>`。**没有可 connect、可验活�
 ### 3.8 持久化边界
 
 SandboxManager 本身**不碰 DB**：读旧句柄、回写 binding 都是 RunManager 经
-`db/sandboxes.py` 做的。它只负责内存缓存 + 宿主机目录（ensure 时 `makedirs`）+
-与 OpenSandbox 的连接。进程重启后缓存为空，靠 DB 里的 provider_id 重连或重建，
-靠同一 `host_path` 重挂恢复文件。
+`db/sandboxes.py` 做的。Agent 通过 SDK 发送 `host.path` 与 `subPath=sessions/<session_id>`，
+不直接访问 OpenSandbox 的磁盘。进程重启后靠 DB 里的 provider_id 重连或重建，
+靠同一 `host_path` 重挂恢复文件。详见[部署说明](sandbox-multi-instance.md)。
 
-### 3.9 release：有接口、无调用方
+### 3.9 release：只释放客户端
 
-`release(session_id, kill=False)` 只把句柄弹出缓存，`kill=True` 才杀实例。
-当前全仓无调用方：run 结束不调、删 session 不调。沙箱计算实例的实际回收靠
+挂载配置变化时，`release(session_id)` 移出缓存，最后一个使用者归还后关闭客户端。沙箱计算实例的实际回收靠
 OpenSandbox 服务端 idle timeout（默认 1800s）；宿主机目录长期保留待下次重挂，
 binding 行随 session 删除由 DB 侧清理。
 
@@ -252,9 +247,9 @@ binding 行随 session 删除由 DB 侧清理。
 | 管理对象 | run（一次模型执行） | sandbox（一个 session 的计算实例+工作区） |
 | 键 | `run_id` | `session_id` |
 | 一对多关系 | 一个 session 同时只许一个活跃 run，历史 run 在 DB | 一个 session 一个句柄，run 换了沙箱不换（除非重建换 provider id） |
-| 生命周期终点 | 终局落库后立即摘除 | 无主动终点；缓存随进程亡，实例随服务端 timeout 回收，宿主机目录长期保留，binding 随 session 删除清理 |
+| 生命周期终点 | 终局落库后立即摘除 | 客户端按容量、空闲和停机回收，实例随服务端 timeout 回收，目录长期保留，binding 随 session 删除清理 |
 | 失败语义 | 三类异常映射 404/409/503 | 只抛 `SandboxUnavailable`，由上层收敛 |
-| 并发控制 | `_lock` 串行启动 + per-run `finish_lock` | **自身无锁**，靠 RunManager 的 `_lock` 串行化 ensure；脱离 RunManager 直接并发调 ensure 有重复创建风险 |
+| 并发控制 | 按 session 互斥启动，独立任务收尾 | 同进程按 session 串行 `ensure`，跨实例靠 RunManager 的会话锁 |
 | 持久化 | 经 stores 全量落库（run/消息/检查点/绑定） | 不落库，只留内存缓存与宿主机目录 |
 
 ## 5. useSessionManager：前端的同名不同物
@@ -285,10 +280,5 @@ React hook（非类），`ChatPage` 的唯一状态入口，与后端两个 Mana
 
 ## 6. 已知现状
 
-- **单进程假设贯穿三者**：两个后端 Manager 都是进程内状态，多 worker 部署即失效
-  （spec 已明确）；前端订阅表同理只在本页生命周期内有效。
-- **启动串行瓶颈**：`RunManager._lock` 包含沙箱 ensure + skills 同步，
-  冷启动一个慢沙箱会堵住其他 session 的 run 启动（不堵已在跑的 run）。
-- **SandboxManager 无锁、无淘汰、无缓存验活**：`_handles` 只增不减，缓存命中不验活，
-  实例被进程外销毁时要等下一次工具调用失败才暴露；`release` 无人调用，
-  计算实例回收全靠服务端超时，宿主机目录无清理机制，沙箱数量随 session 数线性增长。
+- 沙箱客户端缓存不跨进程。跨实例启动用 Redis 会话锁协调，工作区文件由 OpenSandbox 的挂载提供。
+- 沙箱目录不随实例超时而删除，存储容量和历史目录清理由部署方管理。

@@ -90,11 +90,18 @@ async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
 
 async def seed_default(session: AsyncSession) -> None:
     """若无 is_default 记录则补一条;幂等且容忍多实例同时启动的主键竞态。"""
-    agent = await get_agent(session, DEFAULT_AGENT_ID)
-    if agent is not None:
+    # 先刷出调用方待写入行,避免将其约束错误误判为默认行并发冲突。
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise
+    if await get_agent(session, DEFAULT_AGENT_ID) is not None:
         return
     session.add(Agent(id=DEFAULT_AGENT_ID, name="Default", is_default=True))
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
+        if await get_agent(session, DEFAULT_AGENT_ID) is None:
+            raise

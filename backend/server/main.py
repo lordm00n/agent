@@ -1,6 +1,7 @@
 """入口:建表 + seed 默认 agent,然后起服务。"""
 
 import asyncio
+import logging
 
 import uvicorn
 
@@ -11,6 +12,8 @@ from server.settings import load_settings
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("server").setLevel(logging.INFO)
     settings = load_settings()
 
     # init 用独立的 engine,跑完就释放 —— 不跨 event loop 持有连接
