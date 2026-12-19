@@ -1,28 +1,42 @@
-# 多实例部署：沙箱与 Local 边界
+# OpenSandbox：工作区持久化与本地模拟
 
-所有后端实例使用一致的配置。实例数不会自动探测；部署第二个实例前显式设置：
+Agent 默认通过 SDK 连接真实 OpenSandbox。本机启动两个服务、分开部署、扩容 Agent 使用相同的配置方式。**不再使用 `MULTI_INSTANCE`，Agent 无需挂载沙箱磁盘。**
 
-```dotenv
-MULTI_INSTANCE=true
-OPEN_SANDBOX_DOMAIN=opensandbox.example.internal:8080
-SANDBOX_HOST_ROOT=/data/opensandbox
-ENABLE_LOCAL_MODE=false
+## 真实沙箱（Docker 运行时）
+
+1. 在 OpenSandbox 服务端的 `~/.sandbox.toml`（或 `SANDBOX_CONFIG_PATH` 指定的文件）配置允许挂载的根目录。以下为已有 Docker 配置的存储部分：
+
+```toml
+[storage]
+allowed_host_paths = ["/data/opensandbox"]
 ```
 
-按 OpenSandbox 服务端要求另外配置 `OPEN_SANDBOX_API_KEY`、`SANDBOX_IMAGE` 和挂载路径白名单。开关接受 `true/false`、`1/0`、`yes/no`、`on/off`；拼写错误会阻止启动。
+2. 在 Agent 的 `backend/.env` 配置服务地址、与服务端匹配的密钥和同一个根路径。假设两个服务在同一台机器：
 
-## 共享工作区是部署前提
+```dotenv
+OPEN_SANDBOX_DOMAIN=localhost:8080
+OPEN_SANDBOX_API_KEY=<与服务端一致>
+SANDBOX_HOST_ROOT=/data/opensandbox
+```
 
-1. 部署者在**所有后端实例和所有实际执行挂载的 OpenSandbox 工作节点**上，把同一份可读写 NFS 或 RWX PVC 挂到相同的绝对路径 `SANDBOX_HOST_ROOT`。不要使用各节点独立的 `hostPath`、容器可写层或 `emptyDir`。为后端和沙箱运行用户配置相容的 UID/GID 和目录权限。只有受信任的部署者和后端可管理根目录及 `sessions/`。
-2. 上线前从一个节点写入临时标记，在其余后端和 OpenSandbox 节点核对内容、验证可写并清理。**本机目录可写不能证明跨节点同卷**，同名本地目录也会通过本机探测。用部署平台保证挂载就绪后才启动。
-3. 多实例缺域名、缺共享根、路径相对或不可用会启动失败。后端会试建并删除临时目录，不代建共享根。运行时检测到根消失或被替换会拒绝准备工作区；恢复原卷、确认数据一致后重启。后端只在根下建 `sessions/<session_id>`，禁止两级子目录使用符号链接。每个沙箱只挂该会话目录到 `SANDBOX_WORKSPACE_ROOT`（默认 `/workspace`），不挂共享根或 `sessions/`。
+`SANDBOX_HOST_ROOT` 默认 `/data/opensandbox`，是 **OpenSandbox 主机上的路径**，不在 Agent 侧检查或创建。macOS 可将两处路径都改成 `/Users/yourname/.opensandbox-data`，确保 Docker Desktop 允许共享该目录。使用绝对路径，不用 `~`。分机部署时改用 Agent 能访问的服务地址和沙箱端点。
+
+3. 启动 OpenSandbox，再启动 Agent。未配置 `OPEN_SANDBOX_DOMAIN` 或挂载路径格式不合法时 Agent 启动失败。连接、目录权限或白名单错误会在准备工作区时返回 503，不回退到本机执行。检查 OpenSandbox 服务日志、`storage.allowed_host_paths` 以及 Docker 对目录的访问权限后重试。
+
+## 数据落在哪里
+
+Agent 在创建请求中传 `host.path=SANDBOX_HOST_ROOT`、`subPath=sessions/<session_id>`、`mountPath=/workspace`（可用 `SANDBOX_WORKSPACE_ROOT` 覆盖）。OpenSandbox 创建并绑定的只有会话子目录。不要用 `docker.sandbox_binds` 把整个根挂给每个沙箱。仅允许受信任的服务管理根及 `sessions/`，不要让不同会话目录通过软链接指向同一位置。
+
+- 使用支持 Host + `subPath` 的 OpenSandbox Server（Docker 运行时 1.3.0 已验证挂载逻辑）。服务进程与 Docker Daemon 必须看到同一路径下的同一份数据；若服务本身运行在容器里，需将存储根按相同绝对路径挂入服务容器。
+- 单台 OpenSandbox 主机可直接用本地磁盘。沙箱销毁不会删除目录；新容器按同一会话路径重挂，其他会话看不到该子目录。原有真实沙箱绑定仍记录完整路径 `<root>/sessions/<session_id>`，根和挂载点不变时无需迁移或改表。
+- 多台执行节点间需要复用工作区时，在 **OpenSandbox / Docker 节点**将同一存储（如 NFS）挂到同一路径。无需在 Agent 安装存储 SDK。部署平台应确保挂载就绪并在丢失时停止调度，避免自动建目录误写入本地磁盘。
 
 迁移时先停止接收请求，排空运行和后台任务，停止旧后端和旧沙箱，再同步原 `sessions/` 数据、验证新卷并切流量。挂载源或沙箱内目标路径变更时，续聊和唤醒会新建挂载，不重连旧实例。**原路径换卷时必须先停止并回收旧沙箱**：仅凭数据库中的路径无法区分新旧卷，旧沙箱可能仍挂着旧卷。
 
-## Local 开关
+## 两个独立的开发开关（默认均为 false）
 
-- 默认 `MULTI_INSTANCE=false`：保留单机开发行为。未配置 OpenSandbox 时在 `WORKSPACE_ROOT/.sandbox-sessions` 模拟，命令直接在宿主机执行，不具备隔离能力。显式 `ENABLE_LOCAL_MODE=false` 也关闭该模拟；缺域名时沙箱请求返回 503。
-- `MULTI_INSTANCE=true`：默认禁用 Local，始终要求 OpenSandbox，不会在连接失败时切回本机。仅在受信环境且所有节点项目目录、用户目录、工具和权限一致时，才可显式打开 `ENABLE_LOCAL_MODE=true`。Local 可以访问项目目录以外的宿主机文件，不能当沙箱用。
+- `SANDBOX_LOCAL_SIMULATION=true`：即使配置了域名也不连接 OpenSandbox。模拟工作区仍在 Agent 的 `WORKSPACE_ROOT/.sandbox-sessions/<session_id>`，命令直接在宿主机执行，无容器隔离。仅限可信开发环境；原来依赖缺省域名自动模拟的开发者需显式打开。真实和模拟工作区不自动迁移文件。
+- `ENABLE_LOCAL_MODE=true`：允许用户浏览和选择 Agent 主机上的项目目录，访问范围可能超出项目本身。它不会启用模拟或免除真实沙箱的域名要求。
 - 禁用后，登录用户浏览 `/api/v1/local/*`、新增或修改非空本地目录配置返回 403。允许原样保存其他 Agent 字段或清空目录列表。新建或续聊 Local 会话返回 400，需新建沙箱会话或联系管理员；旧历史仍可查看、删除。后台唤醒同样被拒，记录错误日志，任务结果仍未投递。
 
 ## 进程内客户端缓存

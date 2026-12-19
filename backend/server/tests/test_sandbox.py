@@ -11,7 +11,7 @@ def _settings(tmp_path):
     return Settings(
         api_key="k", base_url=None, model="m", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="s", redis_url="redis://x",
-        token_ttl_secs=7200, sandbox_host_root=str(tmp_path / "opensandbox"),
+        token_ttl_secs=7200, sandbox_local_simulation=True, sandbox_host_root=str(tmp_path / "opensandbox"),
     )
 
 

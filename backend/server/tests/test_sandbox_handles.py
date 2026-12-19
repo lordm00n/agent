@@ -20,6 +20,12 @@ from server.tests.test_api_sessions import GatedLLM
 from server.tools.dispatcher import Tool
 
 
+@pytest.fixture(autouse=True)
+def _remote(monkeypatch):
+    monkeypatch.setenv("SANDBOX_LOCAL_SIMULATION", "false")
+    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "sandbox.example")
+
+
 def _manager(tmp_path, capacity=1):
     async def factory(sid, path, provider_id, metadata):
         workspace = SandboxWorkspace(LocalWorkspaceBackend(tmp_path / sid))
@@ -27,8 +33,7 @@ def _manager(tmp_path, capacity=1):
         client.is_healthy.return_value = True
         return SandboxHandle(sid, provider_id or f"remote-{sid}", path, workspace, client)
 
-    settings = replace(load_settings(), open_sandbox_domain="sandbox.example", sandbox_host_root=str(tmp_path),
-                       sandbox_handle_cache_size=capacity)
+    settings = replace(load_settings(), sandbox_host_root=str(tmp_path), sandbox_handle_cache_size=capacity)
     return SandboxManager(settings, sandbox_factory=factory)
 
 
@@ -84,7 +89,7 @@ async def test_new_db_provider_wins_while_old_client_in_use(tmp_path):
 @pytest.mark.parametrize("cancel", [False, True])
 # 重连后探活失败或被取消时关掉临时客户端,取消不触发重建。
 async def test_reconnect_disposes_unusable_client(tmp_path, monkeypatch, cancel):
-    settings = replace(load_settings(), open_sandbox_domain="sandbox.example", sandbox_host_root=str(tmp_path))
+    settings = replace(load_settings(), sandbox_host_root=str(tmp_path))
     old = AsyncMock(id="old")
     old.is_healthy.side_effect = asyncio.CancelledError if cancel else OSError("unavailable")
     monkeypatch.setattr(Sandbox, "connect", AsyncMock(return_value=old))
@@ -302,20 +307,21 @@ async def test_shutdown_aborts_workspace_preparation(session_factory, tmp_path, 
         assert len(await tasks.list_undelivered_terminal_tasks(s, sess.id)) == 1
 
 
-@pytest.mark.parametrize("stage", ["mount", "reconnect"])
-# 准备挂载或重连失败时若管理器已关闭,不得再向服务端请求创建沙箱。
+@pytest.mark.parametrize("stage", ["cached", "reconnect"])
+# 缓存探活或重连失败时若管理器已关闭,不得再向服务端请求创建沙箱。
 async def test_close_blocks_late_remote_creation(tmp_path, monkeypatch, stage):
-    manager = SandboxManager(replace(load_settings(), open_sandbox_domain="sandbox.example", sandbox_host_root=str(tmp_path)))
+    manager = SandboxManager(replace(load_settings(), sandbox_host_root=str(tmp_path)))
     create = AsyncMock(return_value=AsyncMock(id="new"))
     monkeypatch.setattr(Sandbox, "create", create)
 
     async def stop(*args, **kwargs):
         await manager.close()
-        if stage == "reconnect":
-            raise OSError("offline")
+        raise OSError("offline")
 
-    if stage == "mount":
-        monkeypatch.setattr("server.sandbox.manager.asyncio.to_thread", stop)
+    if stage == "cached":
+        cached = await manager.ensure("s")
+        cached.sandbox.is_healthy.side_effect = stop
+        create.reset_mock()
     else:
         monkeypatch.setattr(Sandbox, "connect", stop)
     with pytest.raises(SandboxUnavailable, match="关闭"):

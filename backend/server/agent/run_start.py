@@ -170,8 +170,6 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
         except Exception as e:
             raise RunSetupFailed(f"local workspace setup failed: {e}") from e
 
-    if sandbox_manager is None:
-        raise RunSetupFailed("已禁用本地执行，请联系管理员配置 OpenSandbox 后重试。")
     sid, user_id, agent_id = setup.session_id, setup.user_id, setup.agent_id
     try:
         binding = setup.binding

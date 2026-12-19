@@ -146,6 +146,7 @@ async def test_openai_client_strips_task_result_subtype_and_prefixes():
         api_key="sk-test", base_url=None, model="test", workspace_root="/tmp",
         database_url="sqlite+aiosqlite://", jwt_secret="s", redis_url="redis://localhost:6379/0",
         token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     client = OpenAIClient(settings)
     client._client.chat.completions = _FakeCompletions()
@@ -573,6 +574,7 @@ async def test_api_sessions_and_cancel_task(session_factory, tmp_path):
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
@@ -651,6 +653,7 @@ async def test_session_events_sse_and_auth(session_factory, tmp_path):
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
@@ -736,6 +739,7 @@ async def test_delete_session_cancels_running_background_tasks(session_factory, 
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
@@ -788,6 +792,7 @@ async def test_app_lifespan_preserves_other_instances_and_gracefully_shuts_down(
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     app = create_app(
         llm=DummyLLM(), session_factory=session_factory, settings=settings,

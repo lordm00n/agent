@@ -26,6 +26,7 @@ from server.db import sessions as store
 from server.db import tasks as task_store
 from server.db.models import ChatSession, Run
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
+from server.settings import load_settings
 from server.skills.expand import expand_skill_commands
 from server.tools.builtin import build_registry
 from server.tools.dispatcher import ExecutionContext
@@ -48,7 +49,7 @@ class RunManager:
     """每实例一份;只有直接构造且未注入 Redis 时使用单机缓冲和锁。"""
 
     def __init__(
-        self, session_factory, llm, registry=None, workspace_root: str = "/tmp", model: str = "gpt-4o-mini",
+        self, session_factory, llm, registry=None, workspace_root: str | None = None, model: str = "gpt-4o-mini",
         compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None,
         *, instance_id: str = "", redis_client=None,
     ):
@@ -66,15 +67,15 @@ class RunManager:
         self._model = model
         self._compaction_profile = compaction_profile
         self._storage = storage
-        self._local_enabled = settings is None or settings.local_mode_enabled
-        if sandbox_manager is not None:
-            self._sandbox_manager = sandbox_manager
-        elif settings is not None and getattr(settings, "open_sandbox_domain", ""):
-            self._sandbox_manager = SandboxManager(settings)
-        elif not self._local_enabled:
-            self._sandbox_manager = None
-        else:
-            self._sandbox_manager = local_sandbox_manager(settings, os.path.join(workspace_root, ".sandbox-sessions"))
+        if sandbox_manager is None:
+            settings = settings or load_settings()
+            if settings.sandbox_local_simulation:
+                root = os.path.join(workspace_root or settings.workspace_root, ".sandbox-sessions")
+                sandbox_manager = local_sandbox_manager(settings, root)
+            else:
+                sandbox_manager = SandboxManager(settings)
+        self._sandbox_manager = sandbox_manager
+        self._local_enabled = settings is not None and settings.local_mode_enabled
         self._runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}

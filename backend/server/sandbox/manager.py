@@ -1,7 +1,7 @@
 """SandboxManager:session_id 是稳定身份,provider_sandbox_id 只是可变句柄。
 
-同 session 复用存活沙箱;句柄失效则按同一宿主机子目录重挂重建(spec §2)。
-严禁挂整个 SANDBOX_HOST_ROOT —— 只挂 sessions/<session_id> 子目录。
+同 session 复用存活沙箱;句柄失效则按同一子目录重挂重建。
+由 OpenSandbox 创建并挂载 sessions/<session_id>,Agent 不访问远端文件系统。
 """
 
 import asyncio
@@ -10,7 +10,7 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
+from pathlib import PurePosixPath
 from time import monotonic
 from weakref import WeakValueDictionary
 
@@ -73,48 +73,30 @@ class SandboxManager:
         self._settings = settings
         self._factory = sandbox_factory  # async callable(session_id, host_path, provider_id, metadata) -> handle
         self._handles: dict[str, SandboxHandle] = {}
-        self._shared_root = os.stat(settings.sandbox_host_root) if settings and settings.multi_instance else None
         self._capacity = (settings or Settings).sandbox_handle_cache_size
         self._idle_seconds = (settings or Settings).sandbox_handle_idle_seconds
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
 
     def host_path_for(self, session_id: str) -> str:
-        """session 的长期工作区目录:宿主机保留,只挂这个子目录。"""
+        """DB 沿用完整的挂载源路径,切换到 Host + subPath 不改变历史绑定。"""
         # session_id 来自服务端 uuid;仍做基本防逃逸校验
-        if not session_id or "/" in session_id or "\\" in session_id or session_id in (".", ".."):
-            raise SandboxUnavailable(f"invalid session_id for sandbox: {session_id!r}")
-        root = getattr(self._settings, "sandbox_host_root", "/tmp/opensandbox")
-        return os.path.join(root, "sessions", session_id)
+        if not session_id or session_id in (".", "..") or any(c in session_id for c in "/\\:\x00"):
+            raise SandboxUnavailable("会话标识无效，请重新选择会话。")
+        root = (self._settings or Settings).sandbox_host_root
+        return str(PurePosixPath(root, "sessions", session_id))
 
     def matches_mount(self, binding) -> bool:
-        if not self._settings or not self._settings.open_sandbox_domain:
-            return True  # 单机模拟不重连远端
+        if not self._settings or self._settings.sandbox_local_simulation:
+            return True  # 本地模拟不重连远端
         return (
-            Path(binding.host_path) == Path(self.host_path_for(binding.session_id))
-            and Path(binding.workspace_path) == Path(self._settings.sandbox_workspace_root)
+            PurePosixPath(binding.host_path) == PurePosixPath(self.host_path_for(binding.session_id))
+            and PurePosixPath(binding.workspace_path) == PurePosixPath(self._settings.sandbox_workspace_root)
         )
 
     def _require_open(self) -> None:
         if self._closed:
             raise SandboxUnavailable("沙箱服务正在关闭，请稍后重试。")
-
-    def _prepare_mount(self, host_path: str) -> None:
-        path = Path(host_path)
-        root = path.parent.parent
-        try:
-            if self._shared_root is None:
-                root.mkdir(parents=True, exist_ok=True)
-            elif not os.path.samestat(self._shared_root, root.stat()):
-                raise OSError("shared mount changed")
-            # 不递归补建共享根,也不允许 sessions 或叶目录链接到其他会话。
-            for directory in (path.parent, path):
-                directory.mkdir(exist_ok=True)
-                if directory.is_symlink():
-                    raise OSError("workspace mount cannot be a symlink")
-        except OSError as e:
-            logger.exception("cannot prepare sandbox mount %s", path)
-            raise SandboxUnavailable("沙箱目录不可用，请联系管理员检查共享挂载和目录权限后重试。") from e
 
     @staticmethod
     async def _is_sandbox_healthy(sandbox) -> bool:
@@ -136,8 +118,6 @@ class SandboxManager:
 
     async def _ensure(self, session_id, user_id, agent_id, provider_sandbox_id) -> SandboxHandle:
         host_path = self.host_path_for(session_id)
-        if self._factory is None:
-            await asyncio.to_thread(self._prepare_mount, host_path)
         # 探活期间摘出缓存,其他会话淘汰时不会关掉正在检查的客户端。
         handle = self._handles.pop(session_id, None)
         try:
@@ -150,7 +130,7 @@ class SandboxManager:
                     await handle.retire()
                     handle = None
             if handle is None:
-                self._require_open()  # 准备挂载或关闭旧连接期间可能已停机
+                self._require_open()  # 关闭旧连接期间可能已停机
                 metadata = {"agent.session_id": session_id, "agent.user_id": user_id, "agent.agent_id": agent_id}
                 factory = self._factory or self._ensure_opensandbox
                 handle = await factory(session_id, host_path, provider_sandbox_id, metadata)
@@ -197,17 +177,22 @@ class SandboxManager:
                         sandbox = None
         if sandbox is None:
             self._require_open()  # 重连失败时不要在停机后新建远端实例
+            root = self._settings.sandbox_host_root
             try:
                 sandbox = await Sandbox.create(
                     self._settings.sandbox_image,
                     connection_config=config,
                     timeout=timedelta(seconds=self._settings.sandbox_idle_timeout_seconds),
                     metadata=metadata,
-                    volumes=[Volume(name="workspace", host=Host(path=host_path), mountPath=self._settings.sandbox_workspace_root)],
+                    volumes=[Volume(
+                        name="workspace", host=Host(path=root),
+                        subPath=PurePosixPath(host_path).relative_to(root).as_posix(),
+                        mountPath=self._settings.sandbox_workspace_root,
+                    )],
                 )
             except Exception as e:
                 logger.exception("failed to create sandbox for session %s", session_id)
-                raise SandboxUnavailable("沙箱暂时不可用，请重试；若仍失败，请联系管理员检查 OpenSandbox 和共享挂载。") from e
+                raise SandboxUnavailable("沙箱暂时不可用，请重试；若仍失败，请联系管理员检查 OpenSandbox 连接、挂载白名单和目录权限。") from e
         workspace = SandboxWorkspace(
             OpenSandboxBackend(sandbox, self._settings.sandbox_workspace_root),
             root=self._settings.sandbox_workspace_root,
@@ -220,18 +205,11 @@ class SandboxManager:
             sandbox=sandbox,
         )
 
-    async def release(self, session_id: str, kill: bool = False) -> None:
+    async def release(self, session_id: str) -> None:
+        """仅释放本进程客户端,其他实例仍可能使用同一远端沙箱。"""
         async with self._locks.setdefault(session_id, asyncio.Lock()):
-            handle = self._handles.get(session_id)
-            if handle is None:
-                return
-            if kill and (handle.users or self._shared_root is not None):
-                raise SandboxUnavailable("不能销毁共享或使用中的沙箱。")
-            self._handles.pop(session_id)
-            try:
-                if kill and handle.sandbox is not None:
-                    await handle.sandbox.kill()
-            finally:
+            handle = self._handles.pop(session_id, None)
+            if handle is not None:
                 await handle.retire()
 
     async def close(self) -> None:
@@ -241,17 +219,16 @@ class SandboxManager:
 
 
 def local_sandbox_manager(settings, root: str) -> SandboxManager:
-    """本地模拟 manager(测试用):每个 session 一个子目录作挂载点,行为与真实挂载一致。"""
-    if settings and (settings.multi_instance or not settings.local_mode_enabled):
-        raise ValueError("当前配置禁止本地模拟，请配置 OPEN_SANDBOX_DOMAIN")
+    """开发和测试专用:每个 session 一个本地目录,命令直接在 Agent 主机执行。"""
+    if settings and not settings.sandbox_local_simulation:
+        raise ValueError("本地模拟需要显式设置 SANDBOX_LOCAL_SIMULATION=true")
 
     async def _factory(session_id, host_path, provider_sandbox_id, metadata):
         session_root = os.path.join(root, session_id)
-        os.makedirs(session_root, exist_ok=True)
         workspace = SandboxWorkspace(LocalWorkspaceBackend(session_root), root="/workspace")
         return SandboxHandle(
             session_id=session_id,
-            provider_sandbox_id=provider_sandbox_id or f"local-{session_id}",
+            provider_sandbox_id=f"local-{session_id}",
             host_path=session_root,
             workspace=workspace,
         )
