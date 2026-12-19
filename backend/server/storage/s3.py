@@ -45,6 +45,9 @@ class S3ObjectStorage:
             ),
         )
 
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self._client.close)
+
     def full_key(self, logical: str) -> str:
         if logical.startswith(self.prefix):
             return normalize_key(logical, self.prefix)

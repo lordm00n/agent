@@ -1,8 +1,12 @@
 """SQLAlchemy async 基础设施:Base、engine/session 工厂、启动建表。"""
 
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import StaticPool
+
+from server.settings import mysql_pool_options
 
 
 class Base(DeclarativeBase):
@@ -10,8 +14,21 @@ class Base(DeclarativeBase):
 
 
 def make_engine(database_url: str) -> AsyncEngine:
-    """从连接串建 async engine。"""
-    return create_async_engine(database_url)
+    """MySQL 复用有界连接池;SQLite 保留方言默认池(内存库使用 StaticPool)。"""
+    options = mysql_pool_options() if make_url(database_url).get_backend_name() == "mysql" else {}
+    return create_async_engine(database_url, **options)
+
+
+async def ping_database(session_factory: async_sessionmaker) -> None:
+    async with session_factory() as session:
+        engine = session.bind
+        if isinstance(engine, AsyncEngine) and engine.dialect.name == "sqlite" and isinstance(engine.pool, StaticPool):
+            # 内存库共用一条连接;用方言的只读游标探活,避免 Session 归还连接时回滚别人的事务。
+            ok = await session.run_sync(lambda _: engine.dialect.do_ping(engine.pool.connection.dbapi_connection))
+            if not ok:
+                raise ConnectionError
+            return
+        await session.execute(text("SELECT 1"))
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker:

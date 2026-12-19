@@ -2,18 +2,24 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from server.api.app import create_app
 from server.api.deps import get_current_user
+from server.auth.jwt import issue_token
 from server.auth.password import hash_password
 from server.db import agents as agent_store
 from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import users as user_store
+from server.db.base import init_db, make_session_factory
 from server.llm.openai_client import Finish, TextDelta
 from server.settings import Settings
 from server.tests.helpers import auth_bypass
@@ -54,7 +60,7 @@ class GatedLLM:
 def _settings(tmp_path) -> Settings:
     return Settings(
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
-        database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
+        database_url="sqlite+aiosqlite://", jwt_secret="test-secret-0123456789abcdef0123456789",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
         sandbox_local_simulation=True, local_mode_enabled=True,
     )
@@ -78,6 +84,52 @@ def _parse_sse(text) -> list[dict]:
         for line in text.splitlines()
         if line.startswith("data: ")
     ]
+
+
+# 真实鉴权下首发和两种重订阅在流式阶段都不占 DB 连接,且反代不得缓存或缓冲。
+async def test_sse_headers_and_connection_lifetime(session_factory, tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "tester", "unused")
+        sess, run = await store.create_session_and_run(
+            s, user_id=user.id, agent_id="a", title="t", prompt="q",
+            initial_messages=[{"role": "user", "content": "q"}],
+        )
+    redis = AsyncMock()
+    redis.exists.return_value = 1
+    app = create_app(settings=settings, session_factory=session_factory, llm=object(), redis_client=redis)
+    pool = session_factory.kw["bind"].pool
+    checked_out = []
+
+    async def start(**kwargs):
+        checked_out.append(pool.checkedout())
+        return sess.id, run.id
+
+    async def subscribe(*args):
+        checked_out.append(pool.checkedout())
+        return
+        yield  # pragma: no cover - 模拟空事件流
+
+    monkeypatch.setattr(app.state.run_manager, "start_run", start)
+    monkeypatch.setattr(app.state.run_manager, "subscribe", subscribe)
+    app.state.task_manager = SimpleNamespace(
+        subscribe_session=subscribe, session_events=lambda sid: nullcontext(subscribe(sid)),
+    )
+    async with asyncio.timeout(2) as deadline, _client(app) as client:
+        client.headers["Authorization"] = f"Bearer {issue_token(settings.jwt_secret, user.id, 60)}"
+        responses = [
+            await client.post("/api/v1/agents/a/runs", json={"content": "hi"}),
+            await client.get(f"/api/v1/runs/{run.id}/events"),
+            await client.get(f"/api/v1/sessions/{sess.id}/events"),
+        ]
+    assert not deadline.expired(), "start_run 立即返回时断线监听不应卡住响应"
+    assert checked_out == [0, 0, 0, 0]
+    for response in responses:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert "no-cache" in response.headers["cache-control"]
+        assert "no-store" in response.headers["cache-control"]
+        assert response.headers["x-accel-buffering"] == "no"
 
 
 # 首发:200 SSE,响应头带 X-Session-Id/X-Run-Id,事件带 seq,done 瘦身不含 messages
@@ -283,6 +335,24 @@ async def test_events_replay_terminal(session_factory, tmp_path):
         assert (await client.get(f"/api/v1/runs/{run_id}/events", params={"after_seq": -1})).status_code == 422
         done_cancel = await client.post(f"/api/v1/runs/{run_id}/cancel")
         assert done_cancel.json()["status"] == "completed"
+
+
+# 单连接池下取消已终局 run:路由检查归属后先还连接,manager 可重新查询并幂等返回。
+async def test_cancel_with_single_connection(tmp_path):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'single.db'}", pool_size=1, max_overflow=0, pool_timeout=0.2,
+    )
+    try:
+        await init_db(engine)
+        app, _, agent = await _app(make_session_factory(engine), FakeLLM([[Finish(reason="stop")]]), tmp_path)
+        async with _client(app) as client:
+            start = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "q"})
+            run_id = start.headers["x-run-id"]
+            cancel = await client.post(f"/api/v1/runs/{run_id}/cancel")
+            assert cancel.status_code == 200
+            assert cancel.json() == {"id": run_id, "session_id": start.headers["x-session-id"], "status": "completed"}
+    finally:
+        await engine.dispose()
 
 
 # 删除 session:204 后详情 404、列表为空

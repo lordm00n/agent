@@ -35,6 +35,9 @@ class OpenAIClient:
         self._settings = settings
         self._client = AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url)
 
+    async def aclose(self) -> None:
+        await self._client.close()
+
     async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
         # wire 拷贝:剥内部 subtype,context/task_result 加前缀;不改内部列表(重加载不重复包)

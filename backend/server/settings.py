@@ -14,6 +14,30 @@ DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TOKEN_TTL_SECS = 7200
 
 
+def _bounded_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
+    try:
+        value = int(os.environ.get(name) or default)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{name} must be {bounds}")
+    return value
+
+
+def mysql_pool_options() -> dict[str, int | bool]:
+    """只在创建 MySQL engine 时读取;不允许 0 大小或负 overflow 变成无限连接。"""
+    ping = (os.environ.get("DB_POOL_PRE_PING") or "true").strip().lower()
+    if ping not in {"true", "false", "1", "0"}:
+        raise ValueError("DB_POOL_PRE_PING must be true, false, 1 or 0")
+    return {
+        "pool_pre_ping": ping in {"true", "1"},
+        "pool_recycle": _bounded_int("DB_POOL_RECYCLE", 1800),
+        "pool_size": _bounded_int("DB_POOL_SIZE", 5),
+        "max_overflow": _bounded_int("DB_MAX_OVERFLOW", 10, minimum=0),
+    }
+
+
 @dataclass(frozen=True)
 class CompactionProfile:
     """单个模型的上下文压缩档案:窗口上限与预留/保留量。"""
@@ -53,6 +77,8 @@ class Settings:
     s3_secret_key: str = ""
     s3_bucket: str = ""
     s3_prefix: str = "agent/"
+    server_host: str = "127.0.0.1"
+    server_port: int = 8000
 
     def __post_init__(self):
         if self.sandbox_handle_cache_size <= 0:
@@ -162,4 +188,6 @@ def load_settings() -> Settings:
         s3_secret_key=os.environ.get("S3_SECRET_KEY") or "",
         s3_bucket=os.environ.get("S3_BUCKET") or "",
         s3_prefix=os.environ.get("S3_PREFIX") or "agent/",
+        server_host=os.environ.get("SERVER_HOST", "").strip() or Settings.server_host,
+        server_port=_bounded_int("SERVER_PORT", Settings.server_port, maximum=65535),
     )

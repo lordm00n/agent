@@ -33,6 +33,14 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(get_current_user)])
 _HEARTBEAT_SECS = 15
 
 
+def _sse_response(stream: AsyncIterator[str], headers: dict[str, str] | None = None) -> StreamingResponse:
+    return StreamingResponse(stream, media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-store, no-transform",
+        "X-Accel-Buffering": "no",
+        **(headers or {}),
+    })
+
+
 async def _sse_stream(request: Request, run_id: str, after_seq: int) -> AsyncIterator[str]:
     """把 RunManager 订阅转成 SSE 文本;等待超时发注释心跳,防中间层断连。"""
     manager = request.app.state.run_manager
@@ -100,7 +108,7 @@ async def _session_sse_stream(agen: AsyncIterator[dict]) -> AsyncIterator[str]:
 
 async def _wait_disconnect(request: Request) -> None:
     """挂起等待 ASGI http.disconnect 事件,供准备阶段感知客户端主动 abort。"""
-    # body 已读取。直接等 receive,避免 is_disconnected 的 CancelScope 吞掉快速失败时的取消。
+    # 请求体已读完,直接等 receive;避免 is_disconnected 的 CancelScope 吞掉快速返回/失败时的取消。
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
@@ -113,9 +121,7 @@ async def start_run(
     req: CreateRunIn,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> Response:
-    await session.close()
     manager = request.app.state.run_manager
     start_task = asyncio.create_task(
         manager.start_run(
@@ -174,9 +180,8 @@ async def start_run(
         raise HTTPException(status_code=409, detail=str(e)) from None
     except RunSetupFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from None
-    return StreamingResponse(
+    return _sse_response(
         _sse_stream(request, run_id, 0),
-        media_type="text/event-stream",
         headers={"X-Session-Id": session_id, "X-Run-Id": run_id},
     )
 
@@ -245,7 +250,7 @@ async def _session_events(
 
 @router.get("/sessions/{session_id}/events")
 async def subscribe_session_events(events: AsyncIterator[dict] = Depends(_session_events)) -> StreamingResponse:
-    return StreamingResponse(_session_sse_stream(events), media_type="text/event-stream")
+    return _sse_response(_session_sse_stream(events))
 
 
 @router.get("/runs/{run_id}/events")
@@ -254,13 +259,13 @@ async def subscribe_events(
     request: Request,
     after_seq: int = Query(default=0, ge=0, le=2**63 - 1),
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> StreamingResponse:
     owned = await store.get_owned_run(session, user.id, run_id)
     if owned is None:
         raise HTTPException(status_code=404, detail="run not found")
     await session.close()  # 阻塞订阅期间不能占用 DB 连接,否则属主可能拿不到连接写终局
-    return StreamingResponse(_sse_stream(request, owned[0].id, after_seq), media_type="text/event-stream")
+    return _sse_response(_sse_stream(request, owned[0].id, after_seq))
 
 
 @router.post("/runs/{run_id}/cancel", response_model=RunStatusOut)
@@ -268,20 +273,20 @@ async def cancel_run(
     run_id: str,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ):
-    owned = await store.get_owned_run(session, user.id, run_id)
-    if owned is None:
-        raise HTTPException(status_code=404, detail="run not found")
-    run, _sess = owned
-    await session.close()
+    # manager 查询或写入终局也需要连接,先释放归属查询的连接。
+    async with request.app.state.session_factory() as session:
+        owned = await store.get_owned_run(session, user.id, run_id)
+        if owned is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        run_id, session_id = owned[0].id, owned[0].session_id
     try:
         status = await request.app.state.run_manager.cancel(user_id=user.id, run_id=run_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="run not found") from None
     except RunSetupFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from None
-    return RunStatusOut(id=run.id, session_id=run.session_id, status=status)
+    return RunStatusOut(id=run_id, session_id=session_id, status=status)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
@@ -289,9 +294,7 @@ async def delete_session(
     session_id: str,
     request: Request,
     user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> None:
-    await session.close()
     try:
         await request.app.state.run_manager.delete_session(user_id=user.id, session_id=session_id)
     except RunNotFound:

@@ -23,6 +23,8 @@ _SANDBOX_STORAGE_KEYS = (
 
 @pytest.fixture(autouse=True)
 def _fake_env(monkeypatch):
+    for key in ("SERVER_HOST", "SERVER_PORT", "DB_POOL_PRE_PING", "DB_POOL_RECYCLE", "DB_POOL_SIZE", "DB_MAX_OVERFLOW"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.setenv("JWT_SECRET", "test-secret")

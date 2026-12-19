@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.auth.jwt import parse_token
@@ -21,9 +21,7 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
-async def get_current_user(
-    request: Request, session: AsyncSession = Depends(get_session)
-) -> User:
+async def get_current_user(request: Request) -> User:
     """鉴权依赖:Bearer 验签 → Redis 白名单 → db 载入用户。
     无效/过期/已登出 → 401;Redis 故障 → 503(fail closed)。"""
     auth = request.headers.get("authorization", "")
@@ -41,7 +39,9 @@ async def get_current_user(
         raise HTTPException(status_code=503, detail="session store unavailable") from None
     if not active:
         raise HTTPException(status_code=401, detail="invalid token")
-    user = await user_store.get_user(session, payload["sub"])
+    # 鉴权完立即归还连接;POST 准备 run 时还要从同一个池取连接。
+    async with request.app.state.session_factory() as session:
+        user = await user_store.get_user(session, payload["sub"])
     if user is None:
         raise HTTPException(status_code=401, detail="invalid token")
     return user
