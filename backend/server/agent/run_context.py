@@ -54,7 +54,7 @@ async def history_view(s, session_id: str):
 class RunContext:
     """单次 agent_loop 的两个消息回调,共享同一份 RunState 和属主写保护。"""
 
-    def __init__(self, state: RunState, *, session_factory, llm, model, registry, profile, run_write, publish):
+    def __init__(self, state: RunState, *, session_factory, llm, model, registry, profile, run_write, publish, owner_instance_id):
         self._state = state
         self._factory = session_factory
         self._llm = llm
@@ -63,14 +63,16 @@ class RunContext:
         self._profile = profile
         self._run_write = run_write
         self._publish = publish
+        self._owner_instance_id = owner_instance_id
 
     async def persist_message(self, message: dict, usage_tokens=None) -> None:
         """逐条独立事务落库并回填 seq;失败包装成 persistence 错误上抛。"""
         state = self._state
         try:
-            async with self._run_write(state) as s:
+            async with self._run_write(state, message=True) as s:
                 row = await msg_store.append_message(
-                    s, state.session_id, state.run_id, message, usage_tokens=usage_tokens
+                    s, state.session_id, state.run_id, message, usage_tokens=usage_tokens,
+                    owner_instance_id=self._owner_instance_id,
                 )
             state.seqs.append(row.seq)
         except Exception as e:

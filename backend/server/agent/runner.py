@@ -24,7 +24,9 @@ from server.agent.run_state import RunBadRequest, RunConflict, RunNotFound, RunS
 from server.agent.run_stream import RunStream, terminal_event
 from server.db import sessions as store
 from server.db import tasks as task_store
+from server.db.messages import RunInactive
 from server.db.models import ChatSession, Run
+from server.db.session_lock import SessionLockConflict, locked_session, retry_lock_conflicts
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
 from server.settings import load_settings
 from server.skills.expand import expand_skill_commands
@@ -157,12 +159,12 @@ class RunManager:
             done.set_result(None)
             self._starting.remove(done)
 
-    async def _lock_session_row(self, s, session_id: str, user_id: str, lease) -> None:
+    @asynccontextmanager
+    async def _locked_session_row(self, s, session_id: str, user_id: str, lease):
         # Redis 租约覆盖长准备;真正写入前锁住同一会话行到 commit,防验租后暂停被另一实例接替。
-        sess = await s.get(ChatSession, session_id, with_for_update=True)
-        if sess is None or sess.id != session_id or sess.user_id != user_id:
-            raise RunNotFound("session not found")
-        await self._check_lease(lease)
+        async with locked_session(s, session_id, user_id):
+            await self._check_lease(lease)
+            yield
 
     async def start_run(
         self,
@@ -230,10 +232,8 @@ class RunManager:
             initial_seqs: list[int] = []
             async with self._factory() as s:
                 if setup.session is not None:
-                    await self._lock_session_row(s, sid, setup.user_id, lease)
-                    if await store.has_running_run(s, sid):
-                        raise RunConflict("session already has a running run")
-                    undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
+                    async with self._locked_session_row(s, sid, setup.user_id, lease):
+                        undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
                     initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
                     run = await store.create_run(
                         s, setup.session, prompt=content, initial_messages=initial_msgs,
@@ -253,11 +253,16 @@ class RunManager:
                 setup=setup, prepared=prepared, run_id=run.id, prompt=content, registry=registry,
                 messages=messages, seqs=[None] * len(prefix) + setup.history_seqs + initial_seqs,
             )
+        except store.SessionGone as exc:
+            raise RunNotFound(str(exc)) from exc
+        except store.SessionBusy as exc:
+            raise RunConflict(str(exc)) from exc
         except BaseException:
             await setup.cleanup_unregistered_run(self._factory, run_id)
             raise
         return sid, run.id
 
+    @retry_lock_conflicts
     async def start_wakeup_run(self, session_id: str) -> str | None:
         """后台任务完成/失败后串行唤醒 Agent;忙或无待投递的完成/失败任务直接空返。"""
         if self._control.shutting_down:
@@ -282,11 +287,11 @@ class RunManager:
         try:
             initial_seqs: list[int] = []
             async with self._factory() as s:
-                await self._lock_session_row(s, sid, setup.user_id, lease)
-                if sid in self._active_by_session or await store.has_running_run(s, sid):
-                    return None
-                # 同事务再次捞未投递任务,合并工作区准备期间刚完成的任务。
-                undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
+                async with self._locked_session_row(s, sid, setup.user_id, lease):
+                    if sid in self._active_by_session:
+                        return None
+                    # 同事务再次捞未投递任务,合并工作区准备期间刚完成的任务。
+                    undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
                 if not any(t.status in ("completed", "failed") for t in undelivered):
                     return None
                 tr_msg = task_result_message(undelivered)
@@ -300,6 +305,11 @@ class RunManager:
                 setup=setup, prepared=prepared, run_id=run.id, prompt="", registry=registry,
                 messages=prefix + setup.history + [tr_msg], seqs=[None] * len(prefix) + setup.history_seqs + initial_seqs,
             )
+        except SessionLockConflict:
+            raise  # 重新读取会话与未投递任务;重试耗尽由 BackgroundTaskManager 记录异常
+        except (store.SessionGone, store.SessionBusy):
+            # 其他实例已删除或抢先启动;事务已回滚,未投递任务留待会话空闲时处理。
+            return None
         except BaseException:
             await setup.cleanup_unregistered_run(self._factory, run_id)
             raise
@@ -343,7 +353,7 @@ class RunManager:
                 return
             except (RunNotFound, RunConflict):
                 return  # 已删或有新一轮,不再属于本次草稿
-            except RunSetupFailed:
+            except (RunSetupFailed, SessionLockConflict):
                 logger.warning("draft cleanup failed for %s (attempt %d)", run_id, attempt + 1, exc_info=True)
                 if attempt < 2:
                     await asyncio.sleep(0.1 * 2**attempt)
@@ -367,15 +377,18 @@ class RunManager:
             if self._task_manager is not None:
                 await self._task_manager.cancel_session_tasks(session_id)
             async with self._factory() as s:
-                await self._lock_session_row(s, session_id, user_id, lease)
-                if await store.has_running_run(s, session_id):
-                    raise RunConflict("会话有新的生成任务，请刷新后重试。")
+                try:
+                    async with self._locked_session_row(s, session_id, user_id, lease):
+                        if await store.has_running_run(s, session_id, for_update=True):
+                            raise RunConflict("会话有新的生成任务，请刷新后重试。")
+                except store.SessionGone as exc:
+                    raise RunNotFound(str(exc)) from exc
                 await store.delete_session(s, user_id, session_id)
 
     async def _require_owner(self, s, state: RunState) -> None:
         if self._redis is None:
             return
-        # 共享行锁持有到消息提交或 XADD 完成;reaper 的 UPDATE 与本次写入只能有一个先发生。
+        # 共享行锁持有到检查点提交或 XADD 完成;reaper 的 UPDATE 与本次写入只能有一个先发生。
         run = await s.get(Run, state.run_id, with_for_update={"read": True})
         if run is None or run.status != "running" or run.owner_instance_id != self._instance_id:
             if run is not None and run.status != "running":
@@ -383,14 +396,19 @@ class RunManager:
             raise _RunRevoked()
 
     @asynccontextmanager
-    async def _run_write(self, state: RunState):
+    async def _run_write(self, state: RunState, *, message: bool = False):
         # 中断数据库游标可能使终局 CAS 等待自身未释放的读锁。仅将取消推迟到当前写事务结束。
         state.writing = True
         try:
             async with self._factory() as s:
-                if not state.finished:
+                # 消息在 append_message 内先锁会话、再核验 run 属主,不能在这里逆序加锁。
+                if not state.finished and not message:
                     await self._require_owner(s, state)
                 yield s
+        except (RunInactive, store.SessionGone) as exc:
+            if isinstance(exc, RunInactive):
+                state.final_status = exc.status
+            raise _RunRevoked() from exc
         finally:
             state.writing = False
         if not state.finished and (state.cancel_task is not None or state.shutdown_requested):
@@ -402,6 +420,7 @@ class RunManager:
         context = RunContext(
             state, session_factory=self._factory, llm=self._llm, model=self._model, registry=registry,
             profile=self._compaction_profile, run_write=self._run_write, publish=self._stream.publish,
+            owner_instance_id=self._instance_id if self._redis is not None else None,
         )
         try:
             async with aclosing(

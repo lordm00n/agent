@@ -59,6 +59,7 @@ async def test_db_tasks_lifecycle_and_delivery(db_session):
     assert [t.id for t in undelivered] == [t1.id]
 
     # 标记已投递后不再出现在未投递列表
+    await session_store.finish_run(db_session, run1.id, "completed")
     run2 = await session_store.create_run(
         db_session, sess, prompt="", initial_messages=[task_result_message(undelivered)],
         trigger="task_wakeup", deliver_task_ids=[t1.id],
@@ -73,6 +74,20 @@ async def test_db_tasks_lifecycle_and_delivery(db_session):
     refreshed_t2 = await task_store.get_task(db_session, t2.id)
     assert refreshed_t2.status == "interrupted" and refreshed_t2.error == "instance lost"
     assert refreshed_t2.notice_delivered is False
+
+    # 另一实例带着旧查询结果迟到,即使赢家已终局,也不能重复投递或留下半个 run
+    await session_store.finish_run(db_session, run2.id, "completed")
+    sid, tid, delivered_by = sess.id, t1.id, run2.id
+    seqs = []
+    with pytest.raises(session_store.SessionBusy, match="retry"):
+        await session_store.create_run(
+            db_session, sess, prompt="", initial_messages=[task_result_message(undelivered)],
+            trigger="task_wakeup", deliver_task_ids=[tid], seqs_out=seqs,
+        )
+    assert seqs == []
+    assert len(await session_store.list_runs(db_session, sid)) == 2
+    assert len(await msg_store.list_session_messages(db_session, sid)) == 2
+    assert (await task_store.get_task(db_session, tid)).wakeup_run_id == delivered_by
 
 
 # 场景 2:删 session 同事务清理 background_tasks,且 list_sessions 聚合 running_task_count
@@ -91,8 +106,8 @@ async def test_db_sessions_running_count_and_delete_cleanup(db_session):
     assert await task_store.list_session_tasks(db_session, sess.id) == []
 
 
-# 场景 3:存量 runs 表缺少 trigger 列时,init_db 自动幂等补列并赋默认值 user
-async def test_init_db_adds_missing_runs_trigger_column():
+# 场景 3:重复初始化只创建缺失表,旧 runs 表既不补列也不改数据
+async def test_init_db_leaves_existing_runs_untouched():
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
     async with engine.begin() as conn:
         await conn.execute(text(
@@ -106,8 +121,10 @@ async def test_init_db_adds_missing_runs_trigger_column():
     await init_db(engine)
     await init_db(engine)  # 二次调用幂等不报错
     async with engine.begin() as conn:
-        trigger = await conn.scalar(text("SELECT trigger FROM runs WHERE id = 'r1'"))
-    assert trigger == "user"
+        columns = await conn.execute(text("PRAGMA table_info(runs)"))
+        assert "trigger" not in {row.name for row in columns}
+        assert await conn.scalar(text("SELECT prompt FROM runs WHERE id = 'r1'")) == "hi"
+        assert await conn.scalar(text("SELECT count(*) FROM background_tasks")) == 0
     await engine.dispose()
 
 

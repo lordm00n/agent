@@ -1,11 +1,16 @@
 """db/agents.py store 测试:SQLite async 内存库直测持久化逻辑,不连 MySQL、不起 HTTP。"""
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from server.db import agents as store
 from server.db.base import init_db
+from server.db.models import Agent
 
 
 @pytest.fixture
@@ -88,3 +93,51 @@ async def test_seed_is_idempotent(session):
     all_agents = await store.list_agents(session)
     defaults = [a for a in all_agents if a.is_default]
     assert len(defaults) == 1
+
+
+# 两个实例都读到空库后同时插入默认主键,败者也正常返回且不覆盖赢家
+async def test_seed_concurrent_insert(session_factory, monkeypatch):
+    get_agent = store.get_agent
+    barrier = asyncio.Barrier(2)
+
+    async def read_together(session, agent_id):
+        agent = await get_agent(session, agent_id)
+        if agent is None:
+            await asyncio.wait_for(barrier.wait(), 3)
+        return agent
+
+    monkeypatch.setattr(store, "get_agent", read_together)
+    async with session_factory() as first, session_factory() as second:
+        await asyncio.gather(store.seed_default(first), store.seed_default(second))
+        agents = await store.list_agents(first)
+        assert [(a.id, a.is_default) for a in agents] == [(store.DEFAULT_AGENT_ID, True)]
+
+
+# seed 提交遇到非默认主键的完整性错误时回滚并报错,不能假装启动成功
+async def test_seed_propagates_unrelated_integrity_error(session):
+    with session.no_autoflush:
+        session.add(Agent(id=Agent.new_id(), name=None))
+        with pytest.raises(IntegrityError, match="NOT NULL"):
+            await store.seed_default(session)
+    assert await store.list_agents(session) == []
+
+
+# 即使别的实例已 seed,也不能吞掉本事务其他待写入 agent 的主键冲突
+async def test_seed_distinguishes_pending_duplicate_id(session, monkeypatch):
+    await store.create_agent(session, "original", agent_id="other")
+    winner = Agent(id=store.DEFAULT_AGENT_ID, name="Default", is_default=True)
+    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, winner]))
+    with session.no_autoflush:
+        session.add(Agent(id="other", name="duplicate"))
+        with pytest.raises(IntegrityError):
+            await store.seed_default(session)
+    assert [a.name for a in await store.list_agents(session)] == ["original"]
+
+
+# commit 遇 IntegrityError 后回查默认行仍不存在时,必须回滚并原样上抛
+async def test_seed_raises_when_default_still_missing_after_integrity_error(session, monkeypatch):
+    monkeypatch.setattr(store, "get_agent", AsyncMock(side_effect=[None, None]))
+    err = IntegrityError("insert", {}, Exception("constraint failed"))
+    monkeypatch.setattr(session, "commit", AsyncMock(side_effect=err))
+    with pytest.raises(IntegrityError):
+        await store.seed_default(session)

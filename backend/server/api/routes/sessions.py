@@ -296,7 +296,7 @@ async def delete_session(
         await request.app.state.run_manager.delete_session(user_id=user.id, session_id=session_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="session not found") from None
-    except RunConflict as e:
+    except (RunConflict, store.SessionBusy) as e:
         raise HTTPException(status_code=409, detail=str(e)) from None
     except RunSetupFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from None

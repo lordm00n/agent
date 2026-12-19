@@ -308,8 +308,40 @@ async def test_lease_lost_after_prepare_check(nodes, session_factory, monkeypatc
         assert running == ([] if delete else ["winner"])
 
 
-# 最后一个 token 发出后才回收:不能依赖下次发帧才发现,写消息事务自身也必须核验属主
-async def test_message_fenced_after_last_delta(nodes, session_factory, monkeypatch):
+# Redis 属主校验不能先锁 run 再等会话,否则和终局/删除的锁顺序相反
+async def test_message_owner_check_locks_session_first(nodes, session_factory):
+    from sqlalchemy import event
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.orm import Session
+
+    a, _, agent_id, _ = nodes
+    manager = a.state.run_manager
+    _, rid = await manager.start_run("u", agent_id, None, "q")
+    state = manager._runs[rid]
+    sub = manager.subscribe(rid)
+    await asyncio.wait_for(anext(sub), 2)
+    await sub.aclose()
+    queries = {}
+
+    def record(execution):
+        if execution.session.get_bind() is session_factory.kw["bind"].sync_engine:
+            sql = " ".join(str(execution.statement.compile(dialect=mysql.dialect())).split())
+            queries.setdefault(execution.session, []).append(sql)
+
+    event.listen(Session, "do_orm_execute", record)
+    try:
+        a.state.llm.gate.set()
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        event.remove(Session, "do_orm_execute", record)
+    writes = next(sql for sql in queries.values() if any("SELECT messages.seq " in q for q in sql))
+    assert "FROM sessions" in writes[0] and "FOR UPDATE" in writes[0]
+    assert any("FROM runs" in q and "owner_instance_id" in q for q in writes)
+
+
+@pytest.mark.parametrize("reaped", [True, False])
+# 最后一个 token 后被回收或换属主:写消息时必须同时复核状态和属主,也不能发布假终局
+async def test_message_fenced_after_last_delta(nodes, session_factory, monkeypatch, reaped):
     a, b, agent_id, _ = nodes
 
     async def stream(*args):
@@ -324,11 +356,18 @@ async def test_message_fenced_after_last_delta(nodes, session_factory, monkeypat
     await asyncio.wait_for(anext(sub), 2)
     await sub.aclose()
     async with session_factory() as s:
-        await sessions.interrupt_runs_by_ids(s, [rid])
+        if reaped:
+            await sessions.interrupt_runs_by_ids(s, [rid])
+        else:
+            run = await sessions.get_run(s, rid)
+            run.owner_instance_id = "b"
+            await s.commit()
     a.state.llm.gate.set()
     await asyncio.wait_for(state.task, 2)
     async with session_factory() as s:
         assert [m.role for m in await messages.list_session_messages(s, sid)] == ["user"]
+        assert (await sessions.get_run(s, rid)).status == ("interrupted" if reaped else "running")
+    assert await a.state.redis.xlen(f"run:events:{rid}") == 1
 
 
 # 首帧事务中收到取消时应等写入释放行锁,不能打断游标清理或让取消终局越过首帧

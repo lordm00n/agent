@@ -96,7 +96,7 @@ async def user_setup(
         if session is None or session.id != session_id or session.agent_id != agent_id:
             raise RunNotFound("session not found")
         if session_id in active_by_session or await store.has_running_run(s, session_id):
-            raise RunConflict("session already has a running run")
+            raise RunConflict("Session already has a running run; wait for it to finish and retry.")
         mode, workspace_dir = session.mode, session.workspace_dir
     elif mode == "local":
         _require_local_mode(local_enabled)

@@ -7,6 +7,7 @@ from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
 from server.db import tasks as task_store
 from server.db.models import ChatSession, Compaction, Message, Run
+from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
 
 
 async def create_session_and_run(
@@ -49,10 +50,7 @@ async def create_session_and_run(
     )
     session.add_all([sess, run])
     await session.flush()
-    staged_seqs: list[int] = []
-    for message in initial_messages:
-        row = await msg_store.stage_message(session, sess.id, run.id, message)
-        staged_seqs.append(row.seq)
+    staged_seqs = await msg_store.stage_initial_messages(session, sess.id, run.id, initial_messages, new_session=True)
     await session.commit()
     if seqs_out is not None:
         seqs_out.extend(staged_seqs)
@@ -72,25 +70,28 @@ async def create_run(
     seqs_out: list[int] | None = None,
 ) -> Run:
     """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
-    max_seq = await session.scalar(select(func.max(Run.seq)).where(Run.session_id == sess.id))
-    run = Run(
-        id=run_id or Run.new_id(),
-        session_id=sess.id,
-        seq=(max_seq or 0) + 1,
-        trigger=trigger,
-        prompt=prompt,
-        status="running",
-        owner_instance_id=owner_instance_id,
-    )
-    session.add(run)
-    await session.flush()
-    staged_seqs: list[int] = []
-    for message in initial_messages:
-        row = await msg_store.stage_message(session, sess.id, run.id, message)
-        staged_seqs.append(row.seq)
-    if deliver_task_ids:
-        await task_store.stage_mark_delivered(session, deliver_task_ids, run.id)
-    await session.commit()
+    async with session_write(session, sess.id, sess.user_id):
+        # 预检与待投递任务查询可能早已建立旧快照;锁后用当前读复核并取号。
+        if await has_running_run(session, sess.id, for_update=True):
+            raise SessionBusy("Session already has a running run; wait for it to finish and retry.")
+        last = await session.scalar(
+            select(Run.seq).where(Run.session_id == sess.id)
+            .order_by(Run.seq.desc()).limit(1).with_for_update()
+        )
+        run = Run(
+            id=run_id or Run.new_id(),
+            session_id=sess.id,
+            seq=(last or 0) + 1,
+            trigger=trigger,
+            prompt=prompt,
+            status="running",
+            owner_instance_id=owner_instance_id,
+        )
+        session.add(run)
+        await session.flush()
+        staged_seqs = await msg_store.stage_initial_messages(session, sess.id, run.id, initial_messages)
+        if deliver_task_ids and not await task_store.stage_mark_delivered(session, sess.id, deliver_task_ids, run.id):
+            raise SessionBusy("Task results changed; refresh the session and retry.")
     if seqs_out is not None:
         seqs_out.extend(staged_seqs)
     return run
@@ -138,37 +139,42 @@ async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | Non
     return rows
 
 
-async def has_running_run(session: AsyncSession, session_id: str) -> bool:
-    found = await session.scalar(
-        select(Run.id).where(Run.session_id == session_id, Run.status == "running").limit(1)
-    )
+async def has_running_run(session: AsyncSession, session_id: str, *, for_update: bool = False) -> bool:
+    stmt = select(Run.id).where(Run.session_id == session_id, Run.status == "running").limit(1)
+    found = await session.scalar(stmt.with_for_update() if for_update else stmt)
     return found is not None
 
 
+@retry_lock_conflicts
 async def finish_run(session: AsyncSession, run_id: str, status: str, error=None) -> bool:
     """终局更新(第一终局者胜):条件 UPDATE(CAS)仅允许 running 进终局;同事务刷 session.updated_at。
     只翻状态 —— 消息已逐条落在 messages 表,这里不再写内容。"""
-    res = await session.execute(
-        update(Run)
-        .where(Run.id == run_id, Run.status == "running")
-        .values(status=status, error=error, finished_at=func.now())
-    )
-    if res.rowcount != 1:
+    # 只读不可变的关联 ID,锁顺序与建 run 和删除一致,避免 runs → sessions 反向等待。
+    session_id = await session.scalar(select(Run.session_id).where(Run.id == run_id))
+    if session_id is None:
         await session.commit()
         return False
-    session_id = await session.scalar(select(Run.session_id).where(Run.id == run_id))
-    if session_id is not None:
-        # 复用终局时间,避免两条 UPDATE 跨秒或 Python 回绑补微秒影响同秒排序。
-        finished_at = select(Run.finished_at).where(Run.id == run_id).scalar_subquery()
-        await session.execute(
-            update(ChatSession).where(ChatSession.id == session_id).values(updated_at=finished_at)
-        )
-        # SQL 表达式会使已加载的时间列过期;只回填调用方持有的对象,避免异步懒加载。
-        for model, key, field in ((Run, run_id, "finished_at"), (ChatSession, session_id, "updated_at")):
-            cached = session.identity_map.get(session.identity_key(model, key))
-            if cached is not None:
-                await session.refresh(cached, ["created_at", field])
-    await session.commit()
+    try:
+        async with session_write(session, session_id):
+            res = await session.execute(
+                update(Run)
+                .where(Run.id == run_id, Run.status == "running")
+                .values(status=status, error=error, finished_at=func.now())
+            )
+            if res.rowcount != 1:
+                return False
+            # 复用终局时间,避免两条 UPDATE 跨秒或 Python 回绑补微秒影响同秒排序。
+            finished_at = select(Run.finished_at).where(Run.id == run_id).scalar_subquery()
+            await session.execute(
+                update(ChatSession).where(ChatSession.id == session_id).values(updated_at=finished_at)
+            )
+            # SQL 表达式会使已加载的时间列过期;只回填调用方持有的对象,避免异步懒加载。
+            for model, key, field in ((Run, run_id, "finished_at"), (ChatSession, session_id, "updated_at")):
+                cached = session.identity_map.get(session.identity_key(model, key))
+                if cached is not None:
+                    await session.refresh(cached, ["created_at", field])
+    except SessionGone:
+        return False
     return True
 
 
@@ -217,14 +223,16 @@ async def interrupt_instance_runs(
 
 
 async def delete_session(session: AsyncSession, user_id: str, session_id: str) -> bool:
-    sess = await get_owned_session(session, user_id, session_id)
-    if sess is None:
+    if await get_owned_session(session, user_id, session_id) is None:
         return False
-    await sandbox_store.delete_session_records(session, session_id)
-    await task_store.stage_delete_session_tasks(session, session_id)
-    await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
-    await session.execute(delete(Message).where(Message.session_id == session_id))
-    await session.execute(delete(Run).where(Run.session_id == session_id))
-    await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
-    await session.commit()
+    try:
+        async with session_write(session, session_id, user_id):
+            await sandbox_store.delete_session_records(session, session_id)
+            await task_store.stage_delete_session_tasks(session, session_id)
+            await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
+            await session.execute(delete(Message).where(Message.session_id == session_id))
+            await session.execute(delete(Run).where(Run.session_id == session_id))
+            await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
+    except SessionGone:
+        return False
     return True

@@ -5,11 +5,14 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from server.api.app import create_app
 from server.api.deps import get_current_user
 from server.auth.password import hash_password
 from server.db import agents as agent_store
+from server.db import sandboxes as sandbox_store
+from server.db import sessions as store
 from server.db import users as user_store
 from server.llm.openai_client import Finish, TextDelta
 from server.settings import Settings
@@ -120,6 +123,80 @@ async def test_start_run_not_found_cases(session_factory, tmp_path):
             f"/api/v1/agents/{other.id}/runs", json={"session_id": session_id, "content": "q2"}
         )
         assert mismatched.status_code == 404
+
+
+@pytest.mark.parametrize(("race", "status", "action"), [("busy", 409, "retry"), ("deleted", 404, "new session")])
+# 工作区准备完成后被别的实例抢先启动或删除,返回可恢复提示,不启动第二次模型请求
+async def test_session_changes_after_precheck(session_factory, tmp_path, monkeypatch, race, status, action):
+    llm = FakeLLM([])
+    app, user, agent = await _app(session_factory, llm, tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+    manager = app.state.run_manager
+    prepare = manager._prepare_workspace
+
+    async def race_after_prepare(*args, **kwargs):
+        result = await prepare(*args, **kwargs)
+        async with session_factory() as s:
+            if race == "busy":
+                await store.create_run(s, sess, "other", [])
+            else:
+                await store.delete_session(s, user.id, sess.id)
+        return result
+
+    monkeypatch.setattr(manager, "_prepare_workspace", race_after_prepare)
+    async with _client(app) as client:
+        resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"session_id": sess.id, "content": "late"})
+    assert resp.status_code == status
+    assert action in resp.json()["detail"].lower()
+    assert not llm.requests
+
+
+@pytest.mark.parametrize("action", ["start", "delete", "delete_recheck"])
+# 验租前的行锁或删除前的 running 复核遇到超时,应返回可重试冲突而非 500
+async def test_initial_session_lock_timeout(session_factory, tmp_path, action):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    app, user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+
+    def timeout(execution):
+        sql = str(execution.statement)
+        target = "runs" if action == "delete_recheck" else "sessions"
+        if sql.startswith(f"UPDATE {target}") or (f"FROM {target}" in sql and "FOR UPDATE" in sql):
+            raise OperationalError("lock", {}, Exception(1205, "lock wait timeout"))
+
+    event.listen(Session, "do_orm_execute", timeout)
+    try:
+        async with _client(app) as client:
+            if action == "start":
+                resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"session_id": sess.id, "content": "next"})
+            else:
+                resp = await client.delete(f"/api/v1/sessions/{sess.id}")
+    finally:
+        event.remove(Session, "do_orm_execute", timeout)
+    assert resp.status_code == 409 and "retry" in resp.json()["detail"]
+
+
+# 删除会话事务遇到锁等待超时,响应提示可重试,历史仍在
+async def test_delete_session_lock_timeout(session_factory, tmp_path, monkeypatch):
+    app, user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+
+    async def timeout(*args):
+        raise OperationalError("delete", {}, Exception(1205, "lock wait timeout"))
+
+    monkeypatch.setattr(sandbox_store, "delete_session_records", timeout)
+    async with _client(app) as client:
+        resp = await client.delete(f"/api/v1/sessions/{sess.id}")
+        assert resp.status_code == 409 and "retry" in resp.json()["detail"]
+        assert (await client.get(f"/api/v1/sessions/{sess.id}")).status_code == 200
 
 
 # 同 session 已有 running 时再发 → 409;cancel 后 run 落 cancelled 且幂等
@@ -382,8 +459,6 @@ async def test_client_disconnect_during_prepare_cancels_start_and_creates_no_ses
 async def test_client_disconnect_right_after_start_run_cleans_up_draft_and_cancels_existing(
     session_factory, tmp_path, monkeypatch,
 ):
-    from server.db import sessions as store
-
     llm = GatedLLM()
     app, user, agent = await _app(session_factory, llm, tmp_path)
     orig_start = app.state.run_manager.start_run
