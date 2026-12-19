@@ -148,6 +148,7 @@ class PreparedWorkspace:
     def system_prefix(self) -> list:
         sections = [x for x in (self.agents_md_text, render_skills_section(self.catalog)) if x]
         system = "\n\n".join(sections)
+        logger.info("assembled system prompt (%d chars):\n%s", len(system), system or "<empty>")
         return [system_message(system)] if system else []
 
 

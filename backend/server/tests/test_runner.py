@@ -1149,4 +1149,19 @@ async def test_cancel_does_not_finish_ownerless_run(session_factory, tmp_path):
     assert (await _wait_status(session_factory, rid2)).status == "completed"
 
 
+# system_prefix 拼装日志:有内容时打印完整系统提示词(含 AGENTS.md 与 skills 段),为空时打印 <empty>
+def test_system_prefix_logs_assembled_prompt(caplog):
+    import logging
+    from server.agent.run_start import PreparedWorkspace
+    from server.skills.loader import Skill, SkillCatalog
+
+    catalog = SkillCatalog([Skill(name="demo", description="Demo skill", body="body", root="/ws/.agents/skills/demo")])
+    with caplog.at_level(logging.INFO, logger="server.agent.run_start"):
+        PreparedWorkspace(workspace=None, catalog=catalog, agents_md_text="# rules").system_prefix()
+        PreparedWorkspace(workspace=None, catalog=SkillCatalog([]), agents_md_text="").system_prefix()
+
+    msgs = [r.getMessage() for r in caplog.records if "assembled system prompt" in r.getMessage()]
+    assert len(msgs) == 2
+    assert "# rules" in msgs[0] and "- demo: Demo skill" in msgs[0]
+    assert "<empty>" in msgs[1]
 
