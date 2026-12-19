@@ -20,6 +20,7 @@
 | 页面 | area | severity | 摘要 |
 |---|---|---|---|
 | [general-test-required](guardrails/general-test-required.md) | general | must | 行为改动必须附带 pytest 测试;每个测试必须有注释说明意图,方便 review |
+| [general-no-test-coupling](guardrails/general-no-test-coupling.md) | general | must | 禁止在生产业务代码中耦合测试环境或测试替身(如 SQLite)的兼容分支,测试适配留在测试层 |
 | [backend-logic-placement](guardrails/backend-logic-placement.md) | backend | should | 不设 services 目录:逻辑按包分工存放,领域规则出现时住进所属概念的包 |
 
 ## 维护规则
