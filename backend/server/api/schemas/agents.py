@@ -1,6 +1,9 @@
 """Agent CRUD schemas。"""
 
-from pydantic import BaseModel, ConfigDict, Field
+import hashlib
+import json
+
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from server.agent.agents_md import MAX_CHARS as AGENTS_MD_MAX_CHARS
 from server.api.schemas.skills import SkillBindingIn, SkillBindingOut
@@ -18,6 +21,7 @@ class AgentUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1)
     agents_md: str | None = Field(default=None, max_length=AGENTS_MD_MAX_CHARS)
+    expected_revision: str | None = None
     skills: list[SkillBindingIn] | None = None
     local_dirs: list[str] | None = None
 
@@ -37,3 +41,11 @@ class AgentOut(BaseModel):
     is_default: bool
     skills: list[SkillBindingOut] = []
     local_dirs: list[str] = []
+
+    @computed_field
+    @property
+    def revision(self) -> str:
+        """以整张编辑表单的可写内容为版本,不受 Skill 展示名称变化影响。"""
+        bindings = [(s.skill_id, s.version_id) for s in self.skills]
+        data = [self.id, self.name, self.agents_md_hash, bindings, self.local_dirs]
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()

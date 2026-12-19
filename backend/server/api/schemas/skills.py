@@ -80,3 +80,4 @@ class SkillFilesOut(BaseModel):
 class DraftFileIn(BaseModel):
     content: str
     revision: int = Field(ge=1)
+    draft_id: str | None = None

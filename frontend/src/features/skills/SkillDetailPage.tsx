@@ -4,12 +4,13 @@ Skill 详情页(设计稿 l4L0E):返回、元信息 chips、文件树 + 文本�
 编辑只改草稿:首次保存自动建草稿并物化已发布文件;发布才生成不可变新版本。
 */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Bot, CheckCircle2, ChevronDown, ChevronRight, FileText, Folder, Pencil, Upload } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import {
   createSkillDraft,
+  discardSkillDraft,
   fetchSkill,
   fetchSkillFiles,
   publishSkill,
@@ -47,11 +48,13 @@ export function SkillDetailPage({
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const discardDialog = useRef<HTMLDialogElement>(null)
 
   const reload = useCallback(async () => {
     const d = await fetchSkill(skillId)
+    const loaded = await fetchSkillFiles(skillId, d.draft ? { draft: true } : undefined)
     setDetail(d)
-    setFiles(await fetchSkillFiles(skillId, d.draft ? { draft: true } : undefined))
+    setFiles(loaded)
     setEdited({})
   }, [skillId])
 
@@ -90,32 +93,68 @@ export function SkillDetailPage({
     : '缺少 SKILL.md'
   const latest = detail?.latest_version ?? null
   const baseVersion = detail?.versions.find((v) => v.id === detail.draft?.base_version_id)
+  const stale = detail?.draft && latest && detail.draft.base_version_id !== latest.id
 
   const saveDraft = async () => {
-    if (!files || dirtyPaths.length === 0) return
+    if (!files || !detail || dirtyPaths.length === 0) return
     setBusy(true)
     setError(null)
+    let saved = 0
     try {
-      let revision = files.draft_revision ?? detail?.draft?.revision
-      if (files.source === 'version' || revision == null) {
-        revision = (await createSkillDraft(skillId)).revision
+      let draft = detail.draft
+      if (!draft) {
+        draft = await createSkillDraft(skillId)
+        if (draft.base_version_id !== files.version_id || draft.revision !== 1) {
+          throw new Error('版本或草稿已更新，请先复制本地修改，再刷新核对后重试。')
+        }
       }
+      let revision = files.draft_revision ?? draft.revision
       for (const path of dirtyPaths) {
-        revision = (await saveSkillDraftFile(skillId, path, edited[path], revision)).revision
+        const result = await saveSkillDraftFile(skillId, path, edited[path], revision, draft.id)
+        revision = result.revision
+        saved++
+        setDetail({ ...detail, draft: result, has_draft: true })
+        setFiles((prev) => prev && ({
+          ...prev, source: 'draft', draft_revision: result.revision,
+          files: prev.files.map((f) => f.path === path ? { ...f, content: edited[path] } : f),
+        }))
       }
       await reload()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存草稿失败')
+      const reason = err instanceof Error ? err.message : '保存草稿失败，请重试。'
+      setError(saved ? `已保存 ${saved}/${dirtyPaths.length} 个文件。${reason}` : reason)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const discard = async () => {
+    discardDialog.current?.close()
+    if (!detail?.draft || !files?.draft_revision) {
+      setError('草稿状态已变化，请刷新页面后重试。')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await discardSkillDraft(skillId, detail.draft.id, files.draft_revision)
+      await reload().catch(() => setError('旧草稿已放弃，最新版本加载失败，请刷新页面。'))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '放弃草稿失败，请刷新核对后重试。')
     } finally {
       setBusy(false)
     }
   }
 
   const publish = async () => {
+    if (!detail?.draft || !files?.draft_revision || dirtyPaths.length) {
+      setError('请先保存草稿，核对文件后再发布。')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
-      await publishSkill(skillId)
+      await publishSkill(skillId, detail.draft.id, files.draft_revision)
       await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : '发布失败')
@@ -169,7 +208,7 @@ export function SkillDetailPage({
             <Pencil className="size-[15px]" />
             编辑信息
           </Button>
-          <Button className="rounded-full" disabled={busy || !detail.draft} onClick={() => void publish()}>
+          <Button className="rounded-full" disabled={busy || !detail.draft || !!stale} onClick={() => void publish()}>
             <Upload className="size-[15px]" />
             发布新版本
           </Button>
@@ -184,7 +223,23 @@ export function SkillDetailPage({
         <span className="rounded-full bg-muted px-3 py-1.5">{files?.source === 'draft' ? '正在看草稿' : '正在看已发布版'}</span>
       </div>
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {stale && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border p-4 text-sm">
+          <p>已有新版，旧草稿无法发布。请先复制需要保留的修改，再放弃旧草稿，基于最新版编辑。</p>
+          <Button variant="outline" disabled={busy} onClick={() => discardDialog.current?.showModal()}>
+            放弃旧草稿
+          </Button>
+          <dialog ref={discardDialog} aria-labelledby="discard-title" className="m-auto max-w-md rounded-xl bg-card p-6 text-foreground backdrop:bg-black/40">
+            <h2 id="discard-title" className="font-medium">放弃「{detail.name}」的旧草稿？</h2>
+            <p className="my-4">草稿和未保存的修改将无法恢复。已发布版本不受影响。</p>
+            <div className="flex justify-end gap-3">
+              <Button variant="outline" onClick={() => discardDialog.current?.close()}>取消</Button>
+              <Button variant="destructive" onClick={() => void discard()}>放弃草稿</Button>
+            </div>
+          </dialog>
+        </div>
+      )}
 
       {/* 文件工作区:左文件树,右编辑器 */}
       <div className="flex gap-0 overflow-hidden rounded-xl border">
@@ -245,6 +300,7 @@ export function SkillDetailPage({
             mode === 'edit' ? (
               <textarea
                 value={content}
+                readOnly={busy}
                 onChange={(e) => selectedFile && setEdited((prev) => ({ ...prev, [selectedFile.path]: e.target.value }))}
                 spellCheck={false}
                 className="h-[430px] w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed outline-none"
@@ -275,7 +331,7 @@ export function SkillDetailPage({
               </p>
               <p className="text-[13px] text-muted-foreground">发布后生成不可变版本；已绑定 Agent 不会自动升级。</p>
             </div>
-            <Button className="shrink-0 rounded-full" disabled={busy || !detail.draft} onClick={() => void publish()}>
+            <Button className="shrink-0 rounded-full" disabled={busy || !detail.draft || !!stale} onClick={() => void publish()}>
               发布{detail.draft ? ` v${(latest?.version_no ?? 0) + 1}` : ''}
             </Button>
           </div>

@@ -12,11 +12,14 @@ import {
   createAgent,
   deleteAgent,
   deleteSession,
+  discardSkillDraft,
   fetchAgent,
   fetchLocalDirectories,
   fetchSessionDetail,
   fetchSessions,
   parseSseFrame,
+  publishSkill,
+  saveSkillDraftFile,
   startRun,
   subscribeRunEvents,
   updateAgent,
@@ -35,6 +38,26 @@ function sseResponse(body: string, headers: Record<string, string> = {}): Respon
     { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } },
   )
 }
+
+// 保存、发布、丢弃草稿和删除 Agent 必须携带页面版本,冲突时展示后端恢复提示。
+it('sends preconditions for draft and agent writes', async () => {
+  const fetchMock = vi.fn().mockImplementation(() =>
+    Promise.resolve(new Response(JSON.stringify({ detail: '请刷新后重试' }), { status: 409 })),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await expect(saveSkillDraftFile('s', 'a.txt', 'hi', 2, 'd')).rejects.toThrow('请刷新后重试')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ content: 'hi', revision: 2, draft_id: 'd' })
+    await expect(publishSkill('s', 'd', 2)).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/skills/s/publish?draft_id=d&revision=2')
+    await expect(discardSkillDraft('s', 'd', 2)).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/skills/s/draft?draft_id=d&revision=2')
+    await expect(deleteAgent('a', 'rev')).rejects.toThrow('请刷新后重试')
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/agents/a?expected_revision=rev')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 // 场景 1:完整一帧(data: JSON + \n\n)应解析出带 seq 的事件
 it('parses a complete frame into an event', () => {

@@ -27,6 +27,7 @@ export interface LocalDirectoriesResponse {
 export interface Agent {
   id: string
   name: string
+  revision?: string
   agents_md_hash: string
   agents_md?: string | null // 正文仅详情/创建/更新响应有;列表为 null
   is_default: boolean

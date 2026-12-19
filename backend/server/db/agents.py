@@ -4,16 +4,21 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import Agent, AgentLocalDir
+from server.db.models import Agent, AgentLocalDir, AgentSkill
+from server.db.writes import lock_parent
 
 # 默认 agent 用固定 id,seed 幂等 + 客户端可硬编码依赖
 DEFAULT_AGENT_ID = "00000000-0000-0000-0000-000000000001"
 
 
-async def create_agent(session: AsyncSession, name: str, agents_md_hash: str = "", agent_id: str | None = None) -> Agent:
+async def create_agent(
+    session: AsyncSession, name: str, agents_md_hash: str = "", agent_id: str | None = None, *, commit=True,
+) -> Agent:
     agent = Agent(id=agent_id or Agent.new_id(), name=name, agents_md_hash=agents_md_hash)
     session.add(agent)
-    await session.commit()
+    await session.flush()
+    if commit:
+        await session.commit()
     return agent
 
 
@@ -32,6 +37,10 @@ async def get_agent(session: AsyncSession, agent_id: str) -> Agent | None:
     return await session.get(Agent, agent_id)
 
 
+async def lock_agent(session: AsyncSession, agent_id: str) -> Agent | None:
+    return await lock_parent(session, Agent, agent_id)
+
+
 async def list_agents(session: AsyncSession) -> list[Agent]:
     result = await session.execute(select(Agent).order_by(Agent.created_at, Agent.id))
     return list(result.scalars())
@@ -39,7 +48,7 @@ async def list_agents(session: AsyncSession) -> list[Agent]:
 
 async def update_agent(session: AsyncSession, agent_id: str, **fields) -> Agent | None:
     """只改传入的字段;找不到返回 None。"""
-    agent = await get_agent(session, agent_id)
+    agent = await lock_agent(session, agent_id)
     if agent is None:
         return None
     for key, value in fields.items():
@@ -48,26 +57,31 @@ async def update_agent(session: AsyncSession, agent_id: str, **fields) -> Agent 
     return agent
 
 
-async def list_local_dirs(session: AsyncSession, agent_id: str) -> list[str]:
-    result = await session.execute(
+async def list_local_dirs(session: AsyncSession, agent_id: str, *, current=False) -> list[str]:
+    stmt = (
         select(AgentLocalDir.path)
         .where(AgentLocalDir.agent_id == agent_id)
         .order_by(AgentLocalDir.position, AgentLocalDir.id)
     )
+    result = await session.execute(stmt.with_for_update(read=True) if current else stmt)
     return list(result.scalars())
 
 
-async def replace_local_dirs(session: AsyncSession, agent_id: str, paths: list[str]) -> None:
+async def replace_local_dirs(session: AsyncSession, agent_id: str, paths: list[str], *, commit=True) -> None:
+    if await lock_agent(session, agent_id) is None:
+        raise ValueError("agent not found")
     await session.execute(delete(AgentLocalDir).where(AgentLocalDir.agent_id == agent_id))
     for idx, path in enumerate(paths):
         session.add(AgentLocalDir(id=AgentLocalDir.new_id(), agent_id=agent_id, path=path, position=idx))
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
-    agent = await get_agent(session, agent_id)
+    agent = await lock_agent(session, agent_id)
     if agent is None:
         return False
+    await session.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
     await session.execute(delete(AgentLocalDir).where(AgentLocalDir.agent_id == agent_id))
     await session.delete(agent)
     await session.commit()
