@@ -21,6 +21,7 @@
 |---|---|---|---|
 | [general-test-required](guardrails/general-test-required.md) | general | must | 行为改动必须附带 pytest 测试;每个测试必须有注释说明意图,方便 review |
 | [general-no-test-coupling](guardrails/general-no-test-coupling.md) | general | must | 禁止在生产业务代码中耦合测试环境或测试替身(如 SQLite)的兼容分支,测试适配留在测试层 |
+| [backend-multi-instance-concurrency](guardrails/backend-multi-instance-concurrency.md) | backend | must | 后端必须遵守多实例隔离、父行锁/CAS 并发写、不可变对象、DB 时钟与长连接释放约束 |
 | [backend-logic-placement](guardrails/backend-logic-placement.md) | backend | should | 不设 services 目录:逻辑按包分工存放,领域规则出现时住进所属概念的包 |
 
 ## 维护规则
