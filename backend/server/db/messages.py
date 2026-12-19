@@ -11,6 +11,14 @@ from server.db.models import Message, Run
 from server.db.session_lock import SessionBusy, session_write
 
 
+class RunInactive(SessionBusy):
+    """本轮已结束、被删除或被其他实例接管。"""
+
+    def __init__(self, status: str | None):
+        super().__init__("This run is no longer active; refresh the session to see the latest messages.")
+        self.status = status
+
+
 def _to_row(message: dict, session_id: str, run_id: str, usage_tokens: int | None = None) -> Message:
     role = message.get("role")
     content = message.get("content")
@@ -79,17 +87,23 @@ async def stage_initial_messages(
     return [row.seq for row in rows]
 
 
-async def append_message(session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None) -> Message:
+async def append_message(
+    session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None,
+    *, owner_instance_id: str | None = None,
+) -> Message:
     """逐条落库:独立事务,commit 成功才返回 —— 返回即正式历史。"""
     row = _to_row(message, session_id, run_id, usage_tokens)
     async with session_write(session, session_id):
         # 被 Reaper 回收的旧实例即使恢复,也不能把迟到的消息写进新一轮历史。
-        active = await session.scalar(
-            select(Run.id).where(Run.id == run_id, Run.session_id == session_id, Run.status == "running")
+        result = await session.execute(
+            select(Run.status, Run.owner_instance_id).where(Run.id == run_id, Run.session_id == session_id)
             .with_for_update()
         )
-        if active is None:
-            raise SessionBusy("This run is no longer active; refresh the session to see the latest messages.")
+        run = result.one_or_none()
+        if run is None or run.status != "running":
+            raise RunInactive(run.status if run else None)
+        if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
+            raise RunInactive(None)
         row.seq = await _next_seq(session, session_id)
         session.add(row)
     return row

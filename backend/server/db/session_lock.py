@@ -53,14 +53,13 @@ async def lock_session(session: AsyncSession, session_id: str) -> str | None:
 
 
 @asynccontextmanager
-async def session_write(session: AsyncSession, session_id: str, user_id: str | None = None):
-    """已有会话的独立写事务;沿用调用方已开启的事务,不提前提交。"""
+async def locked_session(session: AsyncSession, session_id: str, user_id: str | None = None):
+    """持锁到事务结束;验租时提前取锁和实际写入共用相同的冲突处理。"""
     try:
         owner = await lock_session(session, session_id)
         if owner is None or (user_id is not None and owner != user_id):
             raise SessionGone("Session no longer exists; start a new session.")
         yield
-        await session.commit()
     except OperationalError as exc:
         await session.rollback()
         code = getattr(exc.orig, "sqlite_errorcode", None)
@@ -72,3 +71,11 @@ async def session_write(session: AsyncSession, session_id: str, user_id: str | N
     except BaseException:
         await session.rollback()
         raise
+
+
+@asynccontextmanager
+async def session_write(session: AsyncSession, session_id: str, user_id: str | None = None):
+    """已有会话的独立写事务;沿用调用方已开启的事务,不提前提交。"""
+    async with locked_session(session, session_id, user_id):
+        yield
+        await session.commit()

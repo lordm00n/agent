@@ -1,8 +1,6 @@
 """sessions/runs 表存取层(store):唯一碰 SQL 的地方,session 由调用方传入。"""
 
-from datetime import datetime
-
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
@@ -158,17 +156,23 @@ async def finish_run(session: AsyncSession, run_id: str, status: str, error=None
         return False
     try:
         async with session_write(session, session_id):
-            now = datetime.now()
             res = await session.execute(
                 update(Run)
                 .where(Run.id == run_id, Run.status == "running")
-                .values(status=status, error=error, finished_at=now)
+                .values(status=status, error=error, finished_at=func.now())
             )
             if res.rowcount != 1:
                 return False
+            # 复用终局时间,避免两条 UPDATE 跨秒或 Python 回绑补微秒影响同秒排序。
+            finished_at = select(Run.finished_at).where(Run.id == run_id).scalar_subquery()
             await session.execute(
-                update(ChatSession).where(ChatSession.id == session_id).values(updated_at=now)
+                update(ChatSession).where(ChatSession.id == session_id).values(updated_at=finished_at)
             )
+            # SQL 表达式会使已加载的时间列过期;只回填调用方持有的对象,避免异步懒加载。
+            for model, key, field in ((Run, run_id, "finished_at"), (ChatSession, session_id, "updated_at")):
+                cached = session.identity_map.get(session.identity_key(model, key))
+                if cached is not None:
+                    await session.refresh(cached, ["created_at", field])
     except SessionGone:
         return False
     return True
@@ -189,7 +193,7 @@ async def interrupt_runs_by_ids(
     """Reaper 回收失联实例的 running run:条件 UPDATE 防覆写刚刚正常结束的 run。"""
     if not run_ids:
         return 0
-    now = datetime.now()
+    now = await session.scalar(select(func.now()))
     res = await session.execute(
         update(Run)
         .where(Run.id.in_(run_ids), Run.status == "running")
@@ -208,7 +212,7 @@ async def interrupt_instance_runs(
     """优雅停机兜底:仅清理当前实例名下残余 running run,绝不触碰其他健康实例。"""
     if not owner_instance_id:
         return 0
-    now = datetime.now()
+    now = await session.scalar(select(func.now()))
     res = await session.execute(
         update(Run)
         .where(Run.status == "running", Run.owner_instance_id == owner_instance_id)

@@ -18,6 +18,7 @@ from server.db import tasks as task_store
 from server.db.base import init_db
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings
+from server.tests.task_redis import TaskRedis
 
 
 @pytest.fixture
@@ -162,6 +163,7 @@ async def test_openai_client_strips_task_result_subtype_and_prefixes():
         api_key="sk-test", base_url=None, model="test", workspace_root="/tmp",
         database_url="sqlite+aiosqlite://", jwt_secret="s", redis_url="redis://localhost:6379/0",
         token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     client = OpenAIClient(settings)
     client._client.chat.completions = _FakeCompletions()
@@ -589,8 +591,9 @@ async def test_api_sessions_and_cancel_task(session_factory, tmp_path):
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
-    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings)
+    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
     async with session_factory() as s:
         agent = await agent_store.create_agent(s, name="bot")
@@ -667,8 +670,9 @@ async def test_session_events_sse_and_auth(session_factory, tmp_path):
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
-    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings)
+    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
     async with session_factory() as s:
         agent = await agent_store.create_agent(s, name="bot")
@@ -690,12 +694,7 @@ async def test_session_events_sse_and_auth(session_factory, tmp_path):
     # 订阅会话 SSE 收集 task_started -> task_finished -> wakeup_run_started 与 task_cancelled
     received: list[dict] = []
 
-    class _FakeReq:
-        pass
-
-    req = _FakeReq()
-    req.app = app
-    stream = _session_sse_stream(req, sess.id)
+    stream = _session_sse_stream(app.state.task_manager.subscribe_session(sess.id))
 
     async def _collect():
         async for chunk in stream:
@@ -731,6 +730,8 @@ async def test_session_events_sse_and_auth(session_factory, tmp_path):
     gate1.set()
     await asyncio.wait_for(collector, timeout=3.0)
     await stream.aclose()
+    # 此用例未启动 lifespan;唤醒事件不代表 run 已结束,销毁临时库前先停掉它。
+    await app.state.run_manager.shutdown()
 
     types = [e["type"] for e in received]
     assert types.count("task_started") == 2
@@ -755,8 +756,9 @@ async def test_delete_session_cancels_running_background_tasks(session_factory, 
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
-    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings)
+    app = create_app(llm=DummyLLM(), session_factory=session_factory, settings=settings, redis_client=TaskRedis())
     user = await auth_bypass(app, session_factory)
     async with session_factory() as s:
         agent = await agent_store.create_agent(s, name="bot")
@@ -802,27 +804,12 @@ async def test_app_lifespan_preserves_other_instances_and_gracefully_shuts_down(
             yield TextDelta("ok")
             yield Finish("stop")
 
-    class FakeRedis:
-        def __init__(self):
-            self.kv: dict[str, str] = {}
-
-        async def set(self, key, value, ex=None, nx=False):
-            if nx and key in self.kv:
-                return False
-            self.kv[key] = value
-            return True
-
-        async def mget(self, keys):
-            return [self.kv.get(k) for k in keys]
-
-        async def delete(self, key):
-            return 1 if self.kv.pop(key, None) is not None else 0
-
-    fake_redis = FakeRedis()
+    fake_redis = TaskRedis()
     settings = Settings(
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
     app = create_app(
         llm=DummyLLM(), session_factory=session_factory, settings=settings,

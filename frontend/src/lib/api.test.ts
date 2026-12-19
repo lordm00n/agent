@@ -137,6 +137,21 @@ it('subscribes run events with after_seq and cancels a run', async () => {
   vi.unstubAllGlobals()
 })
 
+// 读流故障是可重试的传输错误,不能作为终局传给聊天状态或覆盖最后一个真实游标
+it('keeps transport failures out of the run sequence', async () => {
+  const body =
+    'data: {"type":"text_delta","seq":2,"content":"hi"}\n\n' +
+    'event: stream_error\ndata: {"type":"stream_error","message":"请刷新重试","retryable":true}\n\n'
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse(body)))
+  const received: number[] = []
+  try {
+    await expect(subscribeRunEvents('r1', 1, (e) => received.push(e.seq))).rejects.toThrow('请刷新重试')
+    expect(received).toEqual([2])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 // 场景 8:sessions 列表/详情/删除的请求形态:列表带 agent_id 过滤、详情 GET、删除 DELETE
 it('fetches session list/detail and deletes a session', async () => {
   const fetchMock = vi.fn().mockImplementation(async (path: string, init?: RequestInit) => {

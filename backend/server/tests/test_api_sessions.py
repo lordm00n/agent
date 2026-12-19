@@ -56,6 +56,7 @@ def _settings(tmp_path) -> Settings:
         api_key="sk-test", base_url=None, model="test", workspace_root=str(tmp_path),
         database_url="sqlite+aiosqlite://", jwt_secret="test-secret",
         redis_url="redis://localhost:6379/0", token_ttl_secs=7200,
+        sandbox_local_simulation=True, local_mode_enabled=True,
     )
 
 
@@ -152,6 +153,35 @@ async def test_session_changes_after_precheck(session_factory, tmp_path, monkeyp
     assert not llm.requests
 
 
+@pytest.mark.parametrize("action", ["start", "delete", "delete_recheck"])
+# 验租前的行锁或删除前的 running 复核遇到超时,应返回可重试冲突而非 500
+async def test_initial_session_lock_timeout(session_factory, tmp_path, action):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    app, user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with session_factory() as s:
+        sess, run = await store.create_session_and_run(s, user.id, agent.id, "t", "q", [])
+        await store.finish_run(s, run.id, "completed")
+
+    def timeout(execution):
+        sql = str(execution.statement)
+        target = "runs" if action == "delete_recheck" else "sessions"
+        if sql.startswith(f"UPDATE {target}") or (f"FROM {target}" in sql and "FOR UPDATE" in sql):
+            raise OperationalError("lock", {}, Exception(1205, "lock wait timeout"))
+
+    event.listen(Session, "do_orm_execute", timeout)
+    try:
+        async with _client(app) as client:
+            if action == "start":
+                resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"session_id": sess.id, "content": "next"})
+            else:
+                resp = await client.delete(f"/api/v1/sessions/{sess.id}")
+    finally:
+        event.remove(Session, "do_orm_execute", timeout)
+    assert resp.status_code == 409 and "retry" in resp.json()["detail"]
+
+
 # 删除会话事务遇到锁等待超时,响应提示可重试,历史仍在
 async def test_delete_session_lock_timeout(session_factory, tmp_path, monkeypatch):
     app, user, agent = await _app(session_factory, FakeLLM([]), tmp_path)
@@ -240,15 +270,16 @@ async def test_failed_run_detail_includes_persisted_messages(session_factory, tm
     assert run["messages"] == [{"role": "user", "content": "q"}]
 
 
-# 已终局 run 重订阅:只收到一个合成终局事件;after_seq 为负 → 422;cancel 已完成 run 幂等返回 completed
-async def test_events_synthetic_terminal(session_factory, tmp_path):
+# 已终局 run 在 TTL 内仍按原 seq 重放;after_seq 为负 → 422;cancel 已完成 run 幂等返回 completed
+async def test_events_replay_terminal(session_factory, tmp_path):
     app, _user, agent = await _app(session_factory, FakeLLM([[TextDelta("hi"), Finish(reason="stop")]]), tmp_path)
     async with _client(app) as client:
         resp = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "q"})
         run_id = resp.headers["x-run-id"]
         replay = await client.get(f"/api/v1/runs/{run_id}/events", params={"after_seq": 0})
         events = _parse_sse(replay.text)
-        assert events == [{"type": "done", "seq": 1, "status": "completed"}]
+        assert events == _parse_sse(resp.text)
+        assert (await client.get(f"/api/v1/runs/{run_id}/events?after_seq=2")).text == ""
         assert (await client.get(f"/api/v1/runs/{run_id}/events", params={"after_seq": -1})).status_code == 422
         done_cancel = await client.post(f"/api/v1/runs/{run_id}/cancel")
         assert done_cancel.json()["status"] == "completed"

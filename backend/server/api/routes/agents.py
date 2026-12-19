@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.agent.agents_md import delete_agents_md_object, fetch_agents_md, publish_agents_md
-from server.api.deps import get_current_user, get_session
+from server.api.deps import get_current_user, get_session, require_local_mode
 from server.api.schemas.agents import AgentCreate, AgentOut, AgentUpdate
 from server.api.schemas.skills import SkillBindingOut
 from server.db import agents as store
@@ -58,6 +58,8 @@ async def create_agent(req: AgentCreate, request: Request, session: AsyncSession
             await skill_store.validate_bindings(session, [s.model_dump() for s in req.skills])
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
+    if req.local_dirs:
+        await require_local_mode(request)
     try:
         local_dirs = validate_local_dirs(req.local_dirs)
     except ValueError as e:
@@ -112,6 +114,11 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
     local_dirs = None
+    if raw_local_dirs and not request.app.state.settings.local_mode_enabled:
+        # 编辑页会原样提交已有目录;允许改其他字段,但不探测宿主机。
+        if raw_local_dirs != await store.list_local_dirs(session, agent_id):
+            await require_local_mode(request)
+        raw_local_dirs = None
     if raw_local_dirs is not None:
         try:
             local_dirs = validate_local_dirs(raw_local_dirs)

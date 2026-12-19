@@ -104,6 +104,7 @@ class CompactionLLM(FakeLLM):
 def _isolate_home(monkeypatch, tmp_path):
     """HOME 指向空目录:隔离 user root ~/.agents/skills,不受本机真实 skill 干扰。"""
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
 
 
 async def _setup(session_factory, llm, tmp_path, registry=None, compaction_profile=None, hooks=None, sandbox_manager=None):
@@ -331,8 +332,8 @@ async def test_cancel_running_run(session_factory, tmp_path):
     await agen.aclose()
 
 
-# 终局持久化重试耗尽时,订阅者收到可行动的错误而非空流或虚假的完成事件
-async def test_finish_lock_exhaustion_notifies_subscribers(session_factory, tmp_path, monkeypatch, caplog):
+# 事务内三次锁冲突耗尽后,属主保留收尾任务,恢复时只广播一次真实终局
+async def test_finish_lock_exhaustion_retries_until_confirmed(session_factory, tmp_path, monkeypatch, caplog):
     from sqlalchemy.exc import OperationalError
 
     from server.db import session_lock
@@ -348,19 +349,18 @@ async def test_finish_lock_exhaustion_notifies_subscribers(session_factory, tmp_
     async def block_finish(*args):
         nonlocal calls
         calls += 1
-        if calls == 1:  # 正常写入定稿消息,只有终局更新持续受阻
-            return await lock(*args)
-        raise OperationalError("lock", {}, Exception(1205, "timeout"))
+        if 2 <= calls <= 4:  # 首次是正常写入定稿消息,随后一轮终局事务持续受阻
+            raise OperationalError("lock", {}, Exception(1205, "timeout"))
+        return await lock(*args)
 
     monkeypatch.setattr(session_lock, "lock_session", block_finish)
     llm.gate.set()
-    events = await _collect(stream)
-    assert calls == 4
-    assert type(events[-1][1]).__name__ == "ErrorEvent"
-    assert "refresh" in events[-1][1].message.lower()
+    events = await asyncio.wait_for(_collect(stream), 3)
+    assert calls == 5
+    assert [type(event).__name__ for _, event in events] == ["TextDeltaEvent", "DoneEvent"]
     assert rid in caplog.text
     async with session_factory() as s:
-        assert (await store.get_run(s, rid)).status == "interrupted"
+        assert (await store.get_run(s, rid)).status == "completed"
 
 
 # 同 session 已有 running 时再发 → RunConflict;跨 session 不受影响
@@ -417,7 +417,7 @@ async def test_failed_run_persisted_messages_in_context(session_factory, tmp_pat
 
 # 消息落库失败 → run 立即 failed 且指明 persistence;此前已落库的 user 保留,其后不再产生消息
 async def test_persistence_failure_fails_run(session_factory, tmp_path, monkeypatch):
-    async def failing_append(session, session_id, run_id, message, usage_tokens=None):
+    async def failing_append(session, session_id, run_id, message, usage_tokens=None, *, owner_instance_id=None):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(msg_store, "append_message", failing_append)
@@ -1121,8 +1121,8 @@ async def test_start_run_registration_failure_marks_committed_run_failed(session
     assert (await _wait_status(session_factory, rid3)).status == "completed"
 
 
-# 场景:DB 存在不在内存 _runs 中的僵尸 running 行时,cancel() 兜底翻为 cancelled 解锁会话
-async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory, tmp_path):
+# 没有句柄和属主不能判定为僵尸:取消提示重试,仅由 reaper 认定失联并解锁会话
+async def test_cancel_does_not_finish_ownerless_run(session_factory, tmp_path):
     llm = FakeLLM([[TextDelta("after"), Finish(reason="stop")]])
     user, agent, manager = await _setup(session_factory, llm, tmp_path)
     async with session_factory() as s:
@@ -1136,12 +1136,12 @@ async def test_cancel_recovers_zombie_running_run_not_in_memory(session_factory,
     with pytest.raises(RunConflict):
         await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")
 
-    status = await manager.cancel(user.id, zombie.id)
-    assert status == "cancelled"
+    with pytest.raises(RunSetupFailed, match="重试"):
+        await manager.cancel(user.id, zombie.id)
     async with session_factory() as s:
         row = await store.get_run(s, zombie.id)
-        assert row is not None and row.status == "cancelled"
-        assert await store.has_running_run(s, sess.id) is False
+        assert row is not None and row.status == "running"
+        assert await store.interrupt_runs_by_ids(s, [zombie.id]) == 1
 
     # 解锁后同一会话可正常发起新 run
     _, rid2 = await manager.start_run(user_id=user.id, agent_id=agent.id, session_id=sess.id, content="next")

@@ -1,6 +1,7 @@
 """共享 fixtures:内存库 session factory + 假环境变量(DATABASE_URL 的值不会被真正使用)。"""
 
 import pytest
+from fakeredis import FakeAsyncRedis
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from server.db.base import init_db
@@ -11,6 +12,7 @@ from server.db.base import init_db
 # 同时禁用 dotenv 并清掉沙箱/对象存储变量:开发机 backend/.env 里填了真实
 # OPEN_SANDBOX_*/S3_* 时,不得泄漏进测试(否则 run 会去连真实沙箱或对象存储)。
 _SANDBOX_STORAGE_KEYS = (
+    "ENABLE_LOCAL_MODE", "SANDBOX_HANDLE_CACHE_SIZE", "SANDBOX_HANDLE_IDLE_SECONDS",
     "OPEN_SANDBOX_DOMAIN", "OPEN_SANDBOX_API_KEY", "SANDBOX_IMAGE", "SANDBOX_HOST_ROOT",
     "SANDBOX_WORKSPACE_ROOT", "SANDBOX_IDLE_TIMEOUT_SECONDS",
     "S3_ENDPOINT_URL", "S3_REGION", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET", "S3_PREFIX",
@@ -23,8 +25,12 @@ def _fake_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    # 默认每个 app 独立,不访问开发机 Redis;多实例用例显式注入同一后端。
+    monkeypatch.setattr("server.api.app.redis_from_url", lambda *a, **kw: FakeAsyncRedis())
     for key in _SANDBOX_STORAGE_KEYS:
         monkeypatch.delenv(key, raising=False)
+    # 普通测试显式选择模拟沙箱;验证真实 SDK 和默认值的用例单独覆盖。
+    monkeypatch.setenv("SANDBOX_LOCAL_SIMULATION", "true")
     monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
 
 

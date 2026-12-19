@@ -42,6 +42,7 @@ def test_load_settings_reads_env_vars(monkeypatch):
         jwt_secret="jwt-test",
         redis_url="redis://localhost:6379/0",
         token_ttl_secs=7200,
+        sandbox_local_simulation=True,
     )
 
 
