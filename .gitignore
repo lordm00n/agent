@@ -3,4 +3,5 @@
 .env
 .env.*
 !.env.example
+backend/model_profiles.toml
 .DS_Store
