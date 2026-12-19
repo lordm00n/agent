@@ -3,12 +3,13 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from redis.asyncio import from_url as redis_from_url
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
-from server.agent.tasks import BackgroundTaskManager
+from server.agent.tasks import BackgroundTaskManager, TaskUnavailable
 from server.api.routes import agents, auth, local, sessions, skills, tasks
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
@@ -87,7 +88,13 @@ def create_app(
     app.state.task_manager = BackgroundTaskManager(
         session_factory=session_factory,
         instance_id=resolved_instance_id,
+        redis_client=shared_redis,
     )
+
+    @app.exception_handler(TaskUnavailable)
+    async def task_unavailable(request, exc):
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
+
     # RunManager 管活着的 run:每 run 现建绑沙箱的 registry(注入 registry 时固定用它);第一版不注册任何 hook handler
     app.state.run_manager = RunManager(
         session_factory=session_factory,

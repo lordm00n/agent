@@ -56,6 +56,16 @@ async def list_session_tasks(session: AsyncSession, session_id: str) -> list[Bac
     return list(result.scalars())
 
 
+async def list_session_tasks_to_stop(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    """心跳失联时 Reaper 能标记 interrupted,却不能确认工具协程已经退出。"""
+    rows = await session.scalars(
+        select(BackgroundTask).where(
+            BackgroundTask.session_id == session_id, BackgroundTask.status.in_(("running", "interrupted"))
+        )
+    )
+    return list(rows)
+
+
 async def count_running_by_session(session: AsyncSession, session_ids: list[str]) -> dict[str, int]:
     if not session_ids:
         return {}

@@ -407,8 +407,20 @@ export function useSessionManager(tabActive: boolean) {
     setConversations(rest)
     if (!target.isDraft) {
       void deleteSession(id)
+        .catch((err) => {
+          // 取消可能只完成了一部分。先恢复列表项,即使仍离线也能看到原因并重试。
+          const deleteError =
+            err instanceof Error && !(err instanceof TypeError)
+              ? `删除失败：${err.message}`
+              : '未确认对话已删除，请检查网络后重试'
+          setConversations((prev) =>
+            prev.some((c) => c.id === id)
+              ? prev.map((c) => (c.id === id ? { ...c, deleteError } : c))
+              : [...prev, { ...target, loaded: false, deleteError }],
+          )
+        })
         .then(() => refreshList())
-        .catch(() => refreshList())
+        .catch(() => setLoadError('对话列表刷新失败，请检查网络后重试'))
     }
     if (activeId !== id) return
     if (rest.length > 0) {
