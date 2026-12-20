@@ -5,13 +5,20 @@
 */
 
 import { useEffect, useState } from 'react'
-import { ArrowLeft, Box, Folder, Laptop, Plus, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Bot, Box, Folder, Laptop, Plus, Sparkles, X } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
-import { createAgent, deleteAgent, fetchSkill, fetchSkills, updateAgent } from '@/lib/api'
-import { addLocalDir, removeLocalDir, validateAgentForm } from '@/lib/agents-state'
+import { createAgent, deleteAgent, fetchAgents, fetchSkill, fetchSkills, updateAgent } from '@/lib/api'
+import {
+  addLocalDir,
+  addOrchestrationTarget,
+  removeLocalDir,
+  removeOrchestrationTarget,
+  selectableOrchestrationAgents,
+  validateAgentForm,
+} from '@/lib/agents-state'
 import { dirBasename } from '@/lib/chat-state'
 import { addBinding, removeBinding, setBindingVersion, unboundSkills } from '@/lib/skills-state'
 import type { Agent, SkillBindingInput, SkillDetail, SkillSummary } from '@/lib/types'
@@ -30,14 +37,40 @@ export function AgentFormPage({
   const [bindings, setBindings] = useState<SkillBindingInput[]>(
     () => (agent?.skills ?? []).map((s) => ({ skill_id: s.skill_id, version_id: s.version_id })),
   )
+  const [orchestrationTargets, setOrchestrationTargets] = useState<string[]>(
+    () => (agent?.orchestration_targets ?? []).map((t) => t.agent_id),
+  )
+  const [allAgents, setAllAgents] = useState<Agent[]>([])
+  const [agentsLoadError, setAgentsLoadError] = useState<string | null>(null)
   const [localDirs, setLocalDirs] = useState<string[]>(() => agent?.local_dirs ?? [])
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [library, setLibrary] = useState<SkillSummary[]>([])
   const [details, setDetails] = useState<Record<string, SkillDetail>>({})
 
-  // 拉 Skill 库与已绑 skill 的版本历史(版本选择器的数据源);失败不挡表单,保存时后端再校验
+  const loadAllAgents = () => {
+    setAgentsLoadError(null)
+    fetchAgents()
+      .then((list) => setAllAgents(list))
+      .catch((err) =>
+        setAgentsLoadError(err instanceof Error ? err.message : '加载站内 Agent 列表失败'),
+      )
+  }
+
+  // 拉 Skill 库、站内 Agent 列表与已绑 skill 的版本历史;加载失败给出就地重试提示,不静默空列表
   useEffect(() => {
     let cancelled = false
+    fetchAgents()
+      .then((list) => {
+        if (!cancelled) {
+          setAllAgents(list)
+          setAgentsLoadError(null)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAgentsLoadError(err instanceof Error ? err.message : '加载站内 Agent 列表失败')
+        }
+      })
     fetchSkills()
       .then(async (list) => {
         if (cancelled) return
@@ -84,8 +117,9 @@ export function AgentFormPage({
           expected_revision: agent.revision,
           skills: bindings,
           local_dirs: localDirs,
+          orchestration_targets: orchestrationTargets,
         })
-      else await createAgent(name.trim(), agentsMd, bindings, localDirs)
+      else await createAgent(name.trim(), agentsMd, bindings, localDirs, orchestrationTargets)
       onBack(true)
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '保存失败')
@@ -162,7 +196,7 @@ export function AgentFormPage({
             <div>
               <h2 className="text-sm font-semibold text-foreground">Sandbox 配置</h2>
               <p className="text-xs text-muted-foreground">
-                在隔离沙箱（/workspace）中运行的提示词与受管 Skills
+                专供 Sandbox 隔离沙箱运行时注入（含 AGENTS.md、受管 Skills 与 A2A 编排）
               </p>
             </div>
           </div>
@@ -266,6 +300,108 @@ export function AgentFormPage({
               </div>
             </div>
             <span className="text-xs text-neutral-400">绑定具体版本；保存后，下一次运行会同步到该 Agent 的会话沙箱。</span>
+          </div>
+
+          {/* Agent Orchestrator(设计稿 w7SfV / gW1kj):仅 Sandbox 生效,自动排除自身 */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium">Agent Orchestrator</span>
+                <span className="rounded-full bg-foreground px-2 py-0.5 text-[10px] font-semibold text-card">
+                  A2A
+                </span>
+              </div>
+              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-neutral-600">
+                已选 {orchestrationTargets.length} 个
+              </span>
+            </div>
+            <div className="rounded-xl border">
+              {orchestrationTargets.length === 0 && (
+                <p className="px-4 py-3 text-[13px] text-muted-foreground">
+                  尚未添加可编排 Agent，添加后可在 Sandbox 模式下经 A2A 协议调用目标 Agent
+                </p>
+              )}
+              {orchestrationTargets.map((targetId) => {
+                const live = allAgents.find((a) => a.id === targetId)
+                const snap = agent?.orchestration_targets?.find((t) => t.agent_id === targetId)
+                const targetName = live?.name ?? snap?.name ?? targetId
+                const skillCount = live?.skills?.length ?? 0
+                return (
+                  <div key={targetId} className="flex items-center gap-3 border-b px-4 py-3 last:border-0">
+                    <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-foreground text-card">
+                      <Bot className="size-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">{targetName}</span>
+                      <span className="block truncate text-[13px] text-muted-foreground">
+                        {skillCount > 0 ? `站内 Agent · ${skillCount} 个 Skills` : '站内 Agent'}
+                      </span>
+                    </span>
+                    <span className="shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] text-neutral-600">
+                      A2A · 站内
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`移除编排目标 ${targetName}`}
+                      onClick={() =>
+                        setOrchestrationTargets((prev) => removeOrchestrationTarget(prev, targetId))
+                      }
+                      className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+                )
+              })}
+              <div className="flex items-center gap-2 px-4 py-3">
+                {agentsLoadError ? (
+                  <div role="alert" className="flex flex-1 items-center justify-between gap-2 text-xs text-destructive">
+                    <span>{agentsLoadError}</span>
+                    <button
+                      type="button"
+                      onClick={loadAllAgents}
+                      className="shrink-0 rounded-full border border-border bg-card px-2.5 py-1 font-medium text-foreground hover:border-foreground"
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : (() => {
+                  const candidates = selectableOrchestrationAgents(allAgents, agent?.id, orchestrationTargets)
+                  return (
+                    <>
+                      <select
+                        aria-label="添加可编排 Agent"
+                        value=""
+                        disabled={candidates.length === 0}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            setOrchestrationTargets((prev) =>
+                              addOrchestrationTarget(prev, e.target.value, agent?.id),
+                            )
+                          }
+                        }}
+                        className="h-9 flex-1 rounded-full border bg-card px-3 text-[13px] outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <option value="">
+                          {candidates.length === 0
+                            ? '暂无其他可添加的站内 Agent…'
+                            : '从站内已创建 Agent 添加可编排目标…'}
+                        </option>
+                        {candidates.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="shrink-0 text-xs text-neutral-400">选择 Agent</span>
+                    </>
+                  )
+                })()}
+              </div>
+            </div>
+            <span className="text-xs text-neutral-400">
+              仅 Sandbox 模式提供 a2a_call_agent 工具；自动排除当前 Agent，运行时经标准 A2A 协议（SSE）编排目标。
+            </span>
           </div>
         </section>
 

@@ -602,3 +602,184 @@ it('hides empty Sandbox and configured local directory groups when hideEmptyGrou
   expect(groups.map((g) => g.key)).toEqual(['local:/work/agent'])
   expect(groups[0].conversations).toEqual([cLoc])
 })
+
+// 场景 25:tool_meta 事件实时回填 A2A 首帧 context_id;task_updated 增量刷新后台任务 meta 并透传到工具卡片
+it('merges tool_meta and task_updated metadata onto a2a_call_agent tool entries', () => {
+  let c = conv()
+  c = applyEvent(c, {
+    type: 'tool_start',
+    seq: 1,
+    id: 'call_a2a',
+    name: 'a2a_call_agent',
+    args: { target_agent_id: 'a2', task: '审查 loop.py' },
+  })
+  c = applyEvent(c, {
+    type: 'tool_meta',
+    seq: 2,
+    id: 'call_a2a',
+    meta: {
+      target_agent_id: 'a2',
+      target_agent_name: '代码审查专家',
+      context_id: 'child-s1',
+      task_id: 'child-r1',
+    },
+  })
+  expect(c.entries[0]).toMatchObject({
+    kind: 'tool',
+    id: 'call_a2a',
+    status: 'running',
+    meta: {
+      target_agent_id: 'a2',
+      target_agent_name: '代码审查专家',
+      context_id: 'child-s1',
+      task_id: 'child-r1',
+    },
+  })
+
+  // 会话级 task_updated 也能增量更新后台任务 meta 与卡片 meta
+  const task: BackgroundTask = {
+    id: 'bg-a2a',
+    session_id: c.id,
+    origin_run_id: 'r1',
+    tool_call_id: 'call_a2a',
+    tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a2', task: '审查 loop.py' },
+    meta: null,
+    status: 'running',
+    result: null,
+    error: null,
+    wakeup_run_id: null,
+    notice_delivered: false,
+    created_at: '2026-12-20T10:00:00Z',
+    finished_at: null,
+  }
+  c = applySessionEvent(c, { type: 'task_started', task })
+  c = applySessionEvent(c, {
+    type: 'task_updated',
+    task: {
+      ...task,
+      meta: {
+        target_agent_id: 'a2',
+        target_agent_name: '代码审查专家',
+        context_id: 'child-s2',
+        task_id: 'child-r2',
+      },
+    },
+  })
+  expect(c.backgroundTasks[0].meta?.context_id).toBe('child-s2')
+  expect(c.entries[0]).toMatchObject({
+    kind: 'tool',
+    background: true,
+    meta: { context_id: 'child-s2', task_id: 'child-r2' },
+  })
+})
+
+// 场景 26:entriesFromRuns 还原 A2A 工具卡片的 meta(后台任务 meta + 前景成功/失败结果内置 meta)
+it('restores A2A tool metadata from background_tasks and foreground tool results', () => {
+  const runs: RunRecord[] = [
+    {
+      id: 'r1',
+      session_id: 's1',
+      seq: 1,
+      trigger: 'user',
+      prompt: '并行编排',
+      status: 'completed',
+      error: null,
+      created_at: '',
+      finished_at: '',
+      messages: [
+        { role: 'user', content: '并行编排' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'c_ok', type: 'function', function: { name: 'a2a_call_agent', arguments: '{"target_agent_id":"a2","task":"起草文档"}' } },
+            { id: 'c_err', type: 'function', function: { name: 'a2a_call_agent', arguments: '{"target_agent_id":"a3","task":"SQL审计"}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'c_ok',
+          content: JSON.stringify({
+            result: {
+              status: 'completed',
+              target_agent_id: 'a2',
+              target_agent_name: '文档撰写助手',
+              context_id: 'child-doc',
+              task_id: 'run-doc',
+              summary: '已完成 · 输出 4 节摘要',
+              output: '正文',
+            },
+          }),
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'c_err',
+          content: JSON.stringify({
+            error: 'sandbox timeout (503)',
+            meta: {
+              target_agent_id: 'a3',
+              target_agent_name: 'SQL 审计助手',
+              context_id: 'child-sql',
+              task_id: 'run-sql',
+            },
+          }),
+        },
+      ],
+    },
+  ]
+  const entries = entriesFromRuns(runs)
+  expect(entries[1]).toMatchObject({
+    kind: 'tool',
+    id: 'c_ok',
+    status: 'success',
+    meta: { target_agent_name: '文档撰写助手', context_id: 'child-doc' },
+  })
+  expect(entries[2]).toMatchObject({
+    kind: 'tool',
+    id: 'c_err',
+    status: 'error',
+    meta: { target_agent_name: 'SQL 审计助手', context_id: 'child-sql' },
+  })
+})
+
+// 场景 27:纯空白 text_delta 与历史纯空白 assistant.content 不生成空白回复行(防止工具卡片间出现空头像行)
+it('ignores whitespace-only assistant text in both streaming and history rebuild', () => {
+  let c = conv()
+  c = applyEvent(c, { type: 'text_delta', seq: 1, content: '\n\n  ' })
+  c = applyEvent(c, { type: 'tool_start', seq: 2, id: 't1', name: 'bash', args: { command: 'ls' } })
+  c = applyEvent(c, { type: 'tool_end', seq: 3, id: 't1', result: '{"result":"ok"}' })
+  c = applyEvent(c, { type: 'text_delta', seq: 4, content: '你好' })
+  c = applyEvent(c, { type: 'text_delta', seq: 5, content: ' ' })
+  c = applyEvent(c, { type: 'text_delta', seq: 6, content: '世界' })
+  expect(c.entries.map((e) => e.kind)).toEqual(['tool', 'assistant'])
+  expect(c.entries[1]).toMatchObject({ kind: 'assistant', content: '你好 世界' })
+
+  const runs: RunRecord[] = [
+    {
+      id: 'r1',
+      session_id: 's1',
+      seq: 1,
+      trigger: 'a2a',
+      prompt: '查一下',
+      status: 'completed',
+      error: null,
+      created_at: '',
+      finished_at: '',
+      messages: [
+        { role: 'user', content: '查一下' },
+        {
+          role: 'assistant',
+          content: '\n\n',
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'bash', arguments: '{"command":"ls"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: '{"result":"ok"}' },
+        { role: 'assistant', content: '   ' },
+        { role: 'assistant', content: '真正结论' },
+      ],
+    },
+  ]
+  const rebuilt = entriesFromRuns(runs)
+  expect(rebuilt.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant'])
+  expect(rebuilt[2]).toMatchObject({ kind: 'assistant', content: '真正结论' })
+})

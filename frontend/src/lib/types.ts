@@ -24,6 +24,11 @@ export interface LocalDirectoriesResponse {
   directories: LocalDirectoryEntry[]
 }
 
+export interface OrchestrationTarget {
+  agent_id: string
+  name: string
+}
+
 export interface Agent {
   id: string
   name: string
@@ -33,6 +38,7 @@ export interface Agent {
   is_default: boolean
   skills?: SkillBinding[]
   local_dirs?: string[]
+  orchestration_targets?: OrchestrationTarget[]
 }
 
 /** Agent 绑定的 Skill 版本(AgentOut.skills)。 */
@@ -113,6 +119,14 @@ export type ToolStatus = 'running' | 'success' | 'error' | 'cancelled' | 'interr
 
 export type BackgroundTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
 
+export interface ToolMeta {
+  target_agent_id?: string
+  target_agent_name?: string
+  context_id?: string
+  task_id?: string
+  [key: string]: unknown
+}
+
 export interface BackgroundTask {
   id: string
   session_id: string
@@ -120,6 +134,7 @@ export interface BackgroundTask {
   tool_call_id: string
   tool_name: string
   args: Record<string, unknown>
+  meta?: ToolMeta | null
   status: BackgroundTaskStatus
   result: string | null
   error: string | null
@@ -151,12 +166,14 @@ export type Entry =
       status: ToolStatus
       background?: boolean
       taskId?: string
+      meta?: ToolMeta | null
     }
   | { kind: 'task_result'; id: string; tasks: TaskResultItem[]; wakeup: boolean }
   | { kind: 'notice'; id: string; tone: 'error' | 'stopped'; content: string }
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
-export type RunTrigger = 'user' | 'task_wakeup'
+export type RunTrigger = 'user' | 'task_wakeup' | 'a2a'
+export type SessionTrigger = 'user' | 'a2a'
 
 /** GET /sessions 的列表摘要;latest_run_status/active_run_id/running_task_count 驱动状态与后台徽标。 */
 export interface SessionSummary {
@@ -165,6 +182,12 @@ export interface SessionSummary {
   title: string
   mode?: SessionMode
   workspace_dir?: string | null
+  trigger?: SessionTrigger
+  parent_session_id?: string | null
+  parent_agent_id?: string | null
+  parent_agent_name?: string | null
+  parent_session_title?: string | null
+  parent_session_exists?: boolean | null
   created_at: string
   updated_at: string
   latest_run_status: RunStatus | null
@@ -204,6 +227,12 @@ export interface SessionDetail {
   title: string
   mode?: SessionMode
   workspace_dir?: string | null
+  trigger?: SessionTrigger
+  parent_session_id?: string | null
+  parent_agent_id?: string | null
+  parent_agent_name?: string | null
+  parent_session_title?: string | null
+  parent_session_exists?: boolean | null
   created_at: string
   updated_at: string
   runs: RunRecord[]
@@ -223,6 +252,12 @@ export interface Conversation {
   title: string | null
   mode: SessionMode
   workspaceDir: string | null
+  trigger?: SessionTrigger
+  parentSessionId?: string | null
+  parentAgentId?: string | null
+  parentAgentName?: string | null
+  parentSessionTitle?: string | null
+  parentSessionExists?: boolean | null
   createdAt: number
   updatedAt: number
   entries: Entry[]
@@ -241,6 +276,7 @@ export interface Conversation {
 
 export type SessionSseEvent =
   | { type: 'task_started'; task: BackgroundTask }
+  | { type: 'task_updated'; task: BackgroundTask }
   | { type: 'task_finished'; task: BackgroundTask }
   | { type: 'task_cancelled'; task: BackgroundTask }
   | { type: 'wakeup_run_started'; session_id: string; run_id: string }
@@ -249,6 +285,7 @@ export type SseEvent =
   | { type: 'text_delta'; seq: number; content: string }
   | { type: 'tool_start'; seq: number; id: string; name: string; args: Record<string, unknown> }
   | { type: 'tool_end'; seq: number; id: string; result: string }
+  | { type: 'tool_meta'; seq: number; id: string; meta: ToolMeta }
   | { type: 'compaction_start'; seq: number }
   | { type: 'compaction_end'; seq: number }
   | { type: 'done'; seq: number; status: 'completed' }

@@ -40,6 +40,7 @@ export function useSessionManager(tabActive: boolean) {
   const [activeId, setActiveId] = useState<string | null>(null)
   const [agentFilter, setAgentFilter] = useState('all')
   const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({})
+  const [navigationError, setNavigationError] = useState<string | null>(null)
   // 订阅表与 run 登记不进渲染状态:runId → 本地订阅 controller;sessionId → 当前 runId;
   // startControllers 仅存尚未拿到 X-Run-Id 的发起中请求,支持准备阶段点停止立即中止
   const subs = useRef(new Map<string, AbortController>())
@@ -66,6 +67,12 @@ export function useSessionManager(tabActive: boolean) {
             title: s.title,
             mode: s.mode ?? 'sandbox',
             workspaceDir: s.workspace_dir ?? null,
+            trigger: s.trigger ?? 'user',
+            parentSessionId: s.parent_session_id ?? null,
+            parentAgentId: s.parent_agent_id ?? null,
+            parentAgentName: s.parent_agent_name ?? null,
+            parentSessionTitle: s.parent_session_title ?? null,
+            parentSessionExists: s.parent_session_exists ?? null,
             createdAt: Date.parse(s.created_at),
             updatedAt: Date.parse(s.updated_at),
             entries: [],
@@ -87,6 +94,12 @@ export function useSessionManager(tabActive: boolean) {
           title: s.title,
           mode: s.mode ?? old.mode,
           workspaceDir: s.workspace_dir !== undefined ? s.workspace_dir : old.workspaceDir,
+          trigger: s.trigger ?? old.trigger,
+          parentSessionId: s.parent_session_id !== undefined ? s.parent_session_id : old.parentSessionId,
+          parentAgentId: s.parent_agent_id !== undefined ? s.parent_agent_id : old.parentAgentId,
+          parentAgentName: s.parent_agent_name !== undefined ? s.parent_agent_name : old.parentAgentName,
+          parentSessionTitle: s.parent_session_title !== undefined ? s.parent_session_title : old.parentSessionTitle,
+          parentSessionExists: s.parent_session_exists !== undefined ? s.parent_session_exists : old.parentSessionExists,
           updatedAt: Date.parse(s.updated_at),
           runStatus: s.latest_run_status,
           activeRunId: s.active_run_id,
@@ -123,6 +136,12 @@ export function useSessionManager(tabActive: boolean) {
         title: detail.title,
         mode: detail.mode ?? c.mode,
         workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
+        trigger: detail.trigger ?? c.trigger,
+        parentSessionId: detail.parent_session_id !== undefined ? detail.parent_session_id : c.parentSessionId,
+        parentAgentId: detail.parent_agent_id !== undefined ? detail.parent_agent_id : c.parentAgentId,
+        parentAgentName: detail.parent_agent_name !== undefined ? detail.parent_agent_name : c.parentAgentName,
+        parentSessionTitle: detail.parent_session_title !== undefined ? detail.parent_session_title : c.parentSessionTitle,
+        parentSessionExists: detail.parent_session_exists !== undefined ? detail.parent_session_exists : c.parentSessionExists,
         entries: entriesFromRuns(detail.runs, bgTasks),
         backgroundTasks: bgTasks,
         runningTaskCount: bgTasks.filter((t) => t.status === 'running').length,
@@ -156,6 +175,9 @@ export function useSessionManager(tabActive: boolean) {
             0,
             (event) => {
               update(sessionId, (c) => applyEvent(c, event))
+              if (event.type === 'tool_meta') {
+                void refreshList()
+              }
               if (isTerminal(event)) {
                 runBySession.current.delete(sessionId)
                 void refreshList()
@@ -175,7 +197,7 @@ export function useSessionManager(tabActive: boolean) {
     [loadDetail, refreshList, update],
   )
 
-  /** 打开 session:先按 DB 重建 entries,最新 run 在跑则挂重放订阅续看。 */
+  /** 打开 session:先按 DB 重建 entries,最新 run 在跑则挂重放订阅续看;返回 latest(undefined 表示加载失败/已删)。 */
   const openSession = useCallback(
     async (sessionId: string) => {
       const latest = await loadDetail(sessionId)
@@ -183,6 +205,7 @@ export function useSessionManager(tabActive: boolean) {
         runBySession.current.set(sessionId, latest.id)
         subscribe(sessionId, latest.id)
       }
+      return latest
     },
     [loadDetail, subscribe],
   )
@@ -226,10 +249,55 @@ export function useSessionManager(tabActive: boolean) {
   )
 
   const selectSession = (id: string) => {
+    setNavigationError(null)
     setActiveId(id)
     const conv = conversations.find((c) => c.id === id)
     if (conv && !conv.isDraft && !conv.loaded) void openSession(id)
   }
+
+  /** 双向跳转目标会话(A2A 卡片跳子会话 / 来源标签跳回主会话):本地列表尚未收录时先刷新列表,
+   * 若被当前 Agent 筛选隐藏则切回「全部 Agent」,目标已删除或不可达时给出明确提示。 */
+  const openLinkedSession = useCallback(
+    async (sessionId: string) => {
+      setNavigationError(null)
+      let target = conversations.find((c) => c.id === sessionId)
+      if (!target) {
+        try {
+          const summaries = await refreshList()
+          const found = summaries.find((s) => s.id === sessionId)
+          if (!found) {
+            setNavigationError('目标会话不存在或已被删除，无法跳转。')
+            return
+          }
+          if (agentFilter !== 'all' && found.agent_id !== agentFilter) {
+            setAgentFilter('all')
+          }
+          setActiveId(sessionId)
+          const res = await openSession(sessionId)
+          if (res === undefined) {
+            setNavigationError('目标会话不存在或已被删除，无法跳转。')
+            void refreshList()
+          }
+          return
+        } catch {
+          setNavigationError('加载目标会话失败，请检查网络后重试。')
+          return
+        }
+      }
+      if (agentFilter !== 'all' && target.agentId !== agentFilter) {
+        setAgentFilter('all')
+      }
+      setActiveId(sessionId)
+      if (!target.isDraft) {
+        const res = await openSession(sessionId)
+        if (res === undefined) {
+          setNavigationError('目标会话不存在或已被删除，无法跳转。')
+          void refreshList()
+        }
+      }
+    },
+    [agentFilter, conversations, openSession, refreshList],
+  )
 
   const newConversation = (opts?: { mode?: SessionMode; workspaceDir?: string | null }) => {
     if (!agents) return
@@ -282,6 +350,9 @@ export function useSessionManager(tabActive: boolean) {
           text,
           (event) => {
             update(boundId, (c) => applyEvent(c, event))
+            if (event.type === 'tool_meta') {
+              void refreshList()
+            }
             if (isTerminal(event)) {
               sawTerminal = true
               runBySession.current.delete(boundId)
@@ -506,6 +577,9 @@ export function useSessionManager(tabActive: boolean) {
     activeId,
     agentName,
     onSelect: selectSession,
+    onOpenLinkedSession: openLinkedSession,
+    navigationError,
+    onClearNavigationError: () => setNavigationError(null),
     onNew: newConversation,
     onDraftEnvChange: updateDraftEnvironment,
     onDelete: removeConversation,

@@ -5,7 +5,7 @@
 */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Bot, Box, Folder, PanelLeft } from 'lucide-react'
+import { Bot, Box, CircleAlert, Folder, PanelLeft, X } from 'lucide-react'
 
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { canSendInConversation, dirBasename, filterConversations } from '@/lib/chat-state'
@@ -15,6 +15,7 @@ import { Composer } from './Composer'
 import { ConversationSidebar } from './ConversationSidebar'
 import { EmptyState } from './EmptyState'
 import { MessageList } from './MessageList'
+import { SessionOriginTag } from './SessionOriginTag'
 import { useSessionManager } from './useSessionManager'
 
 const PINNED_STORAGE_KEY = 'agent.chatSidebarPinned'
@@ -180,6 +181,9 @@ export function ChatPage({
   const activeAgent = active ? (m.agents?.find((a) => a.id === active.agentId) ?? null) : null
   const sendCheck = canSendInConversation(active)
 
+  const runningTasks = active?.backgroundTasks.filter((t) => t.status === 'running') ?? []
+  const runningA2ACount = runningTasks.filter((t) => t.tool_name === 'a2a_call_agent').length
+
   const statusText =
     active === null
       ? ''
@@ -191,7 +195,11 @@ export function ChatPage({
             ? '已取消'
             : active.phase === 'interrupted'
               ? '已中断'
-              : '就绪'
+              : runningA2ACount > 0
+                ? `就绪 · ${runningA2ACount} 个 A2A 任务后台运行中`
+                : runningTasks.length > 0
+                  ? `就绪 · ${runningTasks.length} 个任务后台运行中`
+                  : '就绪'
 
   const sidebarProps = {
     agents: m.agents,
@@ -285,32 +293,66 @@ export function ChatPage({
             )}
           </div>
           {active && (
-            <span
-              className="inline-flex max-w-[280px] shrink-0 items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs text-neutral-600"
-              title={
-                active.mode === 'local'
-                  ? (active.workspaceDir ?? '未选择本地项目目录')
-                  : 'Sandbox 运行模式'
-              }
-            >
-              {active.mode === 'local' ? (
-                <>
-                  <Folder className="size-3.5 shrink-0" />
-                  <span className="truncate">
-                    Local · {active.workspaceDir ? dirBasename(active.workspaceDir) : '未选目录'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Box className="size-3.5 shrink-0" />
-                  <span>Sandbox</span>
-                </>
+            <div className="flex min-w-0 shrink-0 items-center gap-2">
+              {active.trigger === 'a2a' && (
+                <SessionOriginTag
+                  parentSessionId={active.parentSessionId}
+                  parentAgentName={active.parentAgentName}
+                  parentSessionTitle={active.parentSessionTitle}
+                  parentSessionExists={active.parentSessionExists}
+                  onJump={(sid) => void m.onOpenLinkedSession(sid)}
+                />
               )}
-            </span>
+              <span
+                className="inline-flex max-w-[280px] shrink-0 items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs text-neutral-600"
+                title={
+                  active.mode === 'local'
+                    ? (active.workspaceDir ?? '未选择本地项目目录')
+                    : 'Sandbox 运行模式'
+                }
+              >
+                {active.mode === 'local' ? (
+                  <>
+                    <Folder className="size-3.5 shrink-0" />
+                    <span className="truncate">
+                      Local · {active.workspaceDir ? dirBasename(active.workspaceDir) : '未选目录'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Box className="size-3.5 shrink-0" />
+                    <span>Sandbox</span>
+                  </>
+                )}
+              </span>
+            </div>
           )}
         </header>
+        {m.navigationError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b bg-destructive/5 px-6 py-2 text-xs text-destructive"
+          >
+            <span className="flex items-center gap-1.5">
+              <CircleAlert className="size-3.5 shrink-0" />
+              {m.navigationError}
+            </span>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={m.onClearNavigationError}
+              className="rounded p-0.5 hover:bg-destructive/10"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
         {active && active.entries.length > 0 ? (
-          <MessageList conversation={active} />
+          <MessageList
+            conversation={active}
+            resolveAgentName={m.agentName}
+            onOpenSession={(sid) => void m.onOpenLinkedSession(sid)}
+          />
         ) : active ? (
           <EmptyState
             agentName={m.agentName(active.agentId)}
@@ -331,8 +373,11 @@ export function ChatPage({
           agentLocalDirs={activeAgent?.local_dirs ?? []}
           canSend={sendCheck.ok}
           sendDisabledReason={sendCheck.reason}
-          runningTasks={active?.backgroundTasks.filter((t) => t.status === 'running') ?? []}
+          runningTasks={runningTasks}
+          orchestrationTargetCount={activeAgent?.orchestration_targets?.length ?? 0}
+          isA2AChild={active?.trigger === 'a2a'}
           onCancelTask={m.onCancelTask}
+          onOpenSession={(sid) => void m.onOpenLinkedSession(sid)}
           onModeChange={(nextMode) =>
             m.onDraftEnvChange(nextMode, nextMode === 'local' ? (active?.workspaceDir ?? null) : null)
           }

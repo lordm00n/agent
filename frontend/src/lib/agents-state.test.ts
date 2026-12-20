@@ -68,3 +68,23 @@ it('addLocalDir deduplicates preserving order and removeLocalDir removes target'
   expect(addLocalDir([], '/')).toEqual(['/'])
   expect(removeLocalDir(dirs, '/Users/dev/app')).toEqual(['/Users/dev/other'])
 })
+
+// 场景 8:编排目标增删与候选过滤 —— 自动排除当前 Agent 自身与已选目标,支持保序去重添加与移除
+it('manages orchestration target selection while excluding self and duplicates', async () => {
+  const { addOrchestrationTarget, removeOrchestrationTarget, selectableOrchestrationAgents } = await import(
+    './agents-state'
+  )
+  const pool: Agent[] = [
+    { id: 'a_self', name: '通用助手', agents_md_hash: '', is_default: true },
+    { id: 'a_rev', name: '代码审查专家', agents_md_hash: '', is_default: false },
+    { id: 'a_doc', name: '文档撰写助手', agents_md_hash: '', is_default: false },
+  ]
+  expect(selectableOrchestrationAgents(pool, 'a_self', []).map((a) => a.id)).toEqual(['a_rev', 'a_doc'])
+  let selected = addOrchestrationTarget([], 'a_self', 'a_self')
+  expect(selected).toEqual([])
+  selected = addOrchestrationTarget(selected, 'a_rev', 'a_self')
+  selected = addOrchestrationTarget(selected, 'a_rev', 'a_self')
+  expect(selected).toEqual(['a_rev'])
+  expect(selectableOrchestrationAgents(pool, 'a_self', selected).map((a) => a.id)).toEqual(['a_doc'])
+  expect(removeOrchestrationTarget(selected, 'a_rev')).toEqual([])
+})

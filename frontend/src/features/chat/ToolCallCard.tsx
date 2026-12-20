@@ -18,7 +18,8 @@ import {
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { cn } from '@/lib/utils'
-import type { ToolStatus } from '@/lib/types'
+import type { ToolMeta, ToolStatus } from '@/lib/types'
+import { A2ATaskCard } from './A2ATaskCard'
 
 const STATUS: Record<ToolStatus, { label: string; textClass: string; node: React.ReactNode }> = {
   running: {
@@ -68,13 +69,32 @@ export function ToolCallCard({
   result,
   status,
   background,
+  meta,
+  resolveAgentName,
+  onOpenSession,
 }: {
   name: string
   args: Record<string, unknown>
   result?: string
   status: ToolStatus
   background?: boolean
+  meta?: ToolMeta | null
+  resolveAgentName?: (agentId: string) => string
+  onOpenSession?: (sessionId: string) => void
 }) {
+  if (name === 'a2a_call_agent') {
+    return (
+      <A2ATaskCard
+        args={args}
+        result={result}
+        status={status}
+        background={background}
+        meta={meta}
+        resolveAgentName={resolveAgentName}
+        onOpenSession={onOpenSession}
+      />
+    )
+  }
   const s = STATUS[status]
   return (
     <Collapsible>

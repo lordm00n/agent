@@ -6,6 +6,8 @@
 
 import { useEffect, useState } from 'react'
 import {
+  ArrowUpRight,
+  Bot,
   ChevronDown,
   ChevronUp,
   CircleAlert,
@@ -20,18 +22,26 @@ import { formatElapsed } from '@/lib/chat-state'
 import type { BackgroundTask } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
-function summarizeTaskArgs(args: Record<string, unknown>): string {
-  for (const key of ['command', 'code', 'path', 'query']) {
-    const val = args[key]
+function summarizeTask(task: BackgroundTask): string {
+  if (task.tool_name === 'a2a_call_agent') {
+    const targetName = task.meta?.target_agent_name
+    const prompt = typeof task.args.task === 'string' ? task.args.task.replace(/\s+/g, ' ').trim() : ''
+    if (targetName && prompt) return `${targetName} · ${prompt}`
+    if (targetName) return targetName
+    if (prompt) return prompt
+  }
+  for (const key of ['command', 'code', 'task', 'path', 'query']) {
+    const val = task.args[key]
     if (typeof val === 'string' && val.trim()) return val.replace(/\s+/g, ' ').trim()
   }
-  for (const val of Object.values(args)) {
+  for (const val of Object.values(task.args)) {
     if (typeof val === 'string' && val.trim()) return val.replace(/\s+/g, ' ').trim()
   }
-  return JSON.stringify(args)
+  return JSON.stringify(task.args)
 }
 
 function ToolIcon({ name }: { name: string }) {
+  if (name === 'a2a_call_agent') return <Bot className="size-3.5 shrink-0 text-foreground" />
   if (name === 'bash') return <Terminal className="size-3.5 shrink-0 text-neutral-600" />
   if (name === 'codemode') return <Code className="size-3.5 shrink-0 text-neutral-600" />
   return <Wrench className="size-3.5 shrink-0 text-neutral-600" />
@@ -40,9 +50,11 @@ function ToolIcon({ name }: { name: string }) {
 export function BackgroundTasksBar({
   tasks,
   onCancelTask,
+  onOpenSession,
 }: {
   tasks: BackgroundTask[]
   onCancelTask: (taskId: string) => Promise<void>
+  onOpenSession?: (sessionId: string) => void
 }) {
   const [collapsed, setCollapsed] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -86,7 +98,7 @@ export function BackgroundTasksBar({
   // 折叠态(CBCIH):单行紧凑摘要,点击整行或「展开」向上展开任务列表
   if (collapsed) {
     const first = tasks[0]
-    const firstSummary = `${first.tool_name} · ${summarizeTaskArgs(first.args)}${tasks.length > 1 ? ' 等' : ''}`
+    const firstSummary = `${first.tool_name} · ${summarizeTask(first)}${tasks.length > 1 ? ' 等' : ''}`
     return (
       <button
         type="button"
@@ -145,7 +157,8 @@ export function BackgroundTasksBar({
         {tasks.map((task) => {
           const isCancelling = Boolean(cancellingIds[task.id])
           const errorMsg = errors[task.id]
-          const summary = summarizeTaskArgs(task.args)
+          const summary = summarizeTask(task)
+          const childSessionId = task.tool_name === 'a2a_call_agent' ? task.meta?.context_id : undefined
           return (
             <div
               key={task.id}
@@ -168,6 +181,16 @@ export function BackgroundTasksBar({
                 <span className="shrink-0 font-mono text-xs text-neutral-400">
                   {formatElapsed(task.created_at, nowMs)}
                 </span>
+                {childSessionId && onOpenSession && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSession(childSessionId)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-foreground hover:bg-muted"
+                  >
+                    查看对话
+                    <ArrowUpRight className="size-3" />
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={isCancelling}

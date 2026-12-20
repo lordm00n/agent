@@ -54,3 +54,28 @@ export function addLocalDir(dirs: string[], path: string): string[] {
 export function removeLocalDir(dirs: string[], path: string): string[] {
   return dirs.filter((d) => d !== path)
 }
+
+/** 可选编排目标过滤:自动排除当前 Agent 自身与已选目标。 */
+export function selectableOrchestrationAgents(
+  allAgents: Agent[],
+  currentAgentId: string | undefined,
+  selectedIds: string[],
+): Agent[] {
+  const picked = new Set(selectedIds)
+  return allAgents.filter((a) => a.id !== currentAgentId && !picked.has(a.id))
+}
+
+/** 添加编排目标:禁止自选并保序去重。 */
+export function addOrchestrationTarget(
+  selectedIds: string[],
+  targetId: string,
+  currentAgentId?: string,
+): string[] {
+  if (!targetId || targetId === currentAgentId || selectedIds.includes(targetId)) return selectedIds
+  return [...selectedIds, targetId]
+}
+
+/** 移除指定编排目标。 */
+export function removeOrchestrationTarget(selectedIds: string[], targetId: string): string[] {
+  return selectedIds.filter((id) => id !== targetId)
+}

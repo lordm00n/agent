@@ -16,6 +16,7 @@ import type {
   SessionSseEvent,
   SseEvent,
   TaskResultItem,
+  ToolMeta,
   ToolStatus,
 } from './types'
 
@@ -224,20 +225,62 @@ function parseTaskResultContent(content: string | null | undefined): TaskResultI
   return []
 }
 
+/** 从工具结果 JSON 中提取 A2A 结构化元数据(兼容前景成功 result.{context_id,...} 与前景失败 error.meta)。 */
+export function extractToolMeta(result: string | undefined): ToolMeta | null {
+  if (!result) return null
+  try {
+    const parsed = JSON.parse(result)
+    if (!parsed || typeof parsed !== 'object') return null
+    if (parsed.meta && typeof parsed.meta === 'object') {
+      return parsed.meta as ToolMeta
+    }
+    const inner = parsed.result && typeof parsed.result === 'object' ? parsed.result : parsed
+    if (
+      typeof inner.context_id === 'string' ||
+      typeof inner.target_agent_id === 'string' ||
+      typeof inner.target_agent_name === 'string' ||
+      typeof inner.task_id === 'string'
+    ) {
+      return {
+        target_agent_id: typeof inner.target_agent_id === 'string' ? inner.target_agent_id : undefined,
+        target_agent_name: typeof inner.target_agent_name === 'string' ? inner.target_agent_name : undefined,
+        context_id: typeof inner.context_id === 'string' ? inner.context_id : undefined,
+        task_id: typeof inner.task_id === 'string' ? inner.task_id : undefined,
+      }
+    }
+  } catch {
+    // 非 JSON 忽略
+  }
+  return null
+}
+
+function mergeToolMeta(...metas: (ToolMeta | null | undefined)[]): ToolMeta | undefined {
+  const merged: ToolMeta = {}
+  for (const m of metas) {
+    if (!m) continue
+    for (const [k, v] of Object.entries(m)) {
+      if (v !== undefined && v !== null && v !== '') merged[k] = v
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
 /** 以 background_tasks 为单一事实源覆写 ToolCallCard 状态与结果(运行中保留占位,终局展示 result/error)。 */
 function overlayBackgroundTask(
   tool: Extract<Entry, { kind: 'tool' }>,
   task: BackgroundTask,
   fallbackResult?: string,
 ): Extract<Entry, { kind: 'tool' }> {
+  const finalResult =
+    task.result ??
+    (task.error ? JSON.stringify({ error: task.error }) : (fallbackResult ?? tool.result))
   return {
     ...tool,
     background: true,
     taskId: task.id,
     status: toolStatusFromTask(task.status),
-    result:
-      task.result ??
-      (task.error ? JSON.stringify({ error: task.error }) : (fallbackResult ?? tool.result)),
+    result: finalResult,
+    meta: mergeToolMeta(tool.meta, extractToolMeta(finalResult), task.meta),
   }
 }
 
@@ -263,7 +306,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
     case 'text_delta': {
       if (last?.kind === 'assistant') {
         entries[entries.length - 1] = { ...last, content: last.content + event.content }
-      } else {
+      } else if (event.content.trim()) {
         entries.push({
           kind: 'assistant',
           id: nextId(),
@@ -281,6 +324,14 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
         args: event.args,
         status: 'running',
       })
+      break
+    }
+    case 'tool_meta': {
+      const i = entries.findIndex((e) => e.kind === 'tool' && e.id === event.id)
+      if (i !== -1) {
+        const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
+        entries[i] = { ...tool, meta: mergeToolMeta(tool.meta, event.meta) }
+      }
       break
     }
     case 'tool_end': {
@@ -306,6 +357,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
             ...tool,
             result: event.result,
             status: tool.status === 'running' ? toolStatusFromResult(event.result) : tool.status,
+            meta: mergeToolMeta(tool.meta, extractToolMeta(event.result)),
           }
         }
       }
@@ -439,7 +491,7 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
           continue
         }
         if (msg.role === 'assistant') {
-          if (msg.content) {
+          if (msg.content && msg.content.trim()) {
             entries.push({
               kind: 'assistant',
               id: `${run.id}:a${entries.length}`,
@@ -482,7 +534,12 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
                 result,
               }
             } else {
-              entries[i] = { ...tool, result, status: toolStatusFromResult(result) }
+              entries[i] = {
+                ...tool,
+                result,
+                status: toolStatusFromResult(result),
+                meta: mergeToolMeta(tool.meta, extractToolMeta(result)),
+              }
             }
           }
         }

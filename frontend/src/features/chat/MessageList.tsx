@@ -23,17 +23,31 @@ function AgentAvatar({ size = 28 }: { size?: number }) {
   )
 }
 
-function EntryView({ entry }: { entry: Entry }) {
+function EntryView({
+  entry,
+  a2aOriginLabel,
+  resolveAgentName,
+  onOpenSession,
+}: {
+  entry: Entry
+  a2aOriginLabel?: string | null
+  resolveAgentName?: (agentId: string) => string
+  onOpenSession?: (sessionId: string) => void
+}) {
   switch (entry.kind) {
     case 'user':
       return (
-        <div className="flex justify-end">
+        <div className="flex flex-col items-end gap-1">
+          {a2aOriginLabel && (
+            <span className="text-xs text-muted-foreground">{a2aOriginLabel}</span>
+          )}
           <div className="max-w-[75%] rounded-2xl rounded-br-[4px] bg-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-card">
             {entry.content}
           </div>
         </div>
       )
     case 'assistant':
+      if (!entry.content.trim()) return null
       return (
         <div className="flex gap-3">
           <AgentAvatar />
@@ -62,6 +76,9 @@ function EntryView({ entry }: { entry: Entry }) {
               result={entry.result}
               status={entry.status}
               background={entry.background}
+              meta={entry.meta}
+              resolveAgentName={resolveAgentName}
+              onOpenSession={onOpenSession}
             />
           </div>
         </div>
@@ -108,7 +125,15 @@ function EntryView({ entry }: { entry: Entry }) {
   }
 }
 
-export function MessageList({ conversation }: { conversation: Conversation }) {
+export function MessageList({
+  conversation,
+  resolveAgentName,
+  onOpenSession,
+}: {
+  conversation: Conversation
+  resolveAgentName?: (agentId: string) => string
+  onOpenSession?: (sessionId: string) => void
+}) {
   const scrollRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -119,11 +144,23 @@ export function MessageList({ conversation }: { conversation: Conversation }) {
     if (conversation.phase === 'streaming' || justSent) el.scrollTop = el.scrollHeight
   }, [conversation])
 
+  const firstUserIdx = conversation.entries.findIndex((e) => e.kind === 'user')
+  const a2aOriginCaption =
+    conversation.trigger === 'a2a'
+      ? `由 ${conversation.parentAgentName || '主 Agent'} 经 A2A 发起`
+      : null
+
   return (
     <div ref={scrollRef} className="flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-[768px] flex-col gap-6 px-6 py-6">
-        {conversation.entries.map((entry) => (
-          <EntryView key={entry.id} entry={entry} />
+        {conversation.entries.map((entry, idx) => (
+          <EntryView
+            key={entry.id}
+            entry={entry}
+            a2aOriginLabel={idx === firstUserIdx ? a2aOriginCaption : null}
+            resolveAgentName={resolveAgentName}
+            onOpenSession={onOpenSession}
+          />
         ))}
         {conversation.compacting && (
           <div className="flex items-center justify-center text-xs text-muted-foreground">正在压缩上下文…</div>

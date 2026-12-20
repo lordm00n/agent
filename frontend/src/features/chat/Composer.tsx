@@ -26,7 +26,10 @@ export function Composer({
   canSend,
   sendDisabledReason,
   runningTasks,
+  orchestrationTargetCount = 0,
+  isA2AChild = false,
   onCancelTask,
+  onOpenSession,
   onModeChange,
   onWorkspaceDirChange,
   onEditAgent,
@@ -43,7 +46,10 @@ export function Composer({
   canSend: boolean
   sendDisabledReason?: string
   runningTasks: BackgroundTask[]
+  orchestrationTargetCount?: number
+  isA2AChild?: boolean
   onCancelTask: (taskId: string) => Promise<void>
+  onOpenSession?: (sessionId: string) => void
   onModeChange: (mode: SessionMode) => void
   onWorkspaceDirChange: (dir: string) => void
   onEditAgent: () => void
@@ -72,13 +78,13 @@ export function Composer({
 
   return (
     <div className="mx-auto w-full max-w-[768px] space-y-2 px-6 pt-3 pb-5">
-      <BackgroundTasksBar tasks={runningTasks} onCancelTask={onCancelTask} />
+      <BackgroundTasksBar tasks={runningTasks} onCancelTask={onCancelTask} onOpenSession={onOpenSession} />
       <div className="flex items-end gap-2 rounded-2xl border bg-card px-3 py-2">
         <Textarea
           ref={textareaRef}
           value={text}
           rows={1}
-          placeholder={`给${agentName}发送消息…`}
+          placeholder={isA2AChild ? `可直接在此向「${agentName}」继续追问…` : `给${agentName}发送消息…`}
           className="max-h-40 flex-1 resize-none border-0 bg-transparent p-1.5 shadow-none focus-visible:ring-0"
           onChange={(e) => {
             setText(e.target.value)
@@ -190,7 +196,7 @@ export function Composer({
             </>
           ) : (
             <span
-              className="inline-flex max-w-[320px] items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs text-neutral-600"
+              className="inline-flex max-w-[440px] items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs text-neutral-600"
               title={mode === 'local' && workspaceDir ? workspaceDir : 'Sandbox 运行模式(已锁定)'}
             >
               {mode === 'local' ? (
@@ -203,7 +209,13 @@ export function Composer({
               ) : (
                 <>
                   <Box className="size-3.5 shrink-0" />
-                  <span>Sandbox</span>
+                  <span className="truncate">
+                    {isA2AChild
+                      ? 'Sandbox · 由 A2A 编排创建的子会话'
+                      : orchestrationTargetCount > 0
+                        ? `Sandbox · 已启用 A2A Agent Orchestrator（${orchestrationTargetCount} 个可编排 Agent）`
+                        : 'Sandbox'}
+                  </span>
                 </>
               )}
             </span>

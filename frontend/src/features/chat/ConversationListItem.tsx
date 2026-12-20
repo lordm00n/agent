@@ -66,6 +66,11 @@ export function ConversationListItem({
               后台 {conversation.runningTaskCount}
             </span>
           )}
+          {conversation.trigger === 'a2a' && (
+            <span className="inline-flex items-center rounded-full bg-foreground px-1.5 py-0.5 text-[10px] font-semibold text-card">
+              A2A
+            </span>
+          )}
         </div>
         {conversation.deleteError && (
           <p role="alert" className="mt-1 text-xs text-destructive">{conversation.deleteError}</p>

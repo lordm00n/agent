@@ -254,6 +254,31 @@ it('updateAgent patches only provided fields', async () => {
   vi.unstubAllGlobals()
 })
 
+// 场景 11.5:createAgent 与 updateAgent 透传 orchestration_targets
+it('forwards orchestration_targets in createAgent and updateAgent', async () => {
+  const fetchMock = vi.fn().mockImplementation(() =>
+    Promise.resolve(
+      new Response(JSON.stringify({ id: 'a', name: '主', agents_md_hash: '', is_default: false, orchestration_targets: [] }), { status: 200 }),
+    ),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await createAgent('主', '', [], [], ['t1', 't2'])
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      name: '主',
+      agents_md: '',
+      orchestration_targets: ['t1', 't2'],
+    })
+    await updateAgent('a', { orchestration_targets: ['t2'], expected_revision: 'rev1' })
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      orchestration_targets: ['t2'],
+      expected_revision: 'rev1',
+    })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 // 场景 12:fetchLocalDirectories 透传 path 与 show_hidden 查询参数;startRun 透传 Local mode 与 workspace_dir
 it('fetches local directories and forwards local mode in startRun', async () => {
   const fetchMock = vi.fn().mockImplementation(async (path: string) => {

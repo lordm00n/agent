@@ -208,24 +208,27 @@ export async function fetchLocalDirectories(
   return res.json()
 }
 
-/** POST /api/v1/agents 创建 Agent;skills/local_dirs 有配置才带(随保存一并提交)。 */
+/** POST /api/v1/agents 创建 Agent;skills/local_dirs/orchestration_targets 有配置才带(随保存一并提交)。 */
 export async function createAgent(
   name: string,
   agentsMd: string,
   skills: SkillBindingInput[] = [],
   localDirs: string[] = [],
+  orchestrationTargets: string[] = [],
 ): Promise<Agent> {
   const payload: {
     name: string
     agents_md: string
     skills?: SkillBindingInput[]
     local_dirs?: string[]
+    orchestration_targets?: string[]
   } = {
     name,
     agents_md: agentsMd,
   }
   if (skills.length) payload.skills = skills
   if (localDirs.length) payload.local_dirs = localDirs
+  if (orchestrationTargets.length) payload.orchestration_targets = orchestrationTargets
   const res = await authedFetch('/api/v1/agents', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -238,7 +241,14 @@ export async function createAgent(
 /** PATCH /api/v1/agents/{id};请求体只含传入字段(后端 exclude_unset 语义)。 */
 export async function updateAgent(
   id: string,
-  fields: { name?: string; agents_md?: string; expected_revision?: string; skills?: SkillBindingInput[]; local_dirs?: string[] },
+  fields: {
+    name?: string
+    agents_md?: string
+    expected_revision?: string
+    skills?: SkillBindingInput[]
+    local_dirs?: string[]
+    orchestration_targets?: string[]
+  },
 ): Promise<Agent> {
   const res = await authedFetch(`/api/v1/agents/${id}`, {
     method: 'PATCH',
