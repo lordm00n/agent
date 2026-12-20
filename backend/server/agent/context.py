@@ -33,6 +33,23 @@ def backgrounded_placeholder(task_id: str, tool_name: str) -> dict:
     }
 
 
+def _task_label(t) -> str | None:
+    """提取任务简短可读标识(A2A 取目标 Agent 名,bash 等取首参摘要),便于区分多任务回执。"""
+    meta = getattr(t, "meta", None)
+    if t.tool_name == "a2a_call_agent" and isinstance(meta, dict):
+        name = meta.get("target_agent_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    args = getattr(t, "args", None)
+    if isinstance(args, dict):
+        for key in ("command", "code", "task", "path", "query"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                collapsed = " ".join(val.split())
+                return f"{collapsed[:24]}…" if len(collapsed) > 24 else collapsed
+    return None
+
+
 def task_result_message(tasks: list) -> dict:
     """把一条或多条终局后台任务打包为 subtype=task_result 回执消息。"""
     items = []
@@ -43,6 +60,9 @@ def task_result_message(tasks: list) -> dict:
             "tool_call_id": t.tool_call_id,
             "status": t.status,
         }
+        label = _task_label(t)
+        if label:
+            item["label"] = label
         if t.result is not None:
             item["result"] = t.result
         if t.error is not None:

@@ -114,7 +114,7 @@ async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str
             BackgroundTask.status != "running",
             BackgroundTask.notice_delivered.is_(False),
         )
-        .order_by(BackgroundTask.created_at, BackgroundTask.id)
+        .order_by(BackgroundTask.finished_at, BackgroundTask.id)
     )
     return list(result.scalars())
 

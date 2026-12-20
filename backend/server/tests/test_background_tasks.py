@@ -1130,5 +1130,52 @@ async def test_max_turns_exceeded_cancels_background_tasks_and_suppresses_wakeup
     await tm.shutdown()
 
 
+# 场景 21:未投递终局任务按 finished_at(而非 created_at)排序,且 task_result_message 带可读 label 区分同名任务
+async def test_undelivered_tasks_ordered_by_finished_at_with_labels(db_session):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import update as sa_update
+    from server.db.models import BackgroundTask
+
+    sess, run = await session_store.create_session_and_run(
+        db_session, user_id="u1", agent_id="a1", title="t", prompt="q",
+        initial_messages=[{"role": "user", "content": "q"}],
+    )
+    t_first_created = await task_store.create_task(
+        db_session, session_id=sess.id, user_id="u1", agent_id="a1",
+        origin_run_id=run.id, tool_call_id="c1", tool_name="bash",
+        args={"command": "pytest -q server/tests/test_loop.py"},
+    )
+    t_second_created = await task_store.create_task(
+        db_session, session_id=sess.id, user_id="u1", agent_id="a1",
+        origin_run_id=run.id, tool_call_id="c2", tool_name="a2a_call_agent",
+        args={"target_agent_id": "a2", "task": "审查并发锁"},
+        meta={"target_agent_id": "a2", "target_agent_name": "代码审查专家", "context_id": "s2", "task_id": "r2"},
+    )
+
+    # 后创建的 t_second_created 先完成,先创建的 t_first_created 后完成
+    t0 = datetime(2026, 12, 20, 10, 0, 0)
+    await task_store.finish_task(db_session, t_second_created.id, status="completed", result='{"ok":true}')
+    await task_store.finish_task(db_session, t_first_created.id, status="completed", result='{"exit_code":0}')
+    await db_session.execute(
+        sa_update(BackgroundTask)
+        .where(BackgroundTask.id == t_first_created.id)
+        .values(created_at=t0 - timedelta(seconds=10), finished_at=t0 + timedelta(seconds=5))
+    )
+    await db_session.execute(
+        sa_update(BackgroundTask)
+        .where(BackgroundTask.id == t_second_created.id)
+        .values(created_at=t0 - timedelta(seconds=5), finished_at=t0)
+    )
+    await db_session.commit()
+
+    ordered = await task_store.list_undelivered_terminal_tasks(db_session, sess.id)
+    assert [t.id for t in ordered] == [t_second_created.id, t_first_created.id]
+
+    payload = json.loads(task_result_message(ordered)["content"])["tasks"]
+    assert payload[0]["label"] == "代码审查专家"
+    assert payload[1]["label"].startswith("pytest -q")
+
+
+
 
 
