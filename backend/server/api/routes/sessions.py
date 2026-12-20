@@ -193,10 +193,15 @@ async def list_sessions(
     session: AsyncSession = Depends(get_session),
 ):
     rows = await store.list_sessions(session, user.id, agent_id)
+    origins = await store.resolve_session_origins(session, [sess for sess, *_ in rows])
     return [
         SessionSummaryOut(
             id=sess.id, agent_id=sess.agent_id, title=sess.title,
             mode=sess.mode, workspace_dir=sess.workspace_dir,
+            trigger=sess.trigger,
+            parent_session_id=sess.parent_session_id,
+            parent_agent_id=sess.parent_agent_id,
+            **(origins.get(sess.id) or {}),
             created_at=sess.created_at, updated_at=sess.updated_at,
             latest_run_status=latest.status if latest is not None else None,
             active_run_id=active_id,
@@ -219,9 +224,14 @@ async def get_session_detail(
     # 消息在 messages 表:按 run 分组组装回 runs[].messages(全部状态都带已落库消息)
     grouped = msg_store.messages_by_run(await msg_store.list_session_messages(session, session_id))
     bg_tasks = await task_store.list_session_tasks(session, session_id)
+    origins = await store.resolve_session_origins(session, [sess])
     return SessionDetailOut(
         id=sess.id, agent_id=sess.agent_id, title=sess.title,
         mode=sess.mode, workspace_dir=sess.workspace_dir,
+        trigger=sess.trigger,
+        parent_session_id=sess.parent_session_id,
+        parent_agent_id=sess.parent_agent_id,
+        **(origins.get(sess.id) or {}),
         created_at=sess.created_at, updated_at=sess.updated_at,
         runs=[
             RunOut(

@@ -16,6 +16,7 @@ async def create_task(
     tool_call_id: str,
     tool_name: str,
     args: dict,
+    meta: dict | None = None,
     task_id: str | None = None,
     owner_instance_id: str = "",
 ) -> BackgroundTask:
@@ -28,6 +29,7 @@ async def create_task(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         args=args,
+        meta=meta,
         status="running",
         owner_instance_id=owner_instance_id,
         notice_delivered=False,
@@ -36,6 +38,12 @@ async def create_task(
     await session.commit()
     await session.refresh(row)
     return row
+
+
+async def update_task_meta(session: AsyncSession, task_id: str, meta: dict) -> BackgroundTask | None:
+    res = await session.execute(update(BackgroundTask).where(BackgroundTask.id == task_id).values(meta=meta))
+    await session.commit()
+    return await get_task(session, task_id) if res.rowcount == 1 else None
 
 
 async def get_task(session: AsyncSession, task_id: str) -> BackgroundTask | None:

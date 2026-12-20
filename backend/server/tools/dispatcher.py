@@ -6,15 +6,22 @@ LLM 直接调用经 ToolRegistry.execute()(JSON 包装)进入 dispatch();
 """
 
 import asyncio
+import contextvars
 import inspect
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from server.agent.context import backgrounded_placeholder
 from server.sandbox.manager import SandboxHandle
 
 ExecutionMode = Literal["parallel", "sequential"]
+
+# 每工具调用独立的运行期元数据上报回调(如 A2A 首帧拿到 contextId 后实时透传),并行调用互不串扰
+current_tool_meta_cb: contextvars.ContextVar[Callable[[dict], Awaitable[None]] | None] = contextvars.ContextVar(
+    "current_tool_meta_cb", default=None
+)
 
 
 @dataclass
@@ -27,7 +34,7 @@ class Tool:
     execution_mode: ExecutionMode = "sequential"
     # 仅供 codemode 生成 Python 返回类型声明,不进 LLM schemas、不做运行时校验
     output_schema: dict | None = None
-    # 白名单耗时工具(bash/codemode)开启原地转后台;默认关闭防文件并发写坏
+    # 白名单耗时工具(bash/codemode/a2a_call_agent)开启原地转后台;默认关闭防文件并发写坏
     backgroundable: bool = False
     background_timeout: float = 5.0
 
@@ -38,10 +45,16 @@ class ExecutionContext:
     agent_id: str = ""
     session_id: str = ""
     run_id: str = ""
+    mode: str = "sandbox"
+    call_depth: int = 0
     workspace: object = None  # Workspace | None
     source: str = "llm"  # llm | codemode
     task_manager: object = None  # BackgroundTaskManager | None
     sandbox_handle: SandboxHandle | None = None
+    on_tool_meta: Callable[[str, dict], Awaitable[None]] | None = None
+    orchestration_targets: tuple[dict, ...] | list[dict] = ()
+    settings: object = None
+    a2a_http_client_factory: Callable | None = None
 
 
 @dataclass
@@ -50,6 +63,7 @@ class ToolOutcome:
     value: Any = None
     error: str | None = None
     backgrounded: bool = False
+    meta: dict | None = None
 
 
 _TYPE_CHECKS = {
@@ -131,10 +145,31 @@ class ToolDispatcher:
             return ToolOutcome(ok=False, error=f"tool {name} failed: {e}")
 
     async def _invoke(self, tool: Tool, args: dict, *, should_bg: bool, tool_call_id: str | None) -> ToolOutcome:
+        latest_meta: dict | None = None
+        adopted_task_id: str | None = None
+
+        async def _report_meta(meta: dict) -> None:
+            nonlocal latest_meta
+            latest_meta = dict(meta)
+            if adopted_task_id is not None and self.context.task_manager is not None:
+                await self.context.task_manager.update_meta(adopted_task_id, latest_meta)
+            elif self.context.on_tool_meta is not None and tool_call_id:
+                await self.context.on_tool_meta(tool_call_id, latest_meta)
+
+        async def _run(handle: SandboxHandle | None = None):
+            token = current_tool_meta_cb.set(_report_meta)
+            try:
+                return await _call(tool, args, handle)
+            finally:
+                current_tool_meta_cb.reset(token)
+
         if not should_bg:
-            return ToolOutcome(ok=True, value=await _call(tool, args))
+            try:
+                return ToolOutcome(ok=True, value=await _run(), meta=latest_meta)
+            except Exception as e:
+                return ToolOutcome(ok=False, error=f"tool {tool.name} failed: {e}", meta=latest_meta)
         # 租约跟随工具协程而非 run:移交后台后,直至工具结束或取消清理完成才释放。
-        coro_task = asyncio.create_task(_call(tool, args, self.context.sandbox_handle))
+        coro_task = asyncio.create_task(_run(self.context.sandbox_handle))
         try:
             # 严禁用 wait_for:超时不得取消原协程,原地移交 BackgroundTaskManager
             done, _ = await asyncio.wait({coro_task}, timeout=tool.background_timeout)
@@ -146,7 +181,11 @@ class ToolDispatcher:
                 pass
             raise
         if done:
-            return ToolOutcome(ok=True, value=coro_task.result())
+            try:
+                return ToolOutcome(ok=True, value=coro_task.result(), meta=latest_meta)
+            except Exception as e:
+                return ToolOutcome(ok=False, error=f"tool {tool.name} failed: {e}", meta=latest_meta)
+        meta_snapshot = latest_meta
         try:
             task_id = await self.context.task_manager.adopt(
                 coro_task=coro_task,
@@ -157,7 +196,11 @@ class ToolDispatcher:
                 tool_call_id=tool_call_id or "",
                 tool_name=tool.name,
                 args=args,
+                meta=meta_snapshot,
             )
+            adopted_task_id = task_id
+            if latest_meta is not None and latest_meta != meta_snapshot:
+                await self.context.task_manager.update_meta(task_id, latest_meta)
         except BaseException:
             coro_task.cancel()
             try:
@@ -169,6 +212,7 @@ class ToolDispatcher:
             ok=True,
             value=backgrounded_placeholder(task_id, tool.name),
             backgrounded=True,
+            meta=latest_meta,
         )
 
 

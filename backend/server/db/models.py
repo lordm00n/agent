@@ -24,6 +24,7 @@ class User(Base):
 
 class ChatSession(Base):
     __tablename__ = "sessions"
+    __table_args__ = (Index("idx_sessions_parent", "parent_session_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -31,6 +32,9 @@ class ChatSession(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="sandbox")
     workspace_dir: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="user")
+    parent_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, default=None)
+    parent_agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -80,6 +84,7 @@ class BackgroundTask(Base):
     tool_call_id: Mapped[str] = mapped_column(String(255), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(64), nullable=False)
     args: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    meta: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
     owner_instance_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -286,3 +291,18 @@ class AgentLocalDir(Base):
     @staticmethod
     def new_id() -> str:
         return str(uuid.uuid4())
+
+
+class AgentOrchestration(Base):
+    """Agent Sandbox A2A 编排目标绑定(无 FK,删除任一端 Agent 时同事务清理)。"""
+
+    __tablename__ = "agent_orchestrations"
+    __table_args__ = (
+        Index("idx_agent_orch_agent_pos", "agent_id", "position"),
+        Index("idx_agent_orch_target", "target_agent_id"),
+    )
+
+    agent_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    target_agent_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

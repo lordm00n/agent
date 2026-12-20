@@ -1,10 +1,10 @@
 """agents 表的存取层(store):唯一碰 SQL 的地方,模块级 async 函数,session 由调用方传入。"""
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import Agent, AgentLocalDir, AgentSkill
+from server.db.models import Agent, AgentLocalDir, AgentOrchestration, AgentSkill
 from server.db.writes import lock_parent
 
 # 默认 agent 用固定 id,seed 幂等 + 客户端可硬编码依赖
@@ -77,12 +77,51 @@ async def replace_local_dirs(session: AsyncSession, agent_id: str, paths: list[s
         await session.commit()
 
 
+async def list_orchestration_targets(session: AsyncSession, agent_id: str, *, current=False) -> list[Agent]:
+    stmt = (
+        select(Agent)
+        .join(AgentOrchestration, AgentOrchestration.target_agent_id == Agent.id)
+        .where(AgentOrchestration.agent_id == agent_id)
+        .order_by(AgentOrchestration.position, AgentOrchestration.target_agent_id)
+    )
+    result = await session.execute(stmt.with_for_update(read=True) if current else stmt)
+    return list(result.scalars())
+
+
+async def replace_orchestrations(
+    session: AsyncSession, agent_id: str, target_agent_ids: list[str], *, commit=True,
+) -> None:
+    """锁主 Agent 父行后整表替换编排目标:保序去重、禁自选、校验全部目标存在。"""
+    if await lock_agent(session, agent_id) is None:
+        raise ValueError("agent not found")
+    deduped = list(dict.fromkeys(tid.strip() for tid in target_agent_ids if tid.strip()))
+    if agent_id in deduped:
+        raise ValueError("不能将自身设为编排目标")
+    if deduped:
+        existing = set(
+            (await session.execute(select(Agent.id).where(Agent.id.in_(deduped)))).scalars()
+        )
+        missing = [tid for tid in deduped if tid not in existing]
+        if missing:
+            raise ValueError(f"编排目标 Agent 不存在: {', '.join(missing)}")
+    await session.execute(delete(AgentOrchestration).where(AgentOrchestration.agent_id == agent_id))
+    for idx, target_id in enumerate(deduped):
+        session.add(AgentOrchestration(agent_id=agent_id, target_agent_id=target_id, position=idx))
+    if commit:
+        await session.commit()
+
+
 async def delete_agent(session: AsyncSession, agent_id: str) -> bool:
     agent = await lock_agent(session, agent_id)
     if agent is None:
         return False
     await session.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
     await session.execute(delete(AgentLocalDir).where(AgentLocalDir.agent_id == agent_id))
+    await session.execute(
+        delete(AgentOrchestration).where(
+            or_(AgentOrchestration.agent_id == agent_id, AgentOrchestration.target_agent_id == agent_id)
+        )
+    )
     await session.delete(agent)
     await session.commit()
     return True

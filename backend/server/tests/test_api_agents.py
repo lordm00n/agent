@@ -236,3 +236,66 @@ async def test_agent_local_dirs_rejects_invalid_paths(client, tmp_path):
     assert resp.status_code == 400
     assert "~/nope" in resp.json()["detail"]
 
+
+# orchestration_targets 生命周期:创建/保序去重/PATCH 缺省保留与替换/CAS 覆盖/禁自选与不存在校验/删目标联动清理
+async def test_agent_orchestration_targets_lifecycle_and_cas(client, session_factory):
+    from sqlalchemy import select
+    from server.db.models import AgentOrchestration
+
+    t1 = (await client.post("/api/v1/agents", json={"name": "reviewer"})).json()
+    t2 = (await client.post("/api/v1/agents", json={"name": "writer"})).json()
+
+    # 创建主 Agent 并绑定两个编排目标(去重且保序)
+    main = (
+        await client.post(
+            "/api/v1/agents",
+            json={"name": "orchestrator", "orchestration_targets": [t1["id"], t2["id"], t1["id"]]},
+        )
+    ).json()
+    assert [x["agent_id"] for x in main["orchestration_targets"]] == [t1["id"], t2["id"]]
+    assert [x["name"] for x in main["orchestration_targets"]] == ["reviewer", "writer"]
+
+    # 列表与详情都返回 orchestration_targets
+    listed = {a["id"]: a for a in (await client.get("/api/v1/agents")).json()}
+    assert [x["agent_id"] for x in listed[main["id"]]["orchestration_targets"]] == [t1["id"], t2["id"]]
+
+    # 禁止将自身设为编排目标 → 400
+    self_err = await client.patch(
+        f"/api/v1/agents/{main['id']}",
+        json={"orchestration_targets": [main["id"]]},
+    )
+    assert self_err.status_code == 400
+
+    # 不存在的目标 Agent → 400
+    missing_err = await client.patch(
+        f"/api/v1/agents/{main['id']}",
+        json={"orchestration_targets": ["nonexistent-agent"]},
+    )
+    assert missing_err.status_code == 400
+
+    # expected_revision 覆盖 orchestration_targets:改目标后 revision 变化,旧 revision 提交 409
+    updated = (
+        await client.patch(
+            f"/api/v1/agents/{main['id']}",
+            json={"expected_revision": main["revision"], "orchestration_targets": [t2["id"], t1["id"]]},
+        )
+    ).json()
+    assert updated["revision"] != main["revision"]
+    assert [x["agent_id"] for x in updated["orchestration_targets"]] == [t2["id"], t1["id"]]
+    stale = await client.patch(
+        f"/api/v1/agents/{main['id']}",
+        json={"expected_revision": main["revision"], "orchestration_targets": []},
+    )
+    assert stale.status_code == 409
+
+    # 删除目标 Agent t1 时自动清理引用关系,主 Agent 只剩 t2
+    assert (await client.delete(f"/api/v1/agents/{t1['id']}")).status_code == 204
+    after_del = (await client.get(f"/api/v1/agents/{main['id']}")).json()
+    assert [x["agent_id"] for x in after_del["orchestration_targets"]] == [t2["id"]]
+
+    # 删除主 Agent 时清理剩余关联行
+    assert (await client.delete(f"/api/v1/agents/{main['id']}")).status_code == 204
+    async with session_factory() as s:
+        assert list((await s.execute(select(AgentOrchestration))).scalars()) == []
+
+

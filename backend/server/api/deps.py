@@ -45,3 +45,27 @@ async def get_current_user(request: Request) -> User:
     if user is None:
         raise HTTPException(status_code=401, detail="invalid token")
     return user
+
+
+async def get_a2a_user(request: Request) -> User:
+    """A2A 端点鉴权:接受站内短时效 typ='a2a' Bearer JWT(无需 Redis 登录白名单),也兼容普通登录 JWT。"""
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="invalid token")
+    settings = request.app.state.settings
+    try:
+        payload = parse_token(settings.jwt_secret, auth.removeprefix("Bearer "))
+    except Exception:
+        raise HTTPException(status_code=401, detail="invalid token") from None
+    if payload.get("typ") != "a2a":
+        try:
+            active = await request.app.state.sessions.is_active(payload["jti"])
+        except Exception:
+            raise HTTPException(status_code=503, detail="session store unavailable") from None
+        if not active:
+            raise HTTPException(status_code=401, detail="invalid token")
+    async with request.app.state.session_factory() as session:
+        user = await user_store.get_user(session, payload["sub"])
+    if user is None:
+        raise HTTPException(status_code=401, detail="invalid token")
+    return user

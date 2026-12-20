@@ -13,9 +13,9 @@ from redis.exceptions import RedisError
 
 from server.agent.agents_md import sync_up as sync_agents_md_up
 from server.agent.context import task_result_message, user_message
-from server.agent.events import AgentEvent, CancelledEvent, DoneEvent, ErrorEvent
+from server.agent.events import AgentEvent, CancelledEvent, DoneEvent, ErrorEvent, ToolMetaEvent
 from server.agent.hooks import BeforeSessionStartContext, HookEvent, HookRegistry, RunDoneContext
-from server.agent.loop import agent_loop
+from server.agent.loop import agent_loop, is_max_turns_error
 from server.agent.run_context import RunContext
 from server.agent.run_control import RunControl
 from server.agent.run_lease import session_lease
@@ -53,12 +53,13 @@ class RunManager:
     def __init__(
         self, session_factory, llm, registry=None, workspace_root: str | None = None, model: str = "gpt-4o-mini",
         compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None,
-        *, instance_id: str = "", redis_client=None,
+        *, instance_id: str = "", redis_client=None, a2a_http_client_factory=None,
     ):
         self._factory = session_factory
         self._llm = llm
         self._instance_id = instance_id
         self._redis = redis_client
+        self._a2a_http_client_factory = a2a_http_client_factory
         self._starting: set[asyncio.Future] = set()
         self._preparing: set[asyncio.Task] = set()
         self._hooks = hooks if hooks is not None else HookRegistry()
@@ -76,6 +77,7 @@ class RunManager:
                 sandbox_manager = local_sandbox_manager(settings, root)
             else:
                 sandbox_manager = SandboxManager(settings)
+        self._settings = settings
         self._sandbox_manager = sandbox_manager
         self._local_enabled = settings is not None and settings.local_mode_enabled
         self._runs: dict[str, RunState] = {}
@@ -174,6 +176,11 @@ class RunManager:
         content: str,
         mode: str = "sandbox",
         workspace_dir: str | None = None,
+        *,
+        trigger: str = "user",
+        parent_session_id: str | None = None,
+        parent_agent_id: str | None = None,
+        call_depth: int = 0,
     ):
         """校验归属/串行 → 准备工作区 → 建 run → 后台 task。返回 (session_id, run_id)。"""
         out_session_id = session_id if session_id is not None else ChatSession.new_id()
@@ -186,7 +193,9 @@ class RunManager:
                     setup = await user_setup(
                         s, user_id=user_id, agent_id=agent_id, session_id=session_id, out_session_id=out_session_id,
                         mode=mode, workspace_dir=workspace_dir, active_by_session=self._active_by_session,
-                        local_enabled=self._local_enabled,
+                        local_enabled=self._local_enabled, trigger=trigger,
+                        parent_session_id=parent_session_id, parent_agent_id=parent_agent_id,
+                        call_depth=call_depth,
                     )
                 async with setup.workspace_lease:
                     started = await self._start_run_locked(setup, content, lease)
@@ -203,12 +212,21 @@ class RunManager:
         )
 
     def _registry_for(self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str):
+        async def _publish_tool_meta(tool_call_id: str, meta: dict) -> None:
+            state = self._runs.get(run_id)
+            if state is not None and not state.finished:
+                await self._stream.publish(state, ToolMetaEvent(id=tool_call_id, meta=meta))
+
         return self._registry or build_registry(
             prepared.workspace, prepared.catalog,
             ExecutionContext(
                 user_id=setup.user_id, agent_id=setup.agent_id, session_id=setup.session_id,
-                run_id=run_id, workspace=prepared.workspace, task_manager=self._task_manager,
-                sandbox_handle=prepared.sandbox_handle,
+                run_id=run_id, mode=setup.mode, call_depth=setup.call_depth,
+                workspace=prepared.workspace, task_manager=self._task_manager,
+                sandbox_handle=prepared.sandbox_handle, on_tool_meta=_publish_tool_meta,
+                orchestration_targets=setup.orchestration_targets,
+                settings=self._settings,
+                a2a_http_client_factory=self._a2a_http_client_factory,
             ),
         )
 
@@ -237,7 +255,7 @@ class RunManager:
                     initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
                     run = await store.create_run(
                         s, setup.session, prompt=content, initial_messages=initial_msgs,
-                        trigger="user", deliver_task_ids=[t.id for t in undelivered] or None,
+                        trigger=setup.trigger, deliver_task_ids=[t.id for t in undelivered] or None,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                     )
                     messages = prefix + setup.history + initial_msgs
@@ -246,6 +264,8 @@ class RunManager:
                         s, user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid,
                         title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
                         mode=setup.mode, workspace_dir=setup.workspace_dir,
+                        trigger=setup.trigger, parent_session_id=setup.parent_session_id,
+                        parent_agent_id=setup.parent_agent_id,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                     )
             # commit/close 后到注册之间不能再有 await,否则可能留下没有执行句柄的 running 行。
@@ -485,8 +505,16 @@ class RunManager:
             await state.workspace_lease.aclose()
 
     async def _do_finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
-        """终局执行体:回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
+        """终局执行体:max_turns 停后台任务 → 回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
         published = False
+        if status == "failed" and is_max_turns_error(error):
+            # 触发 max_turns 失控保险丝:禁止随后被后台任务再次唤醒,并在释放 running 状态前停掉运行中的后台任务。
+            state.suppress_idle_wakeup = True
+            if self._task_manager is not None:
+                try:
+                    await self._task_manager.cancel_session_tasks(state.session_id)
+                except Exception:
+                    logger.warning("failed to cancel background tasks after max_turns for session %s", state.session_id, exc_info=True)
         try:
             # AGENTS.md 回写必须在翻状态/摘注册表前完成,避免下一 run 在旧回写落定前启动;
             # sync_up 内部已吞失败留脏待补交,这里兜底保证终局不被回写拖死

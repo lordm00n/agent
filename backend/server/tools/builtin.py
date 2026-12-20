@@ -13,19 +13,24 @@ from .read import make_read_tool
 from .registry import ToolRegistry
 from .write import make_write_tool
 
-# skills 是独立领域包,这里只做注册
+# skills / a2a 是独立领域包,这里只做注册
+from ..a2a.tool import make_a2a_call_agent_tool
 from ..skills.tool import make_skill_tool
 
 
 def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
     """组装一个 run 的 registry:内置工具绑定到该 run 的 workspace。"""
-    dispatcher = ToolDispatcher(context or ExecutionContext(workspace=workspace))
+    ctx = context or ExecutionContext(workspace=workspace)
+    dispatcher = ToolDispatcher(ctx)
     reg = ToolRegistry(dispatcher)
     reg.register(make_read_tool(workspace))
     reg.register(make_bash_tool(workspace))
     reg.register(make_edit_tool(workspace))
     reg.register(make_write_tool(workspace))
     reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
+    # 仅 Sandbox 模式且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
+    if ctx.mode == "sandbox" and ctx.orchestration_targets:
+        reg.register(make_a2a_call_agent_tool(ctx))
     # codemode 最后注册:快照含其余全部工具(不含自身,防递归),嵌套调用走同一 dispatcher
     reg.register(make_codemode_tool(workspace, dispatcher, list(dispatcher.tools.values())))
     return reg

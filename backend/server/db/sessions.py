@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
 from server.db import tasks as task_store
-from server.db.models import ChatSession, Compaction, Message, Run
+from server.db.models import Agent, ChatSession, Compaction, Message, Run
 from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
 
 
@@ -21,6 +21,9 @@ async def create_session_and_run(
     mode: str = "sandbox",
     workspace_dir: str | None = None,
     *,
+    trigger: str = "user",
+    parent_session_id: str | None = None,
+    parent_agent_id: str | None = None,
     run_id: str | None = None,
     owner_instance_id: str = "",
     seqs_out: list[int] | None = None,
@@ -39,11 +42,15 @@ async def create_session_and_run(
         title=title,
         mode=mode,
         workspace_dir=workspace_dir,
+        trigger=trigger,
+        parent_session_id=parent_session_id,
+        parent_agent_id=parent_agent_id,
     )
     run = Run(
         id=run_id or Run.new_id(),
         session_id=sess.id,
         seq=1,
+        trigger=trigger,
         prompt=prompt,
         status="running",
         owner_instance_id=owner_instance_id,
@@ -120,6 +127,34 @@ async def get_owned_run(session: AsyncSession, user_id: str, run_id: str):
 async def list_runs(session: AsyncSession, session_id: str) -> list[Run]:
     result = await session.execute(select(Run).where(Run.session_id == session_id).order_by(Run.seq))
     return list(result.scalars())
+
+
+async def resolve_session_origins(session: AsyncSession, sessions: list[ChatSession]) -> dict[str, dict]:
+    """批量解析 A2A 子会话的主会话标题、存在性与主 Agent 名称(避免 N+1 查询)。"""
+    a2a_sessions = [s for s in sessions if s.trigger == "a2a"]
+    if not a2a_sessions:
+        return {}
+    parent_sids = {s.parent_session_id for s in a2a_sessions if s.parent_session_id}
+    parent_aids = {s.parent_agent_id for s in a2a_sessions if s.parent_agent_id}
+    parent_titles: dict[str, str] = {}
+    if parent_sids:
+        rows = (
+            await session.execute(select(ChatSession.id, ChatSession.title).where(ChatSession.id.in_(parent_sids)))
+        ).all()
+        parent_titles = {sid: title for sid, title in rows}
+    parent_agents: dict[str, str] = {}
+    if parent_aids:
+        rows = (await session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(parent_aids)))).all()
+        parent_agents = {aid: name for aid, name in rows}
+    origins: dict[str, dict] = {}
+    for s in a2a_sessions:
+        exists = bool(s.parent_session_id and s.parent_session_id in parent_titles)
+        origins[s.id] = {
+            "parent_agent_name": parent_agents.get(s.parent_agent_id) if s.parent_agent_id else None,
+            "parent_session_title": parent_titles.get(s.parent_session_id) if exists else None,
+            "parent_session_exists": exists,
+        }
+    return origins
 
 
 async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | None = None):

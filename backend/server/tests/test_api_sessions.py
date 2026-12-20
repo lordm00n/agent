@@ -580,3 +580,46 @@ async def test_client_disconnect_right_after_start_run_cleans_up_draft_and_cance
         assert len(runs) == 2 and runs[-1].status == "cancelled"
         assert await store.has_running_run(s, existing.id) is False
 
+
+# A2A 子会话在列表与详情返回完整来源字段;原主会话删除后 parent_session_exists 置 False 且不报错
+async def test_a2a_session_origin_fields_and_deleted_parent_fallback(session_factory, tmp_path):
+    app, user, parent_agent = await _app(session_factory, FakeLLM([]), tmp_path)
+    async with session_factory() as s:
+        child_agent = await agent_store.create_agent(s, name="reviewer")
+        parent_sess, parent_run = await store.create_session_and_run(
+            s, user_id=user.id, agent_id=parent_agent.id, title="并行代码审查", prompt="审查",
+            initial_messages=[{"role": "user", "content": "审查"}],
+        )
+        await store.finish_run(s, parent_run.id, "completed")
+        child_sess, child_run = await store.create_session_and_run(
+            s, user_id=user.id, agent_id=child_agent.id, title="审查 loop.py", prompt="审查 loop.py",
+            initial_messages=[{"role": "user", "content": "审查 loop.py"}],
+            trigger="a2a", parent_session_id=parent_sess.id, parent_agent_id=parent_agent.id,
+        )
+        await store.finish_run(s, child_run.id, "completed")
+
+    async with _client(app) as client:
+        listed = {s["id"]: s for s in (await client.get("/api/v1/sessions")).json()}
+        assert listed[parent_sess.id]["trigger"] == "user"
+        assert listed[parent_sess.id]["parent_session_id"] is None
+        assert listed[child_sess.id]["trigger"] == "a2a"
+        assert listed[child_sess.id]["parent_session_id"] == parent_sess.id
+        assert listed[child_sess.id]["parent_agent_id"] == parent_agent.id
+        assert listed[child_sess.id]["parent_agent_name"] == "bot"
+        assert listed[child_sess.id]["parent_session_title"] == "并行代码审查"
+        assert listed[child_sess.id]["parent_session_exists"] is True
+
+        detail = (await client.get(f"/api/v1/sessions/{child_sess.id}")).json()
+        assert detail["trigger"] == "a2a"
+        assert detail["parent_session_exists"] is True
+        assert detail["parent_session_title"] == "并行代码审查"
+
+        # 删除主会话后,子会话仍可正常查询且返回 parent_session_exists=False
+        assert (await client.delete(f"/api/v1/sessions/{parent_sess.id}")).status_code == 204
+        detail_after = (await client.get(f"/api/v1/sessions/{child_sess.id}")).json()
+        assert detail_after["parent_session_id"] == parent_sess.id
+        assert detail_after["parent_session_exists"] is False
+        assert detail_after["parent_session_title"] is None
+        assert detail_after["parent_agent_name"] == "bot"
+
+

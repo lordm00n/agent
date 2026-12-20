@@ -79,8 +79,16 @@ class Settings:
     s3_prefix: str = "agent/"
     server_host: str = "127.0.0.1"
     server_port: int = 8000
+    a2a_base_url: str = ""
+    a2a_max_depth: int = 3
+
+    @property
+    def resolved_a2a_base_url(self) -> str:
+        return (self.a2a_base_url.strip() or f"http://{self.server_host}:{self.server_port}").rstrip("/")
 
     def __post_init__(self):
+        if self.a2a_max_depth <= 0:
+            raise ValueError("A2A_MAX_DEPTH must be positive")
         if self.sandbox_handle_cache_size <= 0:
             raise ValueError("SANDBOX_HANDLE_CACHE_SIZE must be positive")
         if self.sandbox_handle_idle_seconds <= 0:
@@ -190,4 +198,6 @@ def load_settings() -> Settings:
         s3_prefix=os.environ.get("S3_PREFIX") or "agent/",
         server_host=os.environ.get("SERVER_HOST", "").strip() or Settings.server_host,
         server_port=_bounded_int("SERVER_PORT", Settings.server_port, maximum=65535),
+        a2a_base_url=os.environ.get("A2A_BASE_URL", "").strip(),
+        a2a_max_depth=_bounded_int("A2A_MAX_DEPTH", Settings.a2a_max_depth),
     )

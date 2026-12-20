@@ -40,7 +40,10 @@ class ToolRegistry:
         """Run a tool via dispatcher; every failure becomes an error JSON string for the model."""
         outcome = await self._dispatcher.dispatch(name, args, tool_call_id=tool_call_id)
         if not outcome.ok:
-            return _error(outcome.error or f"tool {name} failed")
+            payload: dict = {"error": outcome.error or f"tool {name} failed"}
+            if outcome.meta:
+                payload["meta"] = outcome.meta
+            return json.dumps(payload, ensure_ascii=False)
         if outcome.backgrounded:
             return json.dumps(outcome.value, ensure_ascii=False)
         return json.dumps({"result": outcome.value}, ensure_ascii=False)

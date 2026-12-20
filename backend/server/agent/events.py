@@ -23,6 +23,12 @@ class ToolEndEvent:
 
 
 @dataclass
+class ToolMetaEvent:
+    id: str
+    meta: dict
+
+
+@dataclass
 class CompactionStartEvent:
     pass
 
@@ -48,7 +54,7 @@ class CancelledEvent:
 
 
 AgentEvent = (
-    TextDeltaEvent | ToolStartEvent | ToolEndEvent | CompactionStartEvent
+    TextDeltaEvent | ToolStartEvent | ToolEndEvent | ToolMetaEvent | CompactionStartEvent
     | CompactionEndEvent | DoneEvent | ErrorEvent | CancelledEvent
 )
 
@@ -56,6 +62,7 @@ _TYPE_NAMES = {
     TextDeltaEvent: "text_delta",
     ToolStartEvent: "tool_start",
     ToolEndEvent: "tool_end",
+    ToolMetaEvent: "tool_meta",
     CompactionStartEvent: "compaction_start",
     CompactionEndEvent: "compaction_end",
     DoneEvent: "done",
@@ -86,6 +93,8 @@ def to_sse(event: AgentEvent, seq: int) -> str:
         payload = {"type": type_name, "seq": seq, "id": event.id, "name": event.name, "args": event.args}
     elif isinstance(event, ToolEndEvent):
         payload = {"type": type_name, "seq": seq, "id": event.id, "result": event.result}
+    elif isinstance(event, ToolMetaEvent):
+        payload = {"type": type_name, "seq": seq, "id": event.id, "meta": event.meta}
     elif isinstance(event, DoneEvent):
         payload = {"type": type_name, "seq": seq, "status": "completed"}
     elif isinstance(event, ErrorEvent):

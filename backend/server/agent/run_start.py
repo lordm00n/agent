@@ -7,6 +7,7 @@ import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 
+from server.a2a.tool import render_orchestration_section
 from server.agent.agents_md import MAX_CHARS as AGENTS_MD_MAX_CHARS
 from server.agent.agents_md import sync_down as sync_agents_md_down
 from server.agent.context import system_message
@@ -48,6 +49,11 @@ class RunSetup:
     binding_pairs: list = field(default_factory=list)
     binding: SandboxBinding | None = None
     agents_md_hash: str = ""
+    trigger: str = "user"
+    parent_session_id: str | None = None
+    parent_agent_id: str | None = None
+    call_depth: int = 0
+    orchestration_targets: list[dict] = field(default_factory=list)
     workspace_lease: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def load(self, s, agents_md_hash: str) -> None:
@@ -57,6 +63,15 @@ class RunSetup:
             bindings = await skill_store.list_agent_skills(s, self.agent_id)
             self.binding_pairs = [(skill, version) for _b, skill, version in bindings]
             self.binding = await sandbox_store.get_binding(s, self.session_id)
+            targets = await agent_store.list_orchestration_targets(s, self.agent_id)
+            self.orchestration_targets = []
+            for t in targets:
+                t_bindings = await skill_store.list_agent_skills(s, t.id)
+                self.orchestration_targets.append({
+                    "id": t.id,
+                    "name": t.name,
+                    "skills": [{"name": sk.name, "description": sk.description} for _b, sk, _v in t_bindings],
+                })
         self.agents_md_hash = agents_md_hash
 
     async def cleanup_unregistered_run(self, session_factory, run_id: str) -> None:
@@ -86,6 +101,8 @@ def _require_local_mode(enabled: bool) -> None:
 async def user_setup(
     s, *, user_id: str, agent_id: str, session_id: str | None, out_session_id: str,
     mode: str, workspace_dir: str | None, active_by_session: dict[str, str], local_enabled: bool,
+    trigger: str = "user", parent_session_id: str | None = None, parent_agent_id: str | None = None,
+    call_depth: int = 0,
 ) -> RunSetup:
     agent = await agent_store.get_agent(s, agent_id)
     if agent is None:
@@ -115,7 +132,11 @@ async def user_setup(
             raise RunBadRequest(f"workspace_dir is not configured on agent: {raw_dir}")
     else:
         workspace_dir = None
-    setup = RunSetup(out_session_id, user_id, agent_id, mode, workspace_dir, session)
+    setup = RunSetup(
+        out_session_id, user_id, agent_id, mode, workspace_dir, session,
+        trigger=trigger, parent_session_id=parent_session_id, parent_agent_id=parent_agent_id,
+        call_depth=call_depth,
+    )
     await setup.load(s, agent.agents_md_hash)
     return setup
 
@@ -144,9 +165,18 @@ class PreparedWorkspace:
     sandbox_handle: SandboxHandle | None = None
     agents_md_base: str = ""
     agents_md_remote: str = ""
+    orchestration_targets: list[dict] = field(default_factory=list)
 
     def system_prefix(self) -> list:
-        sections = [x for x in (self.agents_md_text, render_skills_section(self.catalog)) if x]
+        sections = [
+            x
+            for x in (
+                self.agents_md_text,
+                render_skills_section(self.catalog),
+                render_orchestration_section(self.orchestration_targets),
+            )
+            if x
+        ]
         system = "\n\n".join(sections)
         logger.info("assembled system prompt (%d chars):\n%s", len(system), system or "<empty>")
         return [system_message(system)] if system else []
@@ -199,7 +229,7 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
         async with session_factory() as s:
             refreshed = await agent_store.get_agent(s, agent_id)
         remote = refreshed.agents_md_hash if refreshed else setup.agents_md_hash
-        return PreparedWorkspace(workspace, catalog, text, handle, base, remote)
+        return PreparedWorkspace(workspace, catalog, text, handle, base, remote, setup.orchestration_targets)
     except RunSetupFailed:
         raise
     except SandboxUnavailable as e:

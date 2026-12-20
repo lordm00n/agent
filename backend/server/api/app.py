@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
 from server.agent.tasks import BackgroundTaskManager, TaskUnavailable
-from server.api.routes import agents, auth, health, local, sessions, skills, tasks
+from server.api.routes import a2a, agents, auth, health, local, sessions, skills, tasks
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.deadline import bounded
@@ -57,6 +57,7 @@ def create_app(
     hook_registry=None,
     redis_client=None,
     instance_id: str | None = None,
+    a2a_http_client_factory=None,
 ) -> FastAPI:
     """Wire the app; llm/registry/session_factory/sessions_store/sandbox_manager/storage/hook_registry/redis_client injectable for tests."""
     settings = settings or load_settings()
@@ -132,6 +133,7 @@ def create_app(
         task_manager=app.state.task_manager,
         instance_id=resolved_instance_id,
         redis_client=shared_redis,
+        a2a_http_client_factory=a2a_http_client_factory,
     )
     app.state.sessions = sessions_store or RedisSessionStore(shared_redis)
     app.state.workspace_root = settings.workspace_root
@@ -142,4 +144,5 @@ def create_app(
     app.include_router(tasks.router)
     app.include_router(skills.router)
     app.include_router(local.router)
+    app.include_router(a2a.router)
     return app

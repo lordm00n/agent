@@ -62,6 +62,7 @@ def serialize_task(row: BackgroundTask) -> dict:
         "tool_call_id": row.tool_call_id,
         "tool_name": row.tool_name,
         "args": row.args,
+        "meta": row.meta,
         "status": row.status,
         "result": row.result,
         "error": row.error,
@@ -104,6 +105,7 @@ class BackgroundTaskManager:
         tool_call_id: str,
         tool_name: str,
         args: dict,
+        meta: dict | None = None,
     ) -> str:
         """接管超时未完的工具协程:登记句柄 → 落库 running → 挂 watcher 顺序推送事件。"""
         task_id = BackgroundTask.new_id()
@@ -122,7 +124,7 @@ class BackgroundTaskManager:
                 row = await task_store.create_task(
                     s, task_id=task_id, session_id=session_id, user_id=user_id, agent_id=agent_id,
                     origin_run_id=origin_run_id, tool_call_id=tool_call_id, tool_name=tool_name,
-                    args=args, owner_instance_id=self._instance_id,
+                    args=args, meta=meta, owner_instance_id=self._instance_id,
                 )
                 task_payload = serialize_task(row)
         except (asyncio.CancelledError, Exception):
@@ -133,6 +135,16 @@ class BackgroundTaskManager:
             raise
         handle.watcher_task = asyncio.create_task(self._watch(handle, task_payload))
         return task_id
+
+    async def update_meta(self, task_id: str, meta: dict) -> dict | None:
+        """持久化后台任务运行期结构化元数据(如 A2A 首帧 contextId),并推 task_updated 会话事件。"""
+        async with self._db_lock, self._factory() as s:
+            row = await task_store.update_task_meta(s, task_id, meta)
+        if row is None:
+            return None
+        payload = serialize_task(row)
+        await self._emit(row.session_id, {"type": "task_updated", "task": payload})
+        return payload
 
     async def _watch(self, handle: BackgroundTaskHandle, started: dict | None) -> None:
         status = "completed"

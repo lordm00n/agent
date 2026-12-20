@@ -55,3 +55,17 @@ def test_compaction_events_to_sse():
 def test_cancelled_to_sse():
     line = to_sse(CancelledEvent(), 6)
     assert line == 'data: {"type": "cancelled", "seq": 6}\n\n'
+
+
+# tool_meta 事件:A2A 首帧拿到 contextId 后实时透传给前端,支持 encode/decode 跨实例重放
+def test_tool_meta_to_sse_and_codec():
+    from server.agent.events import ToolMetaEvent, decode_event, encode_event
+
+    ev = ToolMetaEvent(
+        id="call_a2a",
+        meta={"target_agent_id": "a2", "target_agent_name": "审查专家", "context_id": "s2", "task_id": "r2"},
+    )
+    line = to_sse(ev, 7)
+    assert '"type": "tool_meta"' in line and '"seq": 7' in line and '"context_id": "s2"' in line
+    assert decode_event(encode_event(ev)) == ev
+

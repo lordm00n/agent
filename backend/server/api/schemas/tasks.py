@@ -14,6 +14,7 @@ class BackgroundTaskOut(BaseModel):
     tool_call_id: str
     tool_name: str
     args: dict
+    meta: dict | None = None
     status: str
     result: str | None = None
     error: str | None = None

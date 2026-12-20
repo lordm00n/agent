@@ -468,3 +468,17 @@ async def test_parallel_batch_early_close_cancels_remaining_tools():
             if isinstance(event, ToolEndEvent):
                 break
     assert slow_cancelled is True
+
+
+# 场景 21:工具调用前模型只输出空白字符(如 "\n\n")时,落库 assistant.content 归 None,不留空白消息
+async def test_whitespace_only_assistant_text_before_tool_call_stored_as_none():
+    llm = FakeLLM([
+        [TextDelta("\n\n  "), *_tool_call_events()],
+        [TextDelta("完成"), Finish(reason="stop")],
+    ])
+    messages = [{"role": "user", "content": "x"}]
+    events = await _collect(agent_loop(messages, llm, _ping_registry()))
+    assert isinstance(events[-1], DoneEvent)
+    assert messages[1]["role"] == "assistant"
+    assert messages[1]["content"] is None
+

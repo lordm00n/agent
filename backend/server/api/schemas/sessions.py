@@ -32,6 +32,12 @@ class SessionSummaryOut(BaseModel):
     title: str
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
+    trigger: str = "user"
+    parent_session_id: str | None = None
+    parent_agent_id: str | None = None
+    parent_agent_name: str | None = None
+    parent_session_title: str | None = None
+    parent_session_exists: bool | None = None
     created_at: datetime
     updated_at: datetime
     latest_run_status: str | None = None
@@ -62,6 +68,12 @@ class SessionDetailOut(BaseModel):
     title: str
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
+    trigger: str = "user"
+    parent_session_id: str | None = None
+    parent_agent_id: str | None = None
+    parent_agent_name: str | None = None
+    parent_session_title: str | None = None
+    parent_session_exists: bool | None = None
     created_at: datetime
     updated_at: datetime
     runs: list[RunOut] = []

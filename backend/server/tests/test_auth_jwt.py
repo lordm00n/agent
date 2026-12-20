@@ -28,3 +28,15 @@ def test_expired_token_rejected():
     token = issue_token(SECRET, "user-1", -1)
     with pytest.raises(Exception):
         parse_token(SECRET, token)
+
+
+# A2A 内部短时效 JWT:携带 typ="a2a" 与 sub=user_id,可正常验签解析且不依赖登录白名单
+def test_issue_a2a_token_roundtrip():
+    from server.auth.jwt import issue_a2a_token
+
+    token = issue_a2a_token(SECRET, "user-1", ttl_secs=120)
+    payload = parse_token(SECRET, token)
+    assert payload["sub"] == "user-1"
+    assert payload["typ"] == "a2a"
+    assert payload["jti"]
+

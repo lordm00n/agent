@@ -30,6 +30,11 @@ TRUNCATED_ERROR = (
 )
 
 
+def is_max_turns_error(error: str | None) -> bool:
+    """判定错误是否来自 agent_loop 的 max_turns 失控保险丝。"""
+    return bool(error and error.startswith("max turns (") and error.endswith(") exceeded"))
+
+
 def _assemble(calls: dict[int, dict]) -> list[tuple[str, str, str]]:
     """把按 index 累积的流式分片拼成完整调用,返回 (id, name, raw_args) 列表。
 
@@ -106,9 +111,9 @@ async def agent_loop(
                         finish_total_tokens = total_tokens
 
             # 流结束:先拼出完整回答文本,再把本轮(连同工具调用)写入历史。
-            # 注意 OpenAI 协议要求 arguments 是 JSON 字符串,assistant_message 负责编码;
-            # 这条消息必须入历史,下一轮模型才知道自己发过什么调用。
-            content = "".join(text_parts) or None
+            # 纯空白文本(如模型在 tool_call 前吐出的 "\n\n")按空内容处理,不留空白 assistant 消息。
+            raw_content = "".join(text_parts)
+            content = raw_content if raw_content.strip() else None
             pending = [
                 (id, name, raw, *_parse_args(raw)) for id, name, raw in _assemble(calls)
             ]

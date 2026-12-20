@@ -140,3 +140,25 @@ def test_load_settings_s3_config(monkeypatch):
     assert s.s3_secret_key == "sk-test"
     assert s.s3_bucket == "test-bucket"
     assert s.s3_prefix == "custom/"
+
+
+# A2A 编排配置:默认 a2a_base_url 为空(解析为 server_host:server_port),a2a_max_depth 默认 3 且拒绝非正数
+def test_load_settings_a2a_config(monkeypatch):
+    _required_env(monkeypatch)
+    monkeypatch.delenv("A2A_BASE_URL", raising=False)
+    monkeypatch.delenv("A2A_MAX_DEPTH", raising=False)
+    s = load_settings()
+    assert s.a2a_base_url == ""
+    assert s.resolved_a2a_base_url == "http://127.0.0.1:8000"
+    assert s.a2a_max_depth == 3
+
+    monkeypatch.setenv("A2A_BASE_URL", "http://agent-svc:9000/")
+    monkeypatch.setenv("A2A_MAX_DEPTH", "5")
+    s2 = load_settings()
+    assert s2.resolved_a2a_base_url == "http://agent-svc:9000"
+    assert s2.a2a_max_depth == 5
+
+    monkeypatch.setenv("A2A_MAX_DEPTH", "0")
+    with pytest.raises(ValueError, match="A2A_MAX_DEPTH"):
+        load_settings()
+

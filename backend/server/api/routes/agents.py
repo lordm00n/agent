@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server.agent.agents_md import fetch_agents_md, publish_agents_md
 from server.api.deps import get_current_user, get_session, require_local_mode
 from server.api.library_errors import library_errors
-from server.api.schemas.agents import AgentCreate, AgentOut, AgentUpdate
+from server.api.schemas.agents import AgentCreate, AgentOut, AgentUpdate, OrchestrationTargetOut
 from server.api.schemas.skills import SkillBindingOut
 from server.db import agents as store
 from server.db import skills as skill_store
@@ -27,6 +27,7 @@ def _storage(request: Request):
 async def _out(session: AsyncSession, agent, agents_md: str | None = None, *, current=False) -> AgentOut:
     bindings = await skill_store.list_agent_skills(session, agent.id, current=current)
     local_dirs = await store.list_local_dirs(session, agent.id, current=current)
+    targets = await store.list_orchestration_targets(session, agent.id, current=current)
     return AgentOut(
         id=agent.id, name=agent.name, agents_md_hash=agent.agents_md_hash, agents_md=agents_md,
         is_default=agent.is_default,
@@ -36,6 +37,7 @@ async def _out(session: AsyncSession, agent, agents_md: str | None = None, *, cu
             for _b, skill, version in bindings
         ],
         local_dirs=local_dirs,
+        orchestration_targets=[OrchestrationTargetOut(agent_id=t.id, name=t.name) for t in targets],
     )
 
 
@@ -53,6 +55,8 @@ async def create_agent(req: AgentCreate, request: Request, session: AsyncSession
                 await skill_store.replace_agent_skills(session, agent_id, [s.model_dump() for s in req.skills])
             if local_dirs:
                 await store.replace_local_dirs(session, agent_id, local_dirs, commit=False)
+            if req.orchestration_targets:
+                await store.replace_orchestrations(session, agent_id, req.orchestration_targets, commit=False)
             return await _out(session, agent, agents_md=req.agents_md or None, current=True)
 
 
@@ -106,6 +110,8 @@ async def patch_agent(agent_id: str, req: AgentUpdate, request: Request, session
                 await skill_store.replace_agent_skills(session, agent_id, [s.model_dump() for s in req.skills])
             if local_dirs is not None:
                 await store.replace_local_dirs(session, agent_id, validate_local_dirs(local_dirs), commit=False)
+            if req.orchestration_targets is not None:
+                await store.replace_orchestrations(session, agent_id, req.orchestration_targets, commit=False)
             return await _out(session, agent, agents_md=agents_md, current=True)
 
 

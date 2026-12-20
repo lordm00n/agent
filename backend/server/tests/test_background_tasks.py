@@ -1007,3 +1007,128 @@ async def test_cancel_run_stops_parallel_backgroundable_tool_before_adopt(sessio
     await tm.shutdown()
 
 
+# 场景 19:background_tasks.meta 支持创建写入、update_task_meta 增量更新与 serialize_task 透传
+async def test_background_task_meta_roundtrip(db_session):
+    from server.agent.tasks import serialize_task
+
+    sess, run = await session_store.create_session_and_run(
+        db_session, user_id="u1", agent_id="a1", title="t", prompt="q",
+        initial_messages=[{"role": "user", "content": "q"}],
+    )
+    meta = {
+        "target_agent_id": "a2",
+        "target_agent_name": "代码审查专家",
+        "context_id": "child-sess-1",
+        "task_id": "child-run-1",
+    }
+    t = await task_store.create_task(
+        db_session, session_id=sess.id, user_id="u1", agent_id="a1",
+        origin_run_id=run.id, tool_call_id="c1", tool_name="a2a_call_agent",
+        args={"target_agent_id": "a2", "task": "review"}, meta=meta,
+    )
+    assert t.meta == meta
+    assert serialize_task(t)["meta"] == meta
+
+    updated_meta = {**meta, "context_id": "child-sess-2"}
+    updated = await task_store.update_task_meta(db_session, t.id, updated_meta)
+    assert updated is not None and updated.meta == updated_meta
+
+
+# 场景 20:触发 max turns 上限时自动取消会话内运行中的 BackgroundTask,且不因已终局后台任务再次唤醒 Agent
+async def test_max_turns_exceeded_cancels_background_tasks_and_suppresses_wakeup(session_factory, tmp_path, monkeypatch):
+    from server.agent import loop as loop_mod
+    from server.agent.runner import RunManager
+    from server.agent.tasks import BackgroundTaskManager
+    from server.auth.password import hash_password
+    from server.db import agents as agent_store
+    from server.db import users as user_store
+    from server.llm.openai_client import Finish, ToolCallDelta
+    from server.tools.dispatcher import ExecutionContext, Tool, ToolDispatcher
+    from server.tools.registry import ToolRegistry
+
+    # 把默认 max_turns 压小到 3 轮快速触发上限保险丝
+    orig_loop = loop_mod.agent_loop
+    monkeypatch.setattr(
+        "server.agent.runner.agent_loop",
+        lambda *a, **kw: orig_loop(*a, max_turns=3, **kw),
+    )
+
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "max-turns-u", hash_password("password123"))
+        agent = await agent_store.create_agent(s, name="bot")
+        sess, init_run = await session_store.create_session_and_run(
+            s, user_id=user.id, agent_id=agent.id, session_id="sess-max-turns", title="t", prompt="init",
+            initial_messages=[{"role": "user", "content": "init"}],
+        )
+        await session_store.finish_run(s, init_run.id, "completed")
+
+    tm = BackgroundTaskManager(session_factory)
+    bg_started = asyncio.Event()
+    quick_finished = asyncio.Event()
+    bg_cancelled = False
+
+    async def endless_bg(_args):
+        nonlocal bg_cancelled
+        bg_started.set()
+        try:
+            await asyncio.sleep(30)
+            return {"never": True}
+        except asyncio.CancelledError:
+            bg_cancelled = True
+            raise
+
+    async def quick_bg(_args):
+        await asyncio.sleep(0.05)
+        quick_finished.set()
+        return {"ok": True}
+
+    class RunawayLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def stream(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                # 第 1 轮派发一个会先于 max_turns 完成的后台任务 + 一个持续运行的长后台任务
+                yield ToolCallDelta(0, "c_quick", "quick_bg", "{}")
+                yield ToolCallDelta(1, "c_endless", "endless_bg", "{}")
+                yield Finish("tool_calls")
+            else:
+                if self.calls == 2:
+                    # 等 quick_bg 在 run 仍忙时落库 completed,验证 max_turns 后也不会被 on_session_idle 唤醒
+                    await quick_finished.wait()
+                    await asyncio.sleep(0.05)
+                # 后续轮次持续调工具直到撞穿 max_turns=3
+                yield ToolCallDelta(0, f"c_loop_{self.calls}", "noop", "{}")
+                yield Finish("tool_calls")
+
+    disp = ToolDispatcher(ExecutionContext(
+        user_id=user.id, agent_id=agent.id, session_id=sess.id, run_id="r", task_manager=tm,
+    ))
+    disp.register(Tool(name="quick_bg", description="q", parameters={"type": "object"}, fn=quick_bg, execution_mode="parallel", backgroundable=True, background_timeout=0.02))
+    disp.register(Tool(name="endless_bg", description="e", parameters={"type": "object"}, fn=endless_bg, execution_mode="parallel", backgroundable=True, background_timeout=0.02))
+    disp.register(Tool(name="noop", description="n", parameters={"type": "object"}, fn=lambda _a: "ok", execution_mode="parallel"))
+
+    llm = RunawayLLM()
+    rm = RunManager(session_factory=session_factory, llm=llm, registry=ToolRegistry(disp), workspace_root=str(tmp_path), task_manager=tm)
+
+    _, r_fail = await rm.start_run(user.id, agent.id, sess.id, "开始死循环")
+    async for _ in rm.subscribe(r_fail):
+        pass
+
+    # 等待一小段时间确认不会再产生 task_wakeup run
+    await asyncio.sleep(0.15)
+    assert bg_cancelled is True
+    async with session_factory() as s:
+        runs = await session_store.list_runs(s, sess.id)
+        tasks = await task_store.list_session_tasks(s, sess.id)
+    assert len(runs) == 2  # init_run + r_fail,绝无第 3 条 task_wakeup run
+    assert runs[-1].status == "failed" and "max turns" in (runs[-1].error or "")
+    by_name = {t.tool_name: t for t in tasks}
+    assert by_name["quick_bg"].status == "completed" and by_name["quick_bg"].notice_delivered is False
+    assert by_name["endless_bg"].status == "cancelled"
+    await tm.shutdown()
+
+
+
+
