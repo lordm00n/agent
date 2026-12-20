@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react'
 import {
   ArrowUpRight,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
   CircleAlert,
@@ -16,11 +17,23 @@ import {
   Square,
   Terminal,
   Wrench,
+  X,
 } from 'lucide-react'
 
-import { formatElapsed } from '@/lib/chat-state'
+import { formatDurationMs, formatElapsed } from '@/lib/chat-state'
 import type { BackgroundTask } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+function formatTaskDuration(task: BackgroundTask, nowMs: number): string {
+  if (task.status !== 'running' && task.finished_at) {
+    const start = Date.parse(task.created_at)
+    const end = Date.parse(task.finished_at)
+    if (!Number.isNaN(start) && !Number.isNaN(end)) {
+      return formatDurationMs(Math.max(0, end - start))
+    }
+  }
+  return formatElapsed(task.created_at, nowMs)
+}
 
 function summarizeTask(task: BackgroundTask): string {
   if (task.tool_name === 'a2a_call_agent') {
@@ -61,13 +74,23 @@ export function BackgroundTasksBar({
   const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
 
+  const runningCount = tasks.filter((t) => t.status === 'running').length
+  const pendingCount = tasks.length - runningCount
+
   useEffect(() => {
-    if (tasks.length === 0) return
+    if (runningCount === 0) return
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [tasks.length])
+  }, [runningCount])
 
   if (tasks.length === 0) return null
+
+  const headerTitle =
+    runningCount > 0 && pendingCount > 0
+      ? `后台运行中 · ${runningCount} 个任务（${pendingCount} 个待唤醒）`
+      : runningCount > 0
+        ? `后台运行中 · ${runningCount} 个任务`
+        : `等待唤醒 Agent · ${pendingCount} 个任务已结束`
 
   const handleCancel = async (taskId: string) => {
     if (cancellingIds[taskId]) return
@@ -109,14 +132,14 @@ export function BackgroundTasksBar({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground" />
           <span className="shrink-0 text-xs font-semibold text-foreground">
-            后台运行中 · {tasks.length} 个任务
+            {headerTitle}
           </span>
           <span className="shrink-0 text-xs text-neutral-300">|</span>
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
             {firstSummary}
           </span>
           <span className="shrink-0 font-mono text-xs text-neutral-400">
-            {formatElapsed(first.created_at, nowMs)}
+            {formatTaskDuration(first, nowMs)}
           </span>
         </div>
         <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-neutral-600">
@@ -134,12 +157,12 @@ export function BackgroundTasksBar({
         <div className="flex items-center gap-1.5">
           <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground" />
           <span className="text-xs font-semibold text-foreground">
-            后台运行中 · {tasks.length} 个任务
+            {headerTitle}
           </span>
         </div>
         <div className="flex items-center gap-2.5">
           <span className="hidden text-[11px] text-neutral-400 sm:inline">
-            完成后自动唤醒，可继续发送
+            {runningCount > 0 ? '完成后自动唤醒，可继续发送' : '当前回复结束后自动唤醒'}
           </span>
           <button
             type="button"
@@ -155,6 +178,7 @@ export function BackgroundTasksBar({
 
       <div className="flex flex-col gap-1.5">
         {tasks.map((task) => {
+          const isRunning = task.status === 'running'
           const isCancelling = Boolean(cancellingIds[task.id])
           const errorMsg = errors[task.id]
           const summary = summarizeTask(task)
@@ -168,7 +192,13 @@ export function BackgroundTasksBar({
               )}
             >
               <div className="flex items-center gap-2">
-                <ToolIcon name={task.tool_name} />
+                {isRunning ? (
+                  <ToolIcon name={task.tool_name} />
+                ) : task.status === 'completed' ? (
+                  <Check className="size-3.5 shrink-0 text-green-600" />
+                ) : (
+                  <X className="size-3.5 shrink-0 text-destructive" />
+                )}
                 <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
                   {task.tool_name}
                 </span>
@@ -179,7 +209,7 @@ export function BackgroundTasksBar({
                   {summary}
                 </span>
                 <span className="shrink-0 font-mono text-xs text-neutral-400">
-                  {formatElapsed(task.created_at, nowMs)}
+                  {formatTaskDuration(task, nowMs)}
                 </span>
                 {childSessionId && onOpenSession && (
                   <button
@@ -191,29 +221,42 @@ export function BackgroundTasksBar({
                     <ArrowUpRight className="size-3" />
                   </button>
                 )}
-                <button
-                  type="button"
-                  disabled={isCancelling}
-                  onClick={() => void handleCancel(task.id)}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
-                    isCancelling
-                      ? 'cursor-not-allowed border-border bg-muted text-neutral-400'
-                      : 'border-neutral-300 bg-card text-neutral-600 hover:border-foreground hover:text-foreground',
-                  )}
-                >
-                  {isCancelling ? (
-                    <>
-                      <LoaderCircle className="size-3 animate-spin" />
-                      终止中…
-                    </>
-                  ) : (
-                    <>
-                      <Square className="size-2.5 fill-current" />
-                      终止
-                    </>
-                  )}
-                </button>
+                {isRunning ? (
+                  <button
+                    type="button"
+                    disabled={isCancelling}
+                    onClick={() => void handleCancel(task.id)}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                      isCancelling
+                        ? 'cursor-not-allowed border-border bg-muted text-neutral-400'
+                        : 'border-neutral-300 bg-card text-neutral-600 hover:border-foreground hover:text-foreground',
+                    )}
+                  >
+                    {isCancelling ? (
+                      <>
+                        <LoaderCircle className="size-3 animate-spin" />
+                        终止中…
+                      </>
+                    ) : (
+                      <>
+                        <Square className="size-2.5 fill-current" />
+                        终止
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <span
+                    className={cn(
+                      'shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium',
+                      task.status === 'completed'
+                        ? 'border-border bg-muted text-neutral-600'
+                        : 'border-destructive/30 bg-destructive/5 text-destructive',
+                    )}
+                  >
+                    {task.status === 'completed' ? '已完成 · 等待唤醒' : '失败 · 等待唤醒'}
+                  </span>
+                )}
               </div>
               {errorMsg && (
                 <div

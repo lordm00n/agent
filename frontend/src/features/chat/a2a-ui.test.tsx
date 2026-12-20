@@ -212,6 +212,47 @@ it('shows jump button in BackgroundTasksBar for a2a_call_agent tasks with contex
   }
 })
 
+// 场景 4.5:BackgroundTasksBar 对已完成但尚未唤醒的后台任务展示「已完成 · 等待唤醒」(隐藏终止按钮,保留 A2A 跳转)
+it('renders pending-wakeup completed tasks in BackgroundTasksBar without cancel button', async () => {
+  const onOpen = vi.fn()
+  const completedPending: BackgroundTask = {
+    id: 'bg-pending',
+    session_id: 's-parent',
+    origin_run_id: 'r1',
+    tool_call_id: 'c1',
+    tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a2', task: '审查并发锁' },
+    meta: {
+      target_agent_id: 'a2',
+      target_agent_name: '代码审查专家',
+      context_id: 's-child',
+      task_id: 'r-child',
+    },
+    status: 'completed',
+    result: '{"status":"completed"}',
+    error: null,
+    wakeup_run_id: null,
+    notice_delivered: false,
+    created_at: '2026-12-20T10:00:00Z',
+    finished_at: '2026-12-20T10:00:12Z',
+  }
+  const m = mount(
+    <BackgroundTasksBar tasks={[completedPending]} onCancelTask={async () => {}} onOpenSession={onOpen} />,
+  )
+  try {
+    await m.render()
+    expect(m.el.textContent).toContain('等待唤醒 Agent')
+    expect(m.el.textContent).toContain('已完成 · 等待唤醒')
+    expect(m.el.textContent).toContain('00:12')
+    expect(m.el.textContent).not.toContain('终止')
+    const jump = Array.from(m.el.querySelectorAll('button')).find((b) => b.textContent?.includes('查看对话'))!
+    await act(async () => jump.click())
+    expect(onOpen).toHaveBeenCalledWith('s-child')
+  } finally {
+    await m.unmount()
+  }
+})
+
 // 场景 5:ChatPage 双向跳转 —— 主会话点击 A2A 卡片跳入子会话并显示来源标签,再点击来源标签跳回主会话
 it('supports bidirectional jump between parent and A2A child sessions in ChatPage', async () => {
   const parentSummary = {
@@ -374,6 +415,292 @@ it('supports bidirectional jump between parent and A2A child sessions in ChatPag
     })
     expect(m.el.querySelector('[role="alert"]')).toBeNull()
     expect(m.el.textContent).toContain('已派发代码审查专家。')
+  } finally {
+    await m.unmount()
+  }
+})
+
+// 场景 6:离开主会话查看子会话期间,主会话后台任务 1 完成并唤醒发起了后台任务 2;
+// 用户从左侧边栏切回已加载过的主会话时,必须重新拉取 DB 最新状态(清掉已完成任务 1,展示唤醒分隔条与新 A2A 卡片 2)
+it('reloads stale session detail when switching back via sidebar after background wakeup', async () => {
+  let parentVersion = 1
+
+  const parentSummaryV1 = {
+    id: 's-parent',
+    agent_id: 'a-main',
+    title: '调研 tool_search_tool',
+    mode: 'sandbox',
+    trigger: 'user',
+    updated_at: '2026-12-20T10:00:00Z',
+    created_at: '2026-12-20T10:00:00Z',
+    latest_run_status: 'completed',
+    active_run_id: null,
+    running_task_count: 1,
+  }
+  const childSummary = {
+    id: 's-child-1',
+    agent_id: 'a-res',
+    title: '第一次调研',
+    mode: 'sandbox',
+    trigger: 'a2a',
+    parent_session_id: 's-parent',
+    parent_agent_id: 'a-main',
+    parent_agent_name: 'Default',
+    parent_session_title: '调研 tool_search_tool',
+    parent_session_exists: true,
+    updated_at: '2026-12-20T09:59:00Z',
+    created_at: '2026-12-20T09:59:00Z',
+    latest_run_status: 'completed',
+    active_run_id: null,
+    running_task_count: 0,
+  }
+
+  const task1Running = {
+    id: 'bg-1',
+    session_id: 's-parent',
+    origin_run_id: 'r1',
+    tool_call_id: 'call_1',
+    tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a-res', task: '第一次调研任务' },
+    meta: { target_agent_id: 'a-res', target_agent_name: 'Researcher', context_id: 's-child-1', task_id: 'cr1' },
+    status: 'running',
+    result: null,
+    error: null,
+    wakeup_run_id: null,
+    notice_delivered: false,
+    created_at: '2026-12-20T10:00:00Z',
+    finished_at: null,
+  }
+  const task1Delivered = {
+    ...task1Running,
+    status: 'completed',
+    result: JSON.stringify({ status: 'completed', target_agent_id: 'a-res', target_agent_name: 'Researcher', context_id: 's-child-1', task_id: 'cr1', summary: '已完成 · 第一次结论', output: 'ok' }),
+    wakeup_run_id: 'r2',
+    notice_delivered: true,
+    finished_at: '2026-12-20T10:02:00Z',
+  }
+  const task2Running = {
+    id: 'bg-2',
+    session_id: 's-parent',
+    origin_run_id: 'r2',
+    tool_call_id: 'call_2',
+    tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a-res', task: '第二次补充调研' },
+    meta: { target_agent_id: 'a-res', target_agent_name: 'Researcher', context_id: 's-child-2', task_id: 'cr2' },
+    status: 'running',
+    result: null,
+    error: null,
+    wakeup_run_id: null,
+    notice_delivered: false,
+    created_at: '2026-12-20T10:02:05Z',
+    finished_at: null,
+  }
+
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/events')) {
+      return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+    }
+    if (path.endsWith('/agents')) {
+      return Response.json([
+        { id: 'a-main', name: 'Default', agents_md_hash: '', is_default: true, orchestration_targets: [{ agent_id: 'a-res', name: 'Researcher' }] },
+        { id: 'a-res', name: 'Researcher', agents_md_hash: '', is_default: false, orchestration_targets: [] },
+      ])
+    }
+    if (path.endsWith('/sessions')) {
+      return Response.json([parentSummaryV1, childSummary])
+    }
+    if (path.endsWith('/sessions/s-parent')) {
+      if (parentVersion === 1) {
+        return Response.json({
+          ...parentSummaryV1,
+          runs: [
+            {
+              id: 'r1', session_id: 's-parent', seq: 1, trigger: 'user', prompt: '调研', status: 'completed', error: null, created_at: '', finished_at: '',
+              messages: [
+                { role: 'user', content: '调研' },
+                { role: 'assistant', content: '已派发第一次调研', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第一次调研任务' }) } }] },
+                { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-1', tool: 'a2a_call_agent' }) },
+              ],
+            },
+          ],
+          background_tasks: [task1Running],
+        })
+      }
+      return Response.json({
+        ...parentSummaryV1,
+        runs: [
+          {
+            id: 'r1', session_id: 's-parent', seq: 1, trigger: 'user', prompt: '调研', status: 'completed', error: null, created_at: '', finished_at: '',
+            messages: [
+              { role: 'user', content: '调研' },
+              { role: 'assistant', content: '已派发第一次调研', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第一次调研任务' }) } }] },
+              { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-1', tool: 'a2a_call_agent' }) },
+            ],
+          },
+          {
+            id: 'r2', session_id: 's-parent', seq: 2, trigger: 'task_wakeup', prompt: '', status: 'completed', error: null, created_at: '', finished_at: '',
+            messages: [
+              { role: 'user', subtype: 'task_result', content: JSON.stringify({ tasks: [{ task_id: 'bg-1', tool: 'a2a_call_agent', label: 'Researcher', tool_call_id: 'call_1', status: 'completed', duration_ms: 120000 }] }) },
+              { role: 'assistant', content: '补充第二次调研', tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第二次补充调研' }) } }] },
+              { role: 'tool', tool_call_id: 'call_2', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-2', tool: 'a2a_call_agent' }) },
+            ],
+          },
+        ],
+        background_tasks: [task1Delivered, task2Running],
+      })
+    }
+    return Response.json({ ...childSummary, runs: [], background_tasks: [] })
+  })
+
+  const m = mount(<ChatPage tabActive onNavigate={() => {}} />)
+  try {
+    await m.render()
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(m.el.textContent).toContain('第一次调研任务')
+
+    // 切到子会话
+    const childRow = Array.from(m.el.querySelectorAll('aside div.group')).find((el) =>
+      el.textContent?.includes('第一次调研'),
+    ) as HTMLElement
+    await act(async () => {
+      childRow.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // 在子会话停留期间,主会话后台已完成任务 1、唤醒并创建了任务 2
+    parentVersion = 2
+
+    // 从左侧边栏点回主会话 → 必须刷新出唤醒分隔条、第二次 A2A 卡片,且任务栏只剩任务 2
+    const parentRow = Array.from(m.el.querySelectorAll('aside div.group')).find((el) =>
+      el.textContent?.includes('调研 tool_search_tool'),
+    ) as HTMLElement
+    await act(async () => {
+      parentRow.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(m.el.textContent).toContain('已自动唤醒 Agent')
+    expect(m.el.textContent).toContain('第二次补充调研')
+    expect(m.el.textContent).toContain('后台运行中 · 1 个任务')
+  } finally {
+    await m.unmount()
+  }
+})
+
+// 场景 7:停留在主会话期间,即使错过中间的 task_finished/wakeup_run_started,
+// 收到新任务的 task_started(本地 entries 无对应 tool_call_id)时也必须立即回 DB 对齐详情与新卡片
+it('syncs session detail when session SSE receives a task whose tool card is missing locally', async () => {
+  let parentVersion = 1
+  let pushSessionEvent: ((ev: Record<string, unknown>) => void) | null = null
+
+  const parentSummary = {
+    id: 's-parent',
+    agent_id: 'a-main',
+    title: '调研',
+    mode: 'sandbox',
+    trigger: 'user',
+    updated_at: '2026-12-20T10:00:00Z',
+    created_at: '2026-12-20T10:00:00Z',
+    latest_run_status: 'completed',
+    active_run_id: null,
+    running_task_count: 1,
+  }
+  const task1Running = {
+    id: 'bg-1', session_id: 's-parent', origin_run_id: 'r1', tool_call_id: 'call_1', tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a-res', task: '第一次调研' },
+    meta: { target_agent_id: 'a-res', target_agent_name: 'Researcher', context_id: 's-c1', task_id: 'cr1' },
+    status: 'running', result: null, error: null, wakeup_run_id: null, notice_delivered: false,
+    created_at: '2026-12-20T10:00:00Z', finished_at: null,
+  }
+  const task1Done = { ...task1Running, status: 'completed', wakeup_run_id: 'r2', notice_delivered: true, finished_at: '2026-12-20T10:02:00Z' }
+  const task2Running = {
+    id: 'bg-2', session_id: 's-parent', origin_run_id: 'r2', tool_call_id: 'call_2', tool_name: 'a2a_call_agent',
+    args: { target_agent_id: 'a-res', task: '第二次补充调研' },
+    meta: { target_agent_id: 'a-res', target_agent_name: 'Researcher', context_id: 's-c2', task_id: 'cr2' },
+    status: 'running', result: null, error: null, wakeup_run_id: null, notice_delivered: false,
+    created_at: '2026-12-20T10:02:05Z', finished_at: null,
+  }
+
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/sessions/s-parent/events')) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          pushSessionEvent = (ev) => {
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(ev)}\n\n`))
+          }
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (path.endsWith('/agents')) {
+      return Response.json([
+        { id: 'a-main', name: 'Default', agents_md_hash: '', is_default: true, orchestration_targets: [{ agent_id: 'a-res', name: 'Researcher' }] },
+        { id: 'a-res', name: 'Researcher', agents_md_hash: '', is_default: false, orchestration_targets: [] },
+      ])
+    }
+    if (path.endsWith('/sessions')) return Response.json([parentSummary])
+    if (parentVersion === 1) {
+      return Response.json({
+        ...parentSummary,
+        runs: [
+          {
+            id: 'r1', session_id: 's-parent', seq: 1, trigger: 'user', prompt: '调研', status: 'completed', error: null, created_at: '', finished_at: '',
+            messages: [
+              { role: 'user', content: '调研' },
+              { role: 'assistant', content: '开始第一次', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第一次调研' }) } }] },
+              { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-1', tool: 'a2a_call_agent' }) },
+            ],
+          },
+        ],
+        background_tasks: [task1Running],
+      })
+    }
+    return Response.json({
+      ...parentSummary,
+      runs: [
+        {
+          id: 'r1', session_id: 's-parent', seq: 1, trigger: 'user', prompt: '调研', status: 'completed', error: null, created_at: '', finished_at: '',
+          messages: [
+            { role: 'user', content: '调研' },
+            { role: 'assistant', content: '开始第一次', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第一次调研' }) } }] },
+            { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-1', tool: 'a2a_call_agent' }) },
+          ],
+        },
+        {
+          id: 'r2', session_id: 's-parent', seq: 2, trigger: 'task_wakeup', prompt: '', status: 'completed', error: null, created_at: '', finished_at: '',
+          messages: [
+            { role: 'user', subtype: 'task_result', content: JSON.stringify({ tasks: [{ task_id: 'bg-1', tool: 'a2a_call_agent', label: 'Researcher', tool_call_id: 'call_1', status: 'completed' }] }) },
+            { role: 'assistant', content: '发起第二次', tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'a2a_call_agent', arguments: JSON.stringify({ target_agent_id: 'a-res', task: '第二次补充调研' }) } }] },
+            { role: 'tool', tool_call_id: 'call_2', content: JSON.stringify({ status: 'backgrounded', task_id: 'bg-2', tool: 'a2a_call_agent' }) },
+          ],
+        },
+      ],
+      background_tasks: [task1Done, task2Running],
+    })
+  })
+
+  const m = mount(<ChatPage tabActive onNavigate={() => {}} />)
+  try {
+    await m.render()
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(pushSessionEvent).not.toBeNull()
+
+    // 模拟只收到新任务的 task_started(中间事件被跳过),DB 已更新到 v2
+    parentVersion = 2
+    await act(async () => {
+      pushSessionEvent!({ type: 'task_started', task: task2Running })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(m.el.textContent).toContain('已自动唤醒 Agent')
+    expect(m.el.textContent).toContain('第二次补充调研')
+    expect(m.el.textContent).toContain('后台运行中 · 1 个任务')
   } finally {
     await m.unmount()
   }

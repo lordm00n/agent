@@ -581,6 +581,20 @@ export function formatElapsed(createdAtIso: string, nowMs = Date.now()): string 
   return formatDurationMs(Math.max(0, nowMs - started))
 }
 
+/** 后台任务栏可见项:运行中任务 + 尚未投递唤醒的已完成/失败任务(已终局但会话已 failed 且空闲时不滞留)。 */
+export function visibleBackgroundBarTasks(
+  tasks: BackgroundTask[],
+  runStatus: RunStatus | null,
+  phase: Conversation['phase'] = 'idle',
+): BackgroundTask[] {
+  const showPending = phase === 'streaming' || runStatus !== 'failed'
+  return tasks.filter(
+    (t) =>
+      t.status === 'running' ||
+      (showPending && (t.status === 'completed' || t.status === 'failed') && !t.notice_delivered),
+  )
+}
+
 /** 后台任务回执分隔条四态文案与图标语义(对齐设计规范 PFSwB / jfezy)。 */
 export function formatTaskResultSummary(
   tasks: TaskResultItem[],
@@ -589,17 +603,18 @@ export function formatTaskResultSummary(
   const suffix = wakeup ? '已自动唤醒 Agent' : '已同步至本轮上下文'
   if (tasks.length === 1) {
     const t = tasks[0]
+    const toolName = t.label ? `${t.tool} (${t.label})` : t.tool
     const dur = typeof t.duration_ms === 'number' ? ` (${formatDurationMs(t.duration_ms)})` : ''
     if (t.status === 'completed') {
-      return { icon: 'check', text: `后台任务已完成 · ${t.tool}${dur} · ${suffix}`, muted: false }
+      return { icon: 'check', text: `后台任务已完成 · ${toolName}${dur} · ${suffix}`, muted: false }
     }
     if (t.status === 'failed') {
-      return { icon: 'error', text: `后台任务失败 · ${t.tool}${dur} · ${suffix}`, muted: false }
+      return { icon: 'error', text: `后台任务失败 · ${toolName}${dur} · ${suffix}`, muted: false }
     }
     if (t.status === 'cancelled') {
-      return { icon: 'cancelled', text: `后台任务已手动终止 · ${t.tool} · 已同步至本轮上下文`, muted: true }
+      return { icon: 'cancelled', text: `后台任务已手动终止 · ${toolName} · 已同步至本轮上下文`, muted: true }
     }
-    return { icon: 'interrupted', text: `服务重启中断后台任务 · ${t.tool} · 已同步至本轮上下文`, muted: true }
+    return { icon: 'interrupted', text: `服务重启中断后台任务 · ${toolName} · 已同步至本轮上下文`, muted: true }
   }
 
   const counts = { completed: 0, failed: 0, cancelled: 0, interrupted: 0 }
@@ -611,6 +626,8 @@ export function formatTaskResultSummary(
   if (counts.failed) parts.push(`${counts.failed} 失败`)
   if (counts.cancelled) parts.push(`${counts.cancelled} 已终止`)
   if (counts.interrupted) parts.push(`${counts.interrupted} 已中断`)
+  const labels = tasks.map((t) => t.label?.trim()).filter((x): x is string => Boolean(x))
+  const detail = labels.length > 0 ? `${parts.join(' · ')}：${labels.join('、')}` : parts.join(' · ')
   const multiSuffix = wakeup ? '已合并唤醒 Agent' : '已同步至本轮上下文'
   const hasSuccess = counts.completed > 0
   const hasFailed = counts.failed > 0
@@ -618,7 +635,7 @@ export function formatTaskResultSummary(
   const muted = !hasSuccess && !hasFailed
   return {
     icon,
-    text: `${tasks.length} 个后台任务已结束（${parts.join(' · ')}）· ${multiSuffix}`,
+    text: `${tasks.length} 个后台任务已结束（${detail}）· ${multiSuffix}`,
     muted,
   }
 }

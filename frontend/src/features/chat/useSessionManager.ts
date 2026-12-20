@@ -28,7 +28,7 @@ import {
   entriesFromRuns,
   resolveAgentForNew,
 } from '@/lib/chat-state'
-import type { Agent, Conversation, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
+import type { Agent, Conversation, RunRecord, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
 
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
 const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
@@ -46,6 +46,9 @@ export function useSessionManager(tabActive: boolean) {
   const subs = useRef(new Map<string, AbortController>())
   const runBySession = useRef(new Map<string, string>())
   const startControllers = useRef(new Map<string, AbortController>())
+  const inFlightDetail = useRef(new Map<string, Promise<RunRecord | null | undefined>>())
+  const activeSessionIdRef = useRef<string | null>(null)
+  const conversationsRef = useRef<Conversation[]>(conversations)
   const booted = useRef(false)
 
   const update = useCallback((id: string, fn: (c: Conversation) => Conversation) => {
@@ -118,46 +121,57 @@ export function useSessionManager(tabActive: boolean) {
     return summaries
   }, [])
 
-  /** 拉详情并按 run 历史重建 entries;返回最新 run(供调用方决定是否挂重放订阅)。 */
+  /** 拉详情并按 run 历史重建 entries;同会话并发请求去重,本地正流式订阅同一 run 时保留实时 entries 不被清空。 */
   const loadDetail = useCallback(
-    async (sessionId: string) => {
-      let detail
-      try {
-        detail = await fetchSessionDetail(sessionId)
-      } catch {
-        return undefined // 已被删除等:列表刷新会收敛,这里不假装有内容
-      }
-      const latest = detail.runs[detail.runs.length - 1]
-      const running = latest?.status === 'running'
-      const bgTasks = detail.background_tasks ?? []
-      update(sessionId, (c) => ({
-        ...c,
-        agentId: detail.agent_id,
-        title: detail.title,
-        mode: detail.mode ?? c.mode,
-        workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
-        trigger: detail.trigger ?? c.trigger,
-        parentSessionId: detail.parent_session_id !== undefined ? detail.parent_session_id : c.parentSessionId,
-        parentAgentId: detail.parent_agent_id !== undefined ? detail.parent_agent_id : c.parentAgentId,
-        parentAgentName: detail.parent_agent_name !== undefined ? detail.parent_agent_name : c.parentAgentName,
-        parentSessionTitle: detail.parent_session_title !== undefined ? detail.parent_session_title : c.parentSessionTitle,
-        parentSessionExists: detail.parent_session_exists !== undefined ? detail.parent_session_exists : c.parentSessionExists,
-        entries: entriesFromRuns(detail.runs, bgTasks),
-        backgroundTasks: bgTasks,
-        runningTaskCount: bgTasks.filter((t) => t.status === 'running').length,
-        loaded: true,
-        runStatus: latest?.status ?? null,
-        activeRunId: running ? latest.id : null,
-        streamingWakeup: running && latest?.trigger === 'task_wakeup',
-        // 要重放当前 run 的事件流时 seq 从头计;否则保留已应用进度
-        lastSeq: running ? 0 : c.lastSeq,
-        phase: running
-          ? 'streaming'
-          : latest?.status === 'completed' || !latest
-            ? 'idle'
-            : 'interrupted',
-      }))
-      return latest ?? null
+    async (sessionId: string): Promise<RunRecord | null | undefined> => {
+      const existing = inFlightDetail.current.get(sessionId)
+      if (existing) return existing
+      const req = (async () => {
+        let detail
+        try {
+          detail = await fetchSessionDetail(sessionId)
+        } catch {
+          return undefined // 已被删除等:列表刷新会收敛,这里不假装有内容
+        }
+        const latest = detail.runs[detail.runs.length - 1]
+        const running = latest?.status === 'running'
+        const bgTasks = detail.background_tasks ?? []
+        const streamingSameRun = Boolean(
+          running && (subs.current.has(latest.id) || startControllers.current.has(sessionId)),
+        )
+        update(sessionId, (c) => ({
+          ...c,
+          agentId: detail.agent_id,
+          title: detail.title,
+          mode: detail.mode ?? c.mode,
+          workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
+          trigger: detail.trigger ?? c.trigger,
+          parentSessionId: detail.parent_session_id !== undefined ? detail.parent_session_id : c.parentSessionId,
+          parentAgentId: detail.parent_agent_id !== undefined ? detail.parent_agent_id : c.parentAgentId,
+          parentAgentName: detail.parent_agent_name !== undefined ? detail.parent_agent_name : c.parentAgentName,
+          parentSessionTitle: detail.parent_session_title !== undefined ? detail.parent_session_title : c.parentSessionTitle,
+          parentSessionExists: detail.parent_session_exists !== undefined ? detail.parent_session_exists : c.parentSessionExists,
+          entries: streamingSameRun ? c.entries : entriesFromRuns(detail.runs, bgTasks),
+          backgroundTasks: bgTasks,
+          runningTaskCount: bgTasks.filter((t) => t.status === 'running').length,
+          loaded: true,
+          runStatus: latest?.status ?? null,
+          activeRunId: running ? latest.id : null,
+          streamingWakeup: running && latest?.trigger === 'task_wakeup',
+          // 重建新 running run 时 seq 从头计;复用已有本地流订阅时保留当前游标
+          lastSeq: running && !streamingSameRun ? 0 : c.lastSeq,
+          phase: running
+            ? 'streaming'
+            : latest?.status === 'completed' || !latest
+              ? 'idle'
+              : 'interrupted',
+        }))
+        return latest ?? null
+      })().finally(() => {
+        inFlightDetail.current.delete(sessionId)
+      })
+      inFlightDetail.current.set(sessionId, req)
+      return req
     },
     [update],
   )
@@ -216,8 +230,11 @@ export function useSessionManager(tabActive: boolean) {
       setAgents(list)
       setLoadError(null)
       const summaries = await refreshList()
-      // 初始落点只定一次:有历史选最近一条并加载详情,无历史建默认 Agent 草稿
-      if (booted.current) return
+      // 初始落点只定一次;后续切回 Chat Tab 时同步刷新当前会话详情,防止切走期间错过的后台唤醒滞留旧态
+      if (booted.current) {
+        if (activeSessionIdRef.current) void openSession(activeSessionIdRef.current)
+        return
+      }
       booted.current = true
       if (summaries.length > 0) {
         setActiveId(summaries[0].id)
@@ -252,7 +269,8 @@ export function useSessionManager(tabActive: boolean) {
     setNavigationError(null)
     setActiveId(id)
     const conv = conversations.find((c) => c.id === id)
-    if (conv && !conv.isDraft && !conv.loaded) void openSession(id)
+    // 切回已加载过的非草稿会话也必须回 DB 对齐:离开期间其会话级 SSE 已断开,后台任务与唤醒 run 可能已推进
+    if (conv && !conv.isDraft) void openSession(id)
   }
 
   /** 双向跳转目标会话(A2A 卡片跳子会话 / 来源标签跳回主会话):本地列表尚未收录时先刷新列表,
@@ -513,32 +531,48 @@ export function useSessionManager(tabActive: boolean) {
   const active = conversations.find((c) => c.id === activeId) ?? null
   const activeSessionId = active && !active.isDraft ? active.id : null
 
+  useEffect(() => {
+    conversationsRef.current = conversations
+    activeSessionIdRef.current = activeSessionId
+  }, [conversations, activeSessionId])
+
   // 为当前打开的非草稿会话维持轻量会话级 SSE,实时接收后台任务变更与免刷新自动唤醒
   useEffect(() => {
     if (!tabActive || !activeSessionId) return
     const controller = new AbortController()
     let stopped = false
+    let reconnected = false
 
     const connect = async () => {
       while (!stopped && !controller.signal.aborted) {
         try {
+          if (reconnected) {
+            // SSE 断线重连后立即回 DB 对齐,补齐断连窗口错过的 task_finished / wakeup_run_started
+            void openSession(activeSessionId)
+          }
           await subscribeSessionEvents(
             activeSessionId,
             (event) => {
+              const current = conversationsRef.current.find((c) => c.id === activeSessionId)
+              const missingToolCard =
+                event.type !== 'wakeup_run_started' &&
+                !current?.entries.some(
+                  (e) => e.kind === 'tool' && (e.id === event.task.tool_call_id || e.taskId === event.task.id),
+                )
               update(activeSessionId, (c) => applySessionEvent(c, event))
-              if (event.type === 'wakeup_run_started') {
+              if (event.type === 'wakeup_run_started' || missingToolCard) {
                 void openSession(activeSessionId)
-                void refreshList()
-              } else {
-                void refreshList()
               }
+              void refreshList()
             },
             controller.signal,
           )
+          reconnected = true
         } catch (err) {
           if (stopped || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
             return
           }
+          reconnected = true
           // 网络抖动时短暂退避重连
           await new Promise((r) => setTimeout(r, 1500))
         }

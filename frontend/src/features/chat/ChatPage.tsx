@@ -8,7 +8,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, Box, CircleAlert, Folder, PanelLeft, X } from 'lucide-react'
 
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { canSendInConversation, dirBasename, filterConversations } from '@/lib/chat-state'
+import {
+  canSendInConversation,
+  dirBasename,
+  filterConversations,
+  visibleBackgroundBarTasks,
+} from '@/lib/chat-state'
 import { agentEditPath } from '@/lib/routes'
 import { cn } from '@/lib/utils'
 import { Composer } from './Composer'
@@ -182,6 +187,9 @@ export function ChatPage({
   const sendCheck = canSendInConversation(active)
 
   const runningTasks = active?.backgroundTasks.filter((t) => t.status === 'running') ?? []
+  const barTasks = active
+    ? visibleBackgroundBarTasks(active.backgroundTasks, active.runStatus, active.phase)
+    : []
   const runningA2ACount = runningTasks.filter((t) => t.tool_name === 'a2a_call_agent').length
 
   const statusText =
@@ -373,7 +381,7 @@ export function ChatPage({
           agentLocalDirs={activeAgent?.local_dirs ?? []}
           canSend={sendCheck.ok}
           sendDisabledReason={sendCheck.reason}
-          runningTasks={runningTasks}
+          runningTasks={barTasks}
           orchestrationTargetCount={activeAgent?.orchestration_targets?.length ?? 0}
           isA2AChild={active?.trigger === 'a2a'}
           onCancelTask={m.onCancelTask}

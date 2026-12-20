@@ -149,6 +149,7 @@ export interface TaskResultItem {
   tool: string
   tool_call_id: string
   status: BackgroundTaskStatus
+  label?: string | null
   result?: string | null
   error?: string | null
   duration_ms?: number | null

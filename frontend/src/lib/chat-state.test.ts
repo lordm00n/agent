@@ -783,3 +783,39 @@ it('ignores whitespace-only assistant text in both streaming and history rebuild
   expect(rebuilt.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant'])
   expect(rebuilt[2]).toMatchObject({ kind: 'assistant', content: '真正结论' })
 })
+
+// 场景 28:formatTaskResultSummary 展示具体任务 label,且 visibleBackgroundBarTasks 保留待唤醒终局任务直到投递完成
+it('includes task labels in task_result divider and keeps pending-wakeup tasks visible in bar', async () => {
+  const { visibleBackgroundBarTasks } = await import('./chat-state')
+
+  const labeledSingle = formatTaskResultSummary(
+    [{ task_id: '1', tool: 'a2a_call_agent', tool_call_id: 'c1', status: 'completed', label: '代码审查专家', duration_ms: 12_000 }],
+    true,
+  )
+  expect(labeledSingle.text).toBe('后台任务已完成 · a2a_call_agent (代码审查专家) (00:12) · 已自动唤醒 Agent')
+
+  const labeledMulti = formatTaskResultSummary(
+    [
+      { task_id: '1', tool: 'a2a_call_agent', tool_call_id: 'c1', status: 'completed', label: '文档撰写助手' },
+      { task_id: '2', tool: 'bash', tool_call_id: 'c2', status: 'completed', label: 'pytest -q' },
+    ],
+    true,
+  )
+  expect(labeledMulti.text).toBe('2 个后台任务已结束（2 成功：文档撰写助手、pytest -q）· 已合并唤醒 Agent')
+
+  const base: BackgroundTask = {
+    id: 't1', session_id: 's1', origin_run_id: 'r1', tool_call_id: 'c1', tool_name: 'bash',
+    args: { command: 'sleep 5' }, status: 'running', result: null, error: null,
+    wakeup_run_id: null, notice_delivered: false, created_at: '2026-12-20T10:00:00Z', finished_at: null,
+  }
+  const tasks: BackgroundTask[] = [
+    base,
+    { ...base, id: 't2', status: 'completed', notice_delivered: false },
+    { ...base, id: 't3', status: 'completed', notice_delivered: true },
+    { ...base, id: 't4', status: 'cancelled', notice_delivered: false },
+  ]
+  // 运行中 + 未投递 completed 保留;已投递和 cancelled 不再显示
+  expect(visibleBackgroundBarTasks(tasks, 'running').map((t) => t.id)).toEqual(['t1', 't2'])
+  // 会话已 failed 且空闲时,只保留仍在 running 的任务(不滞留永远不会自动唤醒的提示)
+  expect(visibleBackgroundBarTasks([tasks[1]], 'failed', 'interrupted')).toEqual([])
+})
