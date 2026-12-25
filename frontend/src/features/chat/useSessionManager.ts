@@ -26,6 +26,7 @@ import {
   createConversation,
   deriveTitle,
   entriesFromRuns,
+  formatCascadeCancelNotice,
   resolveAgentForNew,
 } from '@/lib/chat-state'
 import type { Agent, Conversation, RunRecord, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
@@ -454,19 +455,39 @@ export function useSessionManager(tabActive: boolean) {
     const targetId = conv.id
     const isDraft = conv.isDraft
     setStoppingIds((prev) => ({ ...prev, [targetId]: true }))
-    // 停止走显式 cancel 接口;SSE 若已丢失终局事件则按 cancel 返回与 DB 兜底收敛
+    // 停止走显式 cancel 接口;SSE 若已丢失终局事件则按 cancel 返回与 DB 兜底收敛,并展示级联取消摘要提示
     void cancelRun(runId)
       .then((res) => {
+        const cascadeNotice = formatCascadeCancelNotice(res.cascade_cancel)
+        const syncDetail = !isDraft ? loadDetail(targetId) : Promise.resolve()
         if (res.status !== 'running' && runBySession.current.get(targetId) === runId) {
           runBySession.current.delete(targetId)
-          void refreshList()
-          if (!isDraft) void loadDetail(targetId)
-        } else if (res.status === 'running') {
-          void refreshList()
-          if (!isDraft) void loadDetail(targetId)
         }
+        void refreshList()
+        void syncDetail.then(() => {
+          if (!cascadeNotice) return
+          update(targetId, (c) => {
+            const entries = [...c.entries]
+            const last = entries[entries.length - 1]
+            // 替换尾部的普通停止/取消 notice 为带级联明细的明确提示,否则追加一条
+            if (last?.kind === 'notice' && last.tone === 'stopped') {
+              entries[entries.length - 1] = { ...last, tone: cascadeNotice.tone, content: cascadeNotice.content }
+            } else {
+              entries.push({ kind: 'notice', id: crypto.randomUUID(), tone: cascadeNotice.tone, content: cascadeNotice.content })
+            }
+            return { ...c, entries }
+          })
+        })
       })
-      .catch(() => {
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : '尚未确认生成已停止，请刷新会话后重试。'
+        update(targetId, (c) => ({
+          ...c,
+          entries: [
+            ...c.entries,
+            { kind: 'notice', id: crypto.randomUUID(), tone: 'error', content: message },
+          ],
+        }))
         void refreshList()
         if (!isDraft) void loadDetail(targetId)
       })

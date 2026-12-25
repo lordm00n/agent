@@ -124,6 +124,9 @@ export interface ToolMeta {
   target_agent_name?: string
   context_id?: string
   task_id?: string
+  subagent_id?: string
+  last_action?: string
+  last_action_seq?: number
   [key: string]: unknown
 }
 
@@ -146,6 +149,7 @@ export interface BackgroundTask {
 
 export interface TaskResultItem {
   task_id: string
+  subagent_id?: string
   tool: string
   tool_call_id: string
   status: BackgroundTaskStatus
@@ -240,10 +244,39 @@ export interface SessionDetail {
   background_tasks?: BackgroundTask[]
 }
 
+export interface CascadeCancelItem {
+  id: string
+  tool_name: string
+  label: string
+  status: string
+  reason?: string | null
+}
+
+export interface CascadeCancelSummary {
+  cancelled: CascadeCancelItem[]
+  unstopped: CascadeCancelItem[]
+  already_terminal: CascadeCancelItem[]
+}
+
 export interface RunStatusResult {
   id: string
   session_id: string
   status: RunStatus
+  cascade_cancel?: CascadeCancelSummary | null
+}
+
+export type SubagentEventItem =
+  | { seq: number; type: 'text_delta'; content: string }
+  | { seq: number; type: 'tool_start'; id: string; name: string; args: Record<string, unknown> }
+  | { seq: number; type: 'tool_end'; id: string; result: string }
+  | { type: 'task_terminal'; status: BackgroundTaskStatus | 'deleted'; last_seq: number }
+  | { type: 'stream_error'; message: string }
+
+export interface SubagentDetailResponse {
+  task: BackgroundTask
+  events: Extract<SubagentEventItem, { seq: number }>[]
+  next_seq: number
+  has_more: boolean
 }
 
 /** 本地视图:草稿(isDraft,未落库)与后端 session 共用一形,entries 只服务渲染。 */
@@ -287,6 +320,7 @@ export type SseEvent =
   | { type: 'tool_start'; seq: number; id: string; name: string; args: Record<string, unknown> }
   | { type: 'tool_end'; seq: number; id: string; result: string }
   | { type: 'tool_meta'; seq: number; id: string; meta: ToolMeta }
+  | { type: 'task_result'; seq: number; tasks: TaskResultItem[]; wakeup: boolean }
   | { type: 'compaction_start'; seq: number }
   | { type: 'compaction_end'; seq: number }
   | { type: 'done'; seq: number; status: 'completed' }

@@ -13,7 +13,9 @@ import {
   ChevronUp,
   CircleAlert,
   Code,
+  GitFork,
   LoaderCircle,
+  PanelRightOpen,
   Square,
   Terminal,
   Wrench,
@@ -36,6 +38,10 @@ function formatTaskDuration(task: BackgroundTask, nowMs: number): string {
 }
 
 function summarizeTask(task: BackgroundTask): string {
+  if (task.tool_name === 'sub_agent') {
+    const prompt = typeof task.args.task === 'string' ? task.args.task.replace(/\s+/g, ' ').trim() : ''
+    if (prompt) return prompt
+  }
   if (task.tool_name === 'a2a_call_agent') {
     const targetName = task.meta?.target_agent_name
     const prompt = typeof task.args.task === 'string' ? task.args.task.replace(/\s+/g, ' ').trim() : ''
@@ -53,7 +59,16 @@ function summarizeTask(task: BackgroundTask): string {
   return JSON.stringify(task.args)
 }
 
+function taskDisplayName(task: BackgroundTask): string {
+  if (task.tool_name === 'sub_agent') {
+    const n = typeof task.args.name === 'string' ? task.args.name.trim() : ''
+    if (n) return n
+  }
+  return task.tool_name
+}
+
 function ToolIcon({ name }: { name: string }) {
+  if (name === 'sub_agent') return <GitFork className="size-3.5 shrink-0 text-foreground" />
   if (name === 'a2a_call_agent') return <Bot className="size-3.5 shrink-0 text-foreground" />
   if (name === 'bash') return <Terminal className="size-3.5 shrink-0 text-neutral-600" />
   if (name === 'codemode') return <Code className="size-3.5 shrink-0 text-neutral-600" />
@@ -62,12 +77,16 @@ function ToolIcon({ name }: { name: string }) {
 
 export function BackgroundTasksBar({
   tasks,
+  parentStreaming = false,
   onCancelTask,
   onOpenSession,
+  onOpenSubagent,
 }: {
   tasks: BackgroundTask[]
+  parentStreaming?: boolean
   onCancelTask: (taskId: string) => Promise<void>
   onOpenSession?: (sessionId: string) => void
+  onOpenSubagent?: (taskId: string) => void
 }) {
   const [collapsed, setCollapsed] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -182,7 +201,10 @@ export function BackgroundTasksBar({
           const isCancelling = Boolean(cancellingIds[task.id])
           const errorMsg = errors[task.id]
           const summary = summarizeTask(task)
+          const displayName = taskDisplayName(task)
+          const isSubAgent = task.tool_name === 'sub_agent'
           const childSessionId = task.tool_name === 'a2a_call_agent' ? task.meta?.context_id : undefined
+          const pendingLabel = isSubAgent && parentStreaming ? '待同步' : '等待唤醒'
           return (
             <div
               key={task.id}
@@ -199,11 +221,11 @@ export function BackgroundTasksBar({
                 ) : (
                   <X className="size-3.5 shrink-0 text-destructive" />
                 )}
-                <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
-                  {task.tool_name}
+                <span className={cn('shrink-0 text-xs font-semibold text-foreground', !isSubAgent && 'font-mono')}>
+                  {displayName}
                 </span>
                 <span
-                  className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+                  className={cn('min-w-0 flex-1 truncate text-xs text-muted-foreground', !isSubAgent && 'font-mono')}
                   title={summary}
                 >
                   {summary}
@@ -211,6 +233,16 @@ export function BackgroundTasksBar({
                 <span className="shrink-0 font-mono text-xs text-neutral-400">
                   {formatTaskDuration(task, nowMs)}
                 </span>
+                {isSubAgent && onOpenSubagent && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSubagent(task.id)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-foreground hover:bg-muted"
+                  >
+                    <PanelRightOpen className="size-3" />
+                    查看对话
+                  </button>
+                )}
                 {childSessionId && onOpenSession && (
                   <button
                     type="button"
@@ -254,7 +286,7 @@ export function BackgroundTasksBar({
                         : 'border-destructive/30 bg-destructive/5 text-destructive',
                     )}
                   >
-                    {task.status === 'completed' ? '已完成 · 等待唤醒' : '失败 · 等待唤醒'}
+                    {task.status === 'completed' ? `已完成 · ${pendingLabel}` : `失败 · ${pendingLabel}`}
                   </span>
                 )}
               </div>

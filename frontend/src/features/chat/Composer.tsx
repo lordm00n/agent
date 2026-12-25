@@ -30,6 +30,7 @@ export function Composer({
   isA2AChild = false,
   onCancelTask,
   onOpenSession,
+  onOpenSubagent,
   onModeChange,
   onWorkspaceDirChange,
   onEditAgent,
@@ -50,6 +51,7 @@ export function Composer({
   isA2AChild?: boolean
   onCancelTask: (taskId: string) => Promise<void>
   onOpenSession?: (sessionId: string) => void
+  onOpenSubagent?: (taskId: string) => void
   onModeChange: (mode: SessionMode) => void
   onWorkspaceDirChange: (dir: string) => void
   onEditAgent: () => void
@@ -78,7 +80,13 @@ export function Composer({
 
   return (
     <div className="mx-auto w-full max-w-[768px] space-y-2 px-6 pt-3 pb-5">
-      <BackgroundTasksBar tasks={runningTasks} onCancelTask={onCancelTask} onOpenSession={onOpenSession} />
+      <BackgroundTasksBar
+        tasks={runningTasks}
+        parentStreaming={streaming}
+        onCancelTask={onCancelTask}
+        onOpenSession={onOpenSession}
+        onOpenSubagent={onOpenSubagent}
+      />
       <div className="flex items-end gap-2 rounded-2xl border bg-card px-3 py-2">
         <Textarea
           ref={textareaRef}

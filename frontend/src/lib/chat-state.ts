@@ -8,6 +8,7 @@ import type {
   Agent,
   BackgroundTask,
   BackgroundTaskStatus,
+  CascadeCancelSummary,
   Conversation,
   Entry,
   RunRecord,
@@ -255,14 +256,69 @@ export function extractToolMeta(result: string | undefined): ToolMeta | null {
 }
 
 function mergeToolMeta(...metas: (ToolMeta | null | undefined)[]): ToolMeta | undefined {
-  const merged: ToolMeta = {}
+  const merged: Record<string, unknown> = {}
+  let bestActionSeq = -1
   for (const m of metas) {
     if (!m) continue
+    const incomingSeq = typeof m.last_action_seq === 'number' ? m.last_action_seq : -1
     for (const [k, v] of Object.entries(m)) {
-      if (v !== undefined && v !== null && v !== '') merged[k] = v
+      if (v === undefined || v === null || v === '') continue
+      if (k === 'last_action' || k === 'last_action_seq') {
+        if (incomingSeq >= bestActionSeq) {
+          merged[k] = v
+        }
+        continue
+      }
+      merged[k] = v
+    }
+    if (incomingSeq >= bestActionSeq) bestActionSeq = incomingSeq
+  }
+  return Object.keys(merged).length > 0 ? (merged as ToolMeta) : undefined
+}
+
+/** 判断某条后台任务/工具是否因显式停止父 Run 而被级联取消。 */
+export function isCascadeCancelled(errorOrResult?: string | null): boolean {
+  if (!errorOrResult) return false
+  if (errorOrResult.includes('cancelled with parent run')) return true
+  try {
+    const parsed = JSON.parse(errorOrResult)
+    return typeof parsed?.error === 'string' && parsed.error.includes('cancelled with parent run')
+  } catch {
+    return false
+  }
+}
+
+/** 根据后端 cancel_run 返回的 cascade_cancel 摘要生成会话提示文案(全取消 / 部分未停止 / 停止前已完成)。 */
+export function formatCascadeCancelNotice(
+  cascade: CascadeCancelSummary | null | undefined,
+): { tone: 'stopped' | 'error'; content: string } | null {
+  if (!cascade) return null
+  const { cancelled, unstopped, already_terminal: alreadyTerminal } = cascade
+  const fmtNames = (items: { label: string }[]) =>
+    items
+      .slice(0, 4)
+      .map((i) => i.label)
+      .join('、') + (items.length > 4 ? ` 等 ${items.length} 项` : '')
+
+  if (unstopped.length > 0) {
+    const parts: string[] = ['已停止生成']
+    if (cancelled.length > 0) parts.push(`已终止 ${cancelled.length} 个任务`)
+    parts.push(`另有 ${unstopped.length} 个未能确认停止（${fmtNames(unstopped)}），请在后台任务栏查看或重试终止`)
+    return { tone: 'error', content: parts.join('；') }
+  }
+  if (cancelled.length > 0 && alreadyTerminal.length > 0) {
+    return {
+      tone: 'stopped',
+      content: `已停止生成；已级联终止 ${cancelled.length} 个任务（${fmtNames(cancelled)}），另有 ${alreadyTerminal.length} 个在停止前已完成`,
     }
   }
-  return Object.keys(merged).length > 0 ? merged : undefined
+  if (cancelled.length > 0) {
+    return {
+      tone: 'stopped',
+      content: `已停止生成，并已级联终止本轮 ${cancelled.length} 个任务（${fmtNames(cancelled)}）`,
+    }
+  }
+  return null
 }
 
 /** 以 background_tasks 为单一事实源覆写 ToolCallCard 状态与结果(运行中保留占位,终局展示 result/error)。 */
@@ -330,7 +386,29 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       const i = entries.findIndex((e) => e.kind === 'tool' && e.id === event.id)
       if (i !== -1) {
         const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
-        entries[i] = { ...tool, meta: mergeToolMeta(tool.meta, event.meta) }
+        const nextMeta = mergeToolMeta(tool.meta, event.meta)
+        const taskId = tool.taskId ?? (typeof nextMeta?.subagent_id === 'string' ? nextMeta.subagent_id : undefined)
+        entries[i] = { ...tool, taskId, meta: nextMeta }
+      }
+      break
+    }
+    case 'task_result': {
+      if (event.tasks.length > 0) {
+        const incomingIds = new Set(event.tasks.map((t) => t.task_id))
+        const alreadyPresent = entries.some(
+          (e) =>
+            e.kind === 'task_result' &&
+            e.tasks.length === incomingIds.size &&
+            e.tasks.every((t) => incomingIds.has(t.task_id)),
+        )
+        if (!alreadyPresent) {
+          entries.push({
+            kind: 'task_result',
+            id: nextId(),
+            tasks: event.tasks,
+            wakeup: Boolean(event.wakeup),
+          })
+        }
       }
       break
     }
@@ -416,15 +494,29 @@ export function applySessionEvent(conv: Conversation, event: SessionSseEvent): C
   }
   const task = event.task
   const idx = conv.backgroundTasks.findIndex((t) => t.id === task.id)
+  const mergedTask: BackgroundTask =
+    idx === -1
+      ? task
+      : (() => {
+          const prev = conv.backgroundTasks[idx]
+          // 拒绝终局回退到 running、拒绝已投递回退到未投递、拒绝旧 last_action_seq 覆盖新动作
+          const status = prev.status !== 'running' && task.status === 'running' ? prev.status : task.status
+          return {
+            ...task,
+            status,
+            notice_delivered: prev.notice_delivered || task.notice_delivered,
+            meta: mergeToolMeta(prev.meta, task.meta) ?? null,
+          }
+        })()
   const nextTasks =
     idx === -1
-      ? [...conv.backgroundTasks, task]
-      : conv.backgroundTasks.map((t, i) => (i === idx ? task : t))
+      ? [...conv.backgroundTasks, mergedTask]
+      : conv.backgroundTasks.map((t, i) => (i === idx ? mergedTask : t))
   const nextRunningCount = nextTasks.filter((t) => t.status === 'running').length
   const nextEntries = conv.entries.map((e) => {
     if (e.kind !== 'tool') return e
-    if (e.taskId !== task.id && e.id !== task.tool_call_id) return e
-    return overlayBackgroundTask(e, task)
+    if (e.taskId !== mergedTask.id && e.id !== mergedTask.tool_call_id) return e
+    return overlayBackgroundTask(e, mergedTask)
   })
   return {
     ...conv,
@@ -486,7 +578,8 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
         if (msg.role === 'user' && msg.subtype === 'task_result') {
           const items = parseTaskResultContent(msg.content)
           if (items.length > 0) {
-            entries.push({ kind: 'task_result', id: `${run.id}:tr${entries.length}`, tasks: items, wakeup: isWakeup })
+            // 中途注入的 task_result 永远不标 wakeup=true(只有 task_wakeup run 开头的首批回执才标唤醒)
+            entries.push({ kind: 'task_result', id: `${run.id}:tr${entries.length}`, tasks: items, wakeup: false })
           }
           continue
         }
@@ -599,10 +692,26 @@ export function visibleBackgroundBarTasks(
 export function formatTaskResultSummary(
   tasks: TaskResultItem[],
   wakeup: boolean,
+  agentName?: string,
 ): { icon: 'check' | 'error' | 'cancelled' | 'interrupted'; text: string; muted: boolean } {
   const suffix = wakeup ? '已自动唤醒 Agent' : '已同步至本轮上下文'
   if (tasks.length === 1) {
     const t = tasks[0]
+    if (t.tool === 'sub_agent') {
+      const name = t.label?.trim() || '子任务'
+      const wakeTarget = agentName?.trim() || 'Agent'
+      const subSuffix = wakeup ? `已自动唤醒 ${wakeTarget}` : '结果已送达本轮对话'
+      if (t.status === 'completed') {
+        return { icon: 'check', text: `${name}已完成 · ${subSuffix}`, muted: false }
+      }
+      if (t.status === 'failed') {
+        return { icon: 'error', text: `${name}失败 · ${subSuffix}`, muted: false }
+      }
+      if (t.status === 'cancelled') {
+        return { icon: 'cancelled', text: `${name}已终止 · 已同步至本轮对话`, muted: true }
+      }
+      return { icon: 'interrupted', text: `${name}已中断 · 已同步至本轮对话`, muted: true }
+    }
     const toolName = t.label ? `${t.tool} (${t.label})` : t.tool
     const dur = typeof t.duration_ms === 'number' ? ` (${formatDurationMs(t.duration_ms)})` : ''
     if (t.status === 'completed') {
@@ -612,7 +721,8 @@ export function formatTaskResultSummary(
       return { icon: 'error', text: `后台任务失败 · ${toolName}${dur} · ${suffix}`, muted: false }
     }
     if (t.status === 'cancelled') {
-      return { icon: 'cancelled', text: `后台任务已手动终止 · ${toolName} · 已同步至本轮上下文`, muted: true }
+      const cancelHead = isCascadeCancelled(t.error) ? '后台任务随主任务停止已级联终止' : '后台任务已手动终止'
+      return { icon: 'cancelled', text: `${cancelHead} · ${toolName} · 已同步至本轮上下文`, muted: true }
     }
     return { icon: 'interrupted', text: `服务重启中断后台任务 · ${toolName} · 已同步至本轮上下文`, muted: true }
   }

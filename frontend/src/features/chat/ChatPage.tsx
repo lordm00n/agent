@@ -21,6 +21,7 @@ import { ConversationSidebar } from './ConversationSidebar'
 import { EmptyState } from './EmptyState'
 import { MessageList } from './MessageList'
 import { SessionOriginTag } from './SessionOriginTag'
+import { SubAgentPanel } from './SubAgentPanel'
 import { useSessionManager } from './useSessionManager'
 
 const PINNED_STORAGE_KEY = 'agent.chatSidebarPinned'
@@ -54,6 +55,7 @@ export function ChatPage({
   const [sidebarPinned, setSidebarPinned] = useState<boolean>(readPinned)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [openSubagent, setOpenSubagent] = useState<{ sessionId: string; taskId: string } | null>(null)
 
   // 悬浮抽屉交互锁定标记(用 ref 避免定时器闭包读到过期状态)
   const drawerRef = useRef<HTMLDivElement | null>(null)
@@ -187,27 +189,42 @@ export function ChatPage({
   const sendCheck = canSendInConversation(active)
 
   const runningTasks = active?.backgroundTasks.filter((t) => t.status === 'running') ?? []
+  const subagentTasks = active?.backgroundTasks.filter((t) => t.tool_name === 'sub_agent') ?? []
+  const openSubagentTaskId =
+    active && openSubagent && openSubagent.sessionId === active.id ? openSubagent.taskId : null
+  const handleOpenSubagent = useCallback(
+    (taskId: string) => {
+      if (!active) return
+      setOpenSubagent({ sessionId: active.id, taskId })
+    },
+    [active],
+  )
   const barTasks = active
     ? visibleBackgroundBarTasks(active.backgroundTasks, active.runStatus, active.phase)
     : []
+  const runningSubCount = runningTasks.filter((t) => t.tool_name === 'sub_agent').length
   const runningA2ACount = runningTasks.filter((t) => t.tool_name === 'a2a_call_agent').length
 
   const statusText =
     active === null
       ? ''
       : active.phase === 'streaming'
-        ? '正在生成'
+        ? runningSubCount > 0
+          ? `正在生成 · ${runningSubCount} 个子任务运行中`
+          : '正在生成'
         : active.runStatus === 'failed'
           ? '生成失败'
           : active.runStatus === 'cancelled'
             ? '已取消'
             : active.phase === 'interrupted'
               ? '已中断'
-              : runningA2ACount > 0
-                ? `就绪 · ${runningA2ACount} 个 A2A 任务后台运行中`
-                : runningTasks.length > 0
-                  ? `就绪 · ${runningTasks.length} 个任务后台运行中`
-                  : '就绪'
+              : runningSubCount > 0
+                ? `就绪 · ${runningSubCount} 个子任务运行中`
+                : runningA2ACount > 0
+                  ? `就绪 · ${runningA2ACount} 个 A2A 任务后台运行中`
+                  : runningTasks.length > 0
+                    ? `就绪 · ${runningTasks.length} 个任务后台运行中`
+                    : '就绪'
 
   const sidebarProps = {
     agents: m.agents,
@@ -266,7 +283,7 @@ export function ChatPage({
 
       <main
         className={cn(
-          'flex min-w-0 flex-1 flex-col bg-card',
+          'relative flex min-w-0 flex-1 flex-col bg-card',
           !sidebarPinned && 'rounded-l-2xl',
         )}
       >
@@ -358,8 +375,10 @@ export function ChatPage({
         {active && active.entries.length > 0 ? (
           <MessageList
             conversation={active}
+            selectedSubagentId={openSubagentTaskId}
             resolveAgentName={m.agentName}
             onOpenSession={(sid) => void m.onOpenLinkedSession(sid)}
+            onOpenSubagent={handleOpenSubagent}
           />
         ) : active ? (
           <EmptyState
@@ -386,6 +405,7 @@ export function ChatPage({
           isA2AChild={active?.trigger === 'a2a'}
           onCancelTask={m.onCancelTask}
           onOpenSession={(sid) => void m.onOpenLinkedSession(sid)}
+          onOpenSubagent={handleOpenSubagent}
           onModeChange={(nextMode) =>
             m.onDraftEnvChange(nextMode, nextMode === 'local' ? (active?.workspaceDir ?? null) : null)
           }
@@ -396,6 +416,16 @@ export function ChatPage({
           onSend={m.onSend}
           onStop={m.onStop}
         />
+        {active && openSubagentTaskId && (
+          <SubAgentPanel
+            key={openSubagentTaskId}
+            taskId={openSubagentTaskId}
+            tasks={subagentTasks}
+            onSelectTask={handleOpenSubagent}
+            onClose={() => setOpenSubagent(null)}
+            onCancelTask={m.onCancelTask}
+          />
+        )}
       </main>
     </div>
   )

@@ -10,7 +10,7 @@ import { Bot, Check, CircleAlert, OctagonPause, TriangleAlert, X } from 'lucide-
 import { ToolCallCard } from './ToolCallCard'
 import { formatTaskResultSummary } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
-import type { Conversation, Entry } from '@/lib/types'
+import type { BackgroundTask, Conversation, Entry } from '@/lib/types'
 
 function AgentAvatar({ size = 28 }: { size?: number }) {
   return (
@@ -25,14 +25,22 @@ function AgentAvatar({ size = 28 }: { size?: number }) {
 
 function EntryView({
   entry,
+  agentName,
   a2aOriginLabel,
+  tasksById,
+  selectedSubagentId,
   resolveAgentName,
   onOpenSession,
+  onOpenSubagent,
 }: {
   entry: Entry
+  agentName?: string
   a2aOriginLabel?: string | null
+  tasksById?: Map<string, BackgroundTask>
+  selectedSubagentId?: string | null
   resolveAgentName?: (agentId: string) => string
   onOpenSession?: (sessionId: string) => void
+  onOpenSubagent?: (taskId: string) => void
 }) {
   switch (entry.kind) {
     case 'user':
@@ -65,7 +73,10 @@ function EntryView({
           </div>
         </div>
       )
-    case 'tool':
+    case 'tool': {
+      const linkedTask =
+        (entry.taskId ? tasksById?.get(entry.taskId) : undefined) ??
+        (typeof entry.meta?.subagent_id === 'string' ? tasksById?.get(entry.meta.subagent_id) : undefined)
       return (
         <div className="flex gap-3">
           <AgentAvatar />
@@ -76,15 +87,20 @@ function EntryView({
               result={entry.result}
               status={entry.status}
               background={entry.background}
+              taskId={entry.taskId}
               meta={entry.meta}
+              task={linkedTask}
+              selectedSubagentId={selectedSubagentId}
               resolveAgentName={resolveAgentName}
               onOpenSession={onOpenSession}
+              onOpenSubagent={onOpenSubagent}
             />
           </div>
         </div>
       )
+    }
     case 'task_result': {
-      const summary = formatTaskResultSummary(entry.tasks, entry.wakeup)
+      const summary = formatTaskResultSummary(entry.tasks, entry.wakeup, agentName)
       const icon =
         summary.icon === 'check' ? (
           <Check className="size-3.5 shrink-0 text-green-600" />
@@ -127,12 +143,16 @@ function EntryView({
 
 export function MessageList({
   conversation,
+  selectedSubagentId,
   resolveAgentName,
   onOpenSession,
+  onOpenSubagent,
 }: {
   conversation: Conversation
+  selectedSubagentId?: string | null
   resolveAgentName?: (agentId: string) => string
   onOpenSession?: (sessionId: string) => void
+  onOpenSubagent?: (taskId: string) => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -149,6 +169,8 @@ export function MessageList({
     conversation.trigger === 'a2a'
       ? `由 ${conversation.parentAgentName || '主 Agent'} 经 A2A 发起`
       : null
+  const tasksById = new Map(conversation.backgroundTasks.map((t) => [t.id, t]))
+  const activeAgentName = resolveAgentName?.(conversation.agentId)
 
   return (
     <div ref={scrollRef} className="flex-1 overflow-y-auto">
@@ -157,9 +179,13 @@ export function MessageList({
           <EntryView
             key={entry.id}
             entry={entry}
+            agentName={activeAgentName}
             a2aOriginLabel={idx === firstUserIdx ? a2aOriginCaption : null}
+            tasksById={tasksById}
+            selectedSubagentId={selectedSubagentId}
             resolveAgentName={resolveAgentName}
             onOpenSession={onOpenSession}
+            onOpenSubagent={onOpenSubagent}
           />
         ))}
         {conversation.compacting && (

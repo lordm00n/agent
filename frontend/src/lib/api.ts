@@ -22,6 +22,8 @@ import type {
   SkillSummary,
   SkillVersion,
   SseEvent,
+  SubagentDetailResponse,
+  SubagentEventItem,
 } from './types'
 
 export async function fetchAgents(): Promise<Agent[]> {
@@ -37,7 +39,11 @@ export async function fetchAgent(id: string): Promise<Agent> {
   return res.json()
 }
 
-type SseFrame = SseEvent | SessionSseEvent | { type: 'stream_error'; message: string; retryable: boolean }
+type SseFrame =
+  | SseEvent
+  | SessionSseEvent
+  | SubagentEventItem
+  | { type: 'stream_error'; message: string; retryable?: boolean }
 
 /** 单帧 → 事件;data: 前缀剥离,坏帧/注释行(心跳)返回 null(容错不中断流)。 */
 export function parseSseFrame(frame: string): SseFrame | null {
@@ -172,6 +178,46 @@ export async function cancelBackgroundTask(taskId: string): Promise<BackgroundTa
   const res = await authedFetch(`/api/v1/tasks/${taskId}/cancel`, { method: 'POST' })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
+}
+
+/** GET /api/v1/tasks/{taskId}/subagent:获取 SubAgent 只读对话快照与分页事件。 */
+export async function fetchSubagentDetail(
+  taskId: string,
+  opts?: { afterSeq?: number; limit?: number; signal?: AbortSignal },
+): Promise<SubagentDetailResponse> {
+  const params = new URLSearchParams()
+  if (opts?.afterSeq) params.set('after_seq', String(opts.afterSeq))
+  if (opts?.limit) params.set('limit', String(opts.limit))
+  const qs = params.toString()
+  const res = await authedFetch(`/api/v1/tasks/${taskId}/subagent${qs ? `?${qs}` : ''}`, {
+    method: 'GET',
+    signal: opts?.signal,
+  })
+  if (!res.ok) {
+    const err = new Error(await errorMessage(res)) as Error & { status?: number }
+    err.status = res.status
+    throw err
+  }
+  return res.json()
+}
+
+/** GET /api/v1/tasks/{taskId}/subagent/events:订阅 SubAgent 增量只读事件流,断连不取消执行。 */
+export async function subscribeSubagentEvents(
+  taskId: string,
+  afterSeq: number,
+  onEvent: (event: SubagentEventItem) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await authedFetch(`/api/v1/tasks/${taskId}/subagent/events?after_seq=${afterSeq}`, {
+    method: 'GET',
+    signal,
+  })
+  if (!res.ok) {
+    const err = new Error(await errorMessage(res)) as Error & { status?: number }
+    err.status = res.status
+    throw err
+  }
+  await readSse<SubagentEventItem>(res, onEvent)
 }
 
 /** GET /api/v1/sessions/{sessionId}/events:会话级后台任务与自动唤醒 SSE 订阅。 */

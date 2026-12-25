@@ -17,9 +17,11 @@ import {
 } from 'lucide-react'
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { isCascadeCancelled } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
-import type { ToolMeta, ToolStatus } from '@/lib/types'
+import type { BackgroundTask, ToolMeta, ToolStatus } from '@/lib/types'
 import { A2ATaskCard } from './A2ATaskCard'
+import { SubAgentTaskCard } from './SubAgentTaskCard'
 
 const STATUS: Record<ToolStatus, { label: string; textClass: string; node: React.ReactNode }> = {
   running: {
@@ -69,19 +71,42 @@ export function ToolCallCard({
   result,
   status,
   background,
+  taskId,
   meta,
+  task,
+  selectedSubagentId,
   resolveAgentName,
   onOpenSession,
+  onOpenSubagent,
 }: {
   name: string
   args: Record<string, unknown>
   result?: string
   status: ToolStatus
   background?: boolean
+  taskId?: string
   meta?: ToolMeta | null
+  task?: BackgroundTask
+  selectedSubagentId?: string | null
   resolveAgentName?: (agentId: string) => string
   onOpenSession?: (sessionId: string) => void
+  onOpenSubagent?: (taskId: string) => void
 }) {
+  if (name === 'sub_agent') {
+    const resolvedId = task?.id ?? taskId ?? meta?.subagent_id
+    return (
+      <SubAgentTaskCard
+        args={args}
+        result={result}
+        status={status}
+        taskId={taskId}
+        meta={meta}
+        task={task}
+        selected={Boolean(resolvedId && selectedSubagentId === resolvedId)}
+        onOpen={onOpenSubagent}
+      />
+    )
+  }
   if (name === 'a2a_call_agent') {
     return (
       <A2ATaskCard
@@ -96,6 +121,7 @@ export function ToolCallCard({
     )
   }
   const s = STATUS[status]
+  const cascadeCancelled = status === 'cancelled' && isCascadeCancelled(task?.error ?? result)
   return (
     <Collapsible>
       <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-xl border bg-muted px-3 py-2.5 text-left">
@@ -111,7 +137,7 @@ export function ToolCallCard({
         )}
         <span className={cn('flex shrink-0 items-center gap-1 text-xs', s.textClass)}>
           {s.node}
-          {s.label}
+          {cascadeCancelled ? '随主任务停止已级联终止' : s.label}
         </span>
         <ChevronDown
           className={cn(

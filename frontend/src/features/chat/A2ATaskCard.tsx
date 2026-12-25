@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 
+import { isCascadeCancelled } from '@/lib/chat-state'
 import type { ToolMeta, ToolStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -108,7 +109,9 @@ export function A2ATaskCard({
       return parsed.summary ?? '已完成 · 目标 Agent 已返回最终产出'
     }
     if (status === 'cancelled') {
-      return '用户手动终止 · 已通过 tasks/cancel 停止子 run，历史过程仍可点击查看'
+      return isCascadeCancelled(parsed.error ?? result)
+        ? '随主任务停止已级联终止 · 已同步停止子 Agent，历史过程仍可点击查看'
+        : '用户手动终止 · 已通过 tasks/cancel 停止子 run，历史过程仍可点击查看'
     }
     if (status === 'error') {
       return `失败 · ${parsed.error ?? '目标 Agent 执行失败'}${contextId ? '，点击「查看对话」查看报错上下文' : ''}`
