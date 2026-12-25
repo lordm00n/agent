@@ -36,6 +36,16 @@ class ToolRegistry:
         """OpenAI `tools` parameter format."""
         return self._dispatcher.schemas()
 
+    def begin_tool_batch(self) -> None:
+        tracker = self._dispatcher.context.file_tracker
+        if tracker is not None:
+            tracker.begin_batch()
+
+    def end_tool_batch(self) -> None:
+        tracker = self._dispatcher.context.file_tracker
+        if tracker is not None:
+            tracker.end_batch()
+
     async def execute(self, name: str, args: dict, *, tool_call_id: str | None = None) -> str:
         """Run a tool via dispatcher; every failure becomes an error JSON string for the model."""
         outcome = await self._dispatcher.dispatch(name, args, tool_call_id=tool_call_id)

@@ -310,10 +310,11 @@ async def test_runner_injects_agents_md_into_sandbox_and_system(session_factory,
     assert host_file.read_text() == "# agent rules"
 
 
-# runner 集成:agent 经 write 工具改 AGENTS.md,run 结束后回写落库
+# runner 集成:agent 先 read 再经 write 工具改 AGENTS.md,run 结束后回写落库
 async def test_runner_writes_back_agent_edit(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     llm = FakeLLM([
+        [ToolCallDelta(index=0, id="c0", name="read", args_fragment='{"path": "AGENTS.md"}'), Finish(reason="tool_calls")],
         [ToolCallDelta(index=0, id="c1", name="write", args_fragment='{"path": "AGENTS.md", "content": "# edited"}'), Finish(reason="tool_calls")],
         [TextDelta("done"), Finish(reason="stop")],
     ])

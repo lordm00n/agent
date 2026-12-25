@@ -148,11 +148,14 @@ async def wakeup_setup(s, session_id: str) -> RunSetup | None:
     agent = await agent_store.get_agent(s, session.agent_id)
     if agent is None or await store.has_running_run(s, session_id):
         return None
-    undelivered = await task_store.list_undelivered_terminal_tasks(s, session_id)
+    undelivered = await task_store.list_wakeup_eligible_tasks(s, session_id)
     # cancelled / interrupted 不主动唤醒,至少有一条 completed/failed 才启动 wakeup run
     if not any(t.status in ("completed", "failed") for t in undelivered):
         return None
-    setup = RunSetup(session_id, session.user_id, session.agent_id, session.mode, session.workspace_dir, session)
+    setup = RunSetup(
+        session_id, session.user_id, session.agent_id, session.mode, session.workspace_dir, session,
+        trigger="task_wakeup",
+    )
     await setup.load(s, agent.agents_md_hash)
     return setup
 

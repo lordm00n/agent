@@ -22,6 +22,10 @@ ExecutionMode = Literal["parallel", "sequential"]
 current_tool_meta_cb: contextvars.ContextVar[Callable[[dict], Awaitable[None]] | None] = contextvars.ContextVar(
     "current_tool_meta_cb", default=None
 )
+# 当前工具调用的 tool_call_id(供 sub_agent 专用立即登记写入 BackgroundTask.tool_call_id)
+current_tool_call_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "current_tool_call_id", default=None
+)
 
 
 @dataclass
@@ -46,6 +50,8 @@ class ExecutionContext:
     session_id: str = ""
     run_id: str = ""
     mode: str = "sandbox"
+    trigger: str = "user"
+    is_subagent: bool = False
     call_depth: int = 0
     workspace: object = None  # Workspace | None
     source: str = "llm"  # llm | codemode
@@ -55,6 +61,12 @@ class ExecutionContext:
     orchestration_targets: tuple[dict, ...] | list[dict] = ()
     settings: object = None
     a2a_http_client_factory: Callable | None = None
+    redis_client: object = None
+    file_tracker: object = None  # FileVersionTracker | None
+    llm: object = None
+    agents_md_text: str = ""
+    catalog: object = None  # SkillCatalog | None
+    session_factory: object = None
 
 
 @dataclass
@@ -158,14 +170,20 @@ class ToolDispatcher:
 
         async def _run(handle: SandboxHandle | None = None):
             token = current_tool_meta_cb.set(_report_meta)
+            call_token = current_tool_call_id.set(tool_call_id)
             try:
                 return await _call(tool, args, handle)
             finally:
+                current_tool_call_id.reset(call_token)
                 current_tool_meta_cb.reset(token)
 
         if not should_bg:
             try:
-                return ToolOutcome(ok=True, value=await _run(), meta=latest_meta)
+                val = await _run()
+                if getattr(val, "__class__", None).__name__ == "SubagentLaunched":
+                    await _report_meta(val.meta)
+                    return ToolOutcome(ok=True, value=val.payload, backgrounded=True, meta=val.meta)
+                return ToolOutcome(ok=True, value=val, meta=latest_meta)
             except Exception as e:
                 return ToolOutcome(ok=False, error=f"tool {tool.name} failed: {e}", meta=latest_meta)
         # 租约跟随工具协程而非 run:移交后台后,直至工具结束或取消清理完成才释放。

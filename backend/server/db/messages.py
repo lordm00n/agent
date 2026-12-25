@@ -7,7 +7,8 @@ role 不变量在此校验,写错直接 ValueError —— DB 只存真实发生�
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import Message, Run
+from server.db import tasks as task_store
+from server.db.models import BackgroundTask, Message, Run
 from server.db.session_lock import SessionBusy, session_write
 
 
@@ -107,6 +108,46 @@ async def append_message(
         row.seq = await _next_seq(session, session_id)
         session.add(row)
     return row
+
+
+async def deliver_subagent_results_in_tx(
+    session: AsyncSession,
+    *,
+    session_id: str,
+    run_id: str,
+    owner_instance_id: str | None = None,
+    pack_messages,
+) -> tuple[list[Message], list[BackgroundTask]]:
+    """忙时安全点原子领取:按 sessions → Run → background_tasks → messages 锁序同事务落回执并标已投递。"""
+    written: list[Message] = []
+    claimed: list[BackgroundTask] = []
+    async with session_write(session, session_id):
+        result = await session.execute(
+            select(Run.status, Run.owner_instance_id)
+            .where(Run.id == run_id, Run.session_id == session_id)
+            .with_for_update()
+        )
+        run = result.one_or_none()
+        if run is None or run.status != "running":
+            raise RunInactive(run.status if run else None)
+        if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
+            raise RunInactive(None)
+
+        claimed = await task_store.list_undelivered_subagent_results(session, session_id)
+        if not claimed:
+            return [], []
+
+        packed_dicts = pack_messages(claimed)
+        start_seq = await _next_seq(session, session_id)
+        for offset, msg_dict in enumerate(packed_dicts):
+            row = _to_row(msg_dict, session_id, run_id)
+            row.seq = start_seq + offset
+            written.append(row)
+        session.add_all(written)
+        ok = await task_store.stage_mark_delivered(session, session_id, [t.id for t in claimed], run_id)
+        if not ok:
+            raise SessionBusy("Subagent task results changed; retry delivery.")
+    return written, claimed
 
 
 async def list_session_messages(session: AsyncSession, session_id: str) -> list[Message]:

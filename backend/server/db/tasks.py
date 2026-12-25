@@ -3,7 +3,101 @@
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import BackgroundTask
+from server.db.models import BackgroundTask, Run
+from server.db.session_lock import SessionBusy, session_write
+
+
+class SubagentQuotaExceeded(Exception):
+    """子任务并发或单轮累计额度超限。"""
+
+
+async def create_subagent_task_locked(
+    session: AsyncSession,
+    *,
+    task_id: str,
+    session_id: str,
+    user_id: str,
+    agent_id: str,
+    origin_run_id: str,
+    tool_call_id: str,
+    args: dict,
+    meta: dict,
+    owner_instance_id: str = "",
+    max_concurrent: int = 4,
+    max_per_run: int = 8,
+) -> BackgroundTask:
+    """在父会话行锁内核验父 Run、并发额度(跨 Run)与单 Run 累计额度后登记 sub_agent 任务;同 ID 幂等。"""
+    async with session_write(session, session_id, user_id):
+        existing = await session.get(BackgroundTask, task_id, populate_existing=True)
+        if existing is not None:
+            if (
+                existing.session_id == session_id
+                and existing.origin_run_id == origin_run_id
+                and existing.tool_call_id == tool_call_id
+            ):
+                return existing
+            raise SessionBusy("subagent task id conflict")
+
+        run_row = (
+            await session.execute(
+                select(Run.status, Run.owner_instance_id)
+                .where(Run.id == origin_run_id, Run.session_id == session_id)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if run_row is None or run_row.status != "running":
+            raise SessionBusy("父任务已结束或已停止，无法派生新的子任务。")
+        if owner_instance_id and run_row.owner_instance_id and run_row.owner_instance_id != owner_instance_id:
+            raise SessionBusy("父任务执行权已转移，无法派生新的子任务。")
+
+        running_count = int(
+            await session.scalar(
+                select(func.count(BackgroundTask.id)).where(
+                    BackgroundTask.session_id == session_id,
+                    BackgroundTask.tool_name == "sub_agent",
+                    BackgroundTask.status == "running",
+                )
+            )
+            or 0
+        )
+        if running_count >= max_concurrent:
+            raise SubagentQuotaExceeded(
+                f"已有 {running_count} 个子任务在运行（上限 {max_concurrent} 个），请等待其中一个结束后再派生。"
+            )
+
+        per_run_count = int(
+            await session.scalar(
+                select(func.count(BackgroundTask.id)).where(
+                    BackgroundTask.session_id == session_id,
+                    BackgroundTask.origin_run_id == origin_run_id,
+                    BackgroundTask.tool_name == "sub_agent",
+                )
+            )
+            or 0
+        )
+        if per_run_count >= max_per_run:
+            raise SubagentQuotaExceeded(
+                f"本轮已累计派生 {per_run_count} 个子任务（上限 {max_per_run} 个），请基于已有结果完成当前工作。"
+            )
+
+        row = BackgroundTask(
+            id=task_id,
+            session_id=session_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            origin_run_id=origin_run_id,
+            tool_call_id=tool_call_id,
+            tool_name="sub_agent",
+            args=args,
+            meta=meta,
+            status="running",
+            owner_instance_id=owner_instance_id,
+            notice_delivered=False,
+        )
+        session.add(row)
+        await session.flush()
+    await session.refresh(row)
+    return row
 
 
 async def create_task(
@@ -70,6 +164,81 @@ async def list_session_tasks_to_stop(session: AsyncSession, session_id: str) -> 
         select(BackgroundTask).where(
             BackgroundTask.session_id == session_id, BackgroundTask.status.in_(("running", "interrupted"))
         )
+    )
+    return list(rows)
+
+
+async def list_run_tasks(session: AsyncSession, session_id: str, origin_run_id: str) -> list[BackgroundTask]:
+    """查询单次父 Run 派生的全部后台任务(含 sub_agent 及普通后台工具)。"""
+    rows = await session.scalars(
+        select(BackgroundTask)
+        .where(BackgroundTask.session_id == session_id, BackgroundTask.origin_run_id == origin_run_id)
+        .order_by(BackgroundTask.created_at, BackgroundTask.id)
+    )
+    return list(rows)
+
+
+async def list_run_tasks_to_stop(session: AsyncSession, session_id: str, origin_run_id: str) -> list[BackgroundTask]:
+    """查询单次父 Run 派生的所有需要停止的存活/待确认任务。"""
+    rows = await session.scalars(
+        select(BackgroundTask).where(
+            BackgroundTask.session_id == session_id,
+            BackgroundTask.origin_run_id == origin_run_id,
+            BackgroundTask.status.in_(("running", "interrupted")),
+        )
+    )
+    return list(rows)
+
+
+async def list_undelivered_subagent_results(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    """忙时安全点专用:仅查本会话未投递且已 completed/failed 的 sub_agent 任务。"""
+    rows = await session.scalars(
+        select(BackgroundTask)
+        .where(
+            BackgroundTask.session_id == session_id,
+            BackgroundTask.tool_name == "sub_agent",
+            BackgroundTask.status.in_(("completed", "failed")),
+            BackgroundTask.notice_delivered.is_(False),
+        )
+        .order_by(BackgroundTask.finished_at, BackgroundTask.id)
+    )
+    return list(rows)
+
+
+async def list_wakeup_eligible_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    """空闲唤醒专用:过滤 sub_agent 的静默终局(cancelled/interrupted)以及已被用户显式取消的父 Run 所派生的子结果。"""
+    undelivered = await list_undelivered_terminal_tasks(session, session_id)
+    if not undelivered:
+        return []
+    sub_origin_ids = {t.origin_run_id for t in undelivered if t.tool_name == "sub_agent"}
+    cancelled_runs: set[str] = set()
+    if sub_origin_ids:
+        rows = await session.scalars(
+            select(Run.id).where(Run.id.in_(sub_origin_ids), Run.status == "cancelled")
+        )
+        cancelled_runs = set(rows)
+    eligible: list[BackgroundTask] = []
+    for t in undelivered:
+        if t.tool_name == "sub_agent":
+            if t.status not in ("completed", "failed"):
+                continue
+            if t.origin_run_id in cancelled_runs:
+                continue
+        eligible.append(t)
+    return eligible
+
+
+async def list_sessions_with_pending_subagent_wakeups(session: AsyncSession, limit: int = 50) -> list[str]:
+    """漏唤醒补偿巡检:走 idx_bg_pending_tool 找存在未投递 completed/failed 子任务的会话。"""
+    rows = await session.scalars(
+        select(BackgroundTask.session_id)
+        .where(
+            BackgroundTask.tool_name == "sub_agent",
+            BackgroundTask.notice_delivered.is_(False),
+            BackgroundTask.status.in_(("completed", "failed")),
+        )
+        .distinct()
+        .limit(limit)
     )
     return list(rows)
 

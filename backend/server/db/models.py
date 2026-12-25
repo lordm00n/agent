@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from server.db.base import Base
@@ -74,6 +74,7 @@ class BackgroundTask(Base):
         Index("idx_bg_tasks_session_status", "session_id", "status", "created_at"),
         Index("idx_bg_tasks_user_status", "user_id", "status"),
         Index("idx_bg_tasks_status_owner", "status", "owner_instance_id"),
+        Index("idx_bg_pending_tool", "tool_name", "notice_delivered", "status", "session_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -97,6 +98,26 @@ class BackgroundTask(Base):
     @staticmethod
     def new_id() -> str:
         return str(uuid.uuid4())
+
+
+class SubagentEvent(Base):
+    """临时 SubAgent 可见对话事件表(仅追加,无外键,删 session 时同事务清理)。"""
+
+    __tablename__ = "subagent_events"
+    __table_args__ = (
+        UniqueConstraint("task_id", "seq", name="uq_subagent_events_task_seq"),
+        CheckConstraint("seq > 0", name="ck_subagent_events_seq"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[int] = mapped_column(Integer, nullable=False)  # 1 text_delta, 2 tool_start, 3 tool_end
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tool_call_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tool_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    args: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class Message(Base):

@@ -80,7 +80,22 @@ class SessionDetailOut(BaseModel):
     background_tasks: list[BackgroundTaskOut] = []
 
 
+class CascadeCancelItem(BaseModel):
+    id: str
+    tool_name: str
+    label: str
+    status: str
+    reason: str | None = None
+
+
+class CascadeCancelSummary(BaseModel):
+    cancelled: list[CascadeCancelItem] = []
+    unstopped: list[CascadeCancelItem] = []
+    already_terminal: list[CascadeCancelItem] = []
+
+
 class RunStatusOut(BaseModel):
     id: str
     session_id: str
     status: str
+    cascade_cancel: CascadeCancelSummary | None = None

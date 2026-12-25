@@ -27,6 +27,7 @@ class RunState:
     session_id: str
     user_id: str
     agent_id: str = ""
+    trigger: str = "user"
     prompt: str = ""
     messages: list = field(default_factory=list)  # 与 _execute 的 messages 同一列表引用(run_done 快照用)
     event_seq: int = 0

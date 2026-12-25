@@ -48,6 +48,7 @@ class InstanceLiveness:
         heartbeat_ttl: int = DEFAULT_HEARTBEAT_TTL,
         reaper_interval: float = DEFAULT_REAPER_INTERVAL,
         reaper_lock_ttl: int = DEFAULT_REAPER_LOCK_TTL,
+        wakeup_fn=None,
     ):
         self._factory = session_factory
         self._redis = redis_client
@@ -56,9 +57,13 @@ class InstanceLiveness:
         self._heartbeat_ttl = heartbeat_ttl
         self._reaper_interval = reaper_interval
         self._reaper_lock_ttl = reaper_lock_ttl
+        self._wakeup_fn = wakeup_fn
         self._heartbeat_task: asyncio.Task | None = None
         self._reaper_task: asyncio.Task | None = None
         self._stopping = False
+
+    def bind_wakeup(self, wakeup_fn) -> None:
+        self._wakeup_fn = wakeup_fn
 
     async def beat_once(self) -> bool:
         try:
@@ -89,6 +94,7 @@ class InstanceLiveness:
             return 0, 0
 
         if not running_runs and not running_tasks:
+            await self._compensate_pending_wakeups()
             return 0, 0
 
         owners = sorted({owner for _, owner in (*running_runs, *running_tasks) if owner})
@@ -106,27 +112,44 @@ class InstanceLiveness:
 
         stale_run_ids = [rid for rid, owner in running_runs if not owner or owner not in alive]
         stale_task_ids = [tid for tid, owner in running_tasks if not owner or owner not in alive]
-        if not stale_run_ids and not stale_task_ids:
-            return 0, 0
-
         reaped_runs = 0
         reaped_tasks = 0
+        if stale_run_ids or stale_task_ids:
+            try:
+                async with self._factory() as s:
+                    if stale_run_ids:
+                        reaped_runs = await session_store.interrupt_runs_by_ids(s, stale_run_ids, error="instance lost")
+                    if stale_task_ids:
+                        reaped_tasks = await task_store.interrupt_tasks_by_ids(s, stale_task_ids, error="instance lost")
+            except Exception:
+                logger.exception("reaper failed to interrupt stale rows")
+                return reaped_runs, reaped_tasks
+
+            if reaped_runs or reaped_tasks:
+                logger.warning(
+                    "reaper (%s) interrupted stale rows from lost instances: runs=%d tasks=%d",
+                    self.instance_id, reaped_runs, reaped_tasks,
+                )
+        await self._compensate_pending_wakeups()
+        return reaped_runs, reaped_tasks
+
+    async def _compensate_pending_wakeups(self) -> None:
+        """漏唤醒补偿:释放查询连接后,对存在未投递 completed/failed 子任务的空闲会话补发唤醒。"""
+        if self._stopping or self._wakeup_fn is None:
+            return
         try:
             async with self._factory() as s:
-                if stale_run_ids:
-                    reaped_runs = await session_store.interrupt_runs_by_ids(s, stale_run_ids, error="instance lost")
-                if stale_task_ids:
-                    reaped_tasks = await task_store.interrupt_tasks_by_ids(s, stale_task_ids, error="instance lost")
+                session_ids = await task_store.list_sessions_with_pending_subagent_wakeups(s, limit=50)
         except Exception:
-            logger.exception("reaper failed to interrupt stale rows")
-            return reaped_runs, reaped_tasks
-
-        if reaped_runs or reaped_tasks:
-            logger.warning(
-                "reaper (%s) interrupted stale rows from lost instances: runs=%d tasks=%d",
-                self.instance_id, reaped_runs, reaped_tasks,
-            )
-        return reaped_runs, reaped_tasks
+            logger.warning("reaper failed to query pending subagent wakeups", exc_info=True)
+            return
+        for sid in session_ids:
+            if self._stopping:
+                return
+            try:
+                await self._wakeup_fn(sid)
+            except Exception:
+                logger.warning("reaper failed to compensate wakeup for session %s", sid, exc_info=True)
 
     async def _heartbeat_loop(self) -> None:
         try:

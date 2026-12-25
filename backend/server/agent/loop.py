@@ -69,7 +69,7 @@ async def agent_loop(
     messages: list,
     client,
     registry,
-    max_turns: int = 20,
+    max_turns: int = 30,
     tool_execution: str = "parallel",
     on_message=None,
     before_request=None,
@@ -151,49 +151,57 @@ async def agent_loop(
                 registry.execution_mode(name) == "sequential" for _, name, *_ in pending
             )
 
-            if run_parallel:
-                # ToolStart 仍按批内顺序先全部发出(模型视角的“意图”);
-                # ToolEnd 按完成顺序发出;但 tool 消息入历史严格按批内原始顺序
-                # —— OpenAI 要求 assistant 的每个 tool_call 都有对应 tool 消息,
-                # 且部分模型对 tool 消息顺序敏感。
-                for id, name, _raw, args, _problem in pending:
-                    yield ToolStartEvent(id=id, name=name, args=args or {})
-                async def _run(index, id, name, args, problem):
-                    return index, id, await _result(id, name, args, problem)
+            begin_batch = getattr(registry, "begin_tool_batch", None)
+            end_batch = getattr(registry, "end_tool_batch", None)
+            if begin_batch is not None:
+                begin_batch()
+            try:
+                if run_parallel:
+                    # ToolStart 仍按批内顺序先全部发出(模型视角的“意图”);
+                    # ToolEnd 按完成顺序发出;但 tool 消息入历史严格按批内原始顺序
+                    # —— OpenAI 要求 assistant 的每个 tool_call 都有对应 tool 消息,
+                    # 且部分模型对 tool 消息顺序敏感。
+                    for id, name, _raw, args, _problem in pending:
+                        yield ToolStartEvent(id=id, name=name, args=args or {})
+                    async def _run(index, id, name, args, problem):
+                        return index, id, await _result(id, name, args, problem)
 
-                tasks = [
-                    asyncio.create_task(_run(i, id, name, args, problem))
-                    for i, (id, name, _raw, args, problem) in enumerate(pending)
-                ]
-                results: list[str] = [""] * len(tasks)
-                try:
-                    for fut in asyncio.as_completed(tasks):
-                        index, id, result = await fut
-                        results[index] = result
+                    tasks = [
+                        asyncio.create_task(_run(i, id, name, args, problem))
+                        for i, (id, name, _raw, args, problem) in enumerate(pending)
+                    ]
+                    results: list[str] = [""] * len(tasks)
+                    try:
+                        for fut in asyncio.as_completed(tasks):
+                            index, id, result = await fut
+                            results[index] = result
+                            yield ToolEndEvent(id=id, result=result)
+                    finally:
+                        # asyncio.as_completed 的 _wait_for_one 被取消时不向子任务传播,
+                        # 必须显式取消并等待未完成的工具任务清理完毕,防止孤儿任务继续执行/转后台。
+                        unfinished = [t for t in tasks if not t.done()]
+                        for t in unfinished:
+                            t.cancel()
+                        if unfinished:
+                            await asyncio.gather(*unfinished, return_exceptions=True)
+                    # tool 消息定稿点是整批结束:按批内原始顺序逐条入历史并上报
+                    for (id, *_), result in zip(pending, results):
+                        result_msg = tool_result_message(id, result)
+                        messages.append(result_msg)
+                        if on_message is not None:
+                            await on_message(result_msg, usage_tokens=None)
+                else:
+                    for id, name, _raw, args, problem in pending:
+                        yield ToolStartEvent(id=id, name=name, args=args or {})
+                        result = await _result(id, name, args, problem)
                         yield ToolEndEvent(id=id, result=result)
-                finally:
-                    # asyncio.as_completed 的 _wait_for_one 被取消时不向子任务传播,
-                    # 必须显式取消并等待未完成的工具任务清理完毕,防止孤儿任务继续执行/转后台。
-                    unfinished = [t for t in tasks if not t.done()]
-                    for t in unfinished:
-                        t.cancel()
-                    if unfinished:
-                        await asyncio.gather(*unfinished, return_exceptions=True)
-                # tool 消息定稿点是整批结束:按批内原始顺序逐条入历史并上报
-                for (id, *_), result in zip(pending, results):
-                    result_msg = tool_result_message(id, result)
-                    messages.append(result_msg)
-                    if on_message is not None:
-                        await on_message(result_msg, usage_tokens=None)
-            else:
-                for id, name, _raw, args, problem in pending:
-                    yield ToolStartEvent(id=id, name=name, args=args or {})
-                    result = await _result(id, name, args, problem)
-                    yield ToolEndEvent(id=id, result=result)
-                    result_msg = tool_result_message(id, result)
-                    messages.append(result_msg)
-                    if on_message is not None:
-                        await on_message(result_msg, usage_tokens=None)
+                        result_msg = tool_result_message(id, result)
+                        messages.append(result_msg)
+                        if on_message is not None:
+                            await on_message(result_msg, usage_tokens=None)
+            finally:
+                if end_batch is not None:
+                    end_batch()
             # 工具结果已入历史,回到循环顶部发起下一轮模型请求 ——
             # 模型看到结果后或继续调工具,或给出最终回答。
 

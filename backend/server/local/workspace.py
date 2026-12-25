@@ -41,11 +41,27 @@ class LocalWorkspace:
         return (await self.read_bytes(path)).decode("utf-8", errors="replace")
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        target = Path(self.resolve(path))
+        resolved = self.resolve(path)
+        target = Path(os.path.realpath(resolved) if os.path.islink(resolved) else resolved)
 
         def _write():
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            mode = target.stat().st_mode if target.exists() else None
+            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if mode is not None:
+                    os.chmod(tmp_name, mode)
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
         await asyncio.to_thread(_write)
 

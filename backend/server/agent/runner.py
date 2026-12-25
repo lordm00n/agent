@@ -104,7 +104,21 @@ class RunManager:
             yield item
 
     async def cancel(self, user_id: str, run_id: str) -> str:
-        return await self.cancel_and_wait(user_id, run_id)
+        status, _ = await self.cancel_with_details(user_id, run_id)
+        return status
+
+    async def cancel_with_details(self, user_id: str, run_id: str) -> tuple[str, dict | None]:
+        """显式停止父 Run:若本次将其终局为 cancelled,则级联取消本轮所有存活后台任务并返回摘要。"""
+        async with self._factory() as s:
+            owned = await store.get_owned_run(s, user_id, run_id)
+        if owned is None:
+            raise RunNotFound("run not found")
+        session_id = owned[0].session_id
+        status = await self.cancel_and_wait(user_id, run_id, suppress_idle_wakeup=True)
+        cascade = None
+        if status == "cancelled" and self._task_manager is not None:
+            cascade = await self._task_manager.cancel_run_tasks(session_id, run_id)
+        return status, cascade
 
     async def cancel_and_wait(self, user_id: str, run_id: str, *, suppress_idle_wakeup: bool = False) -> str:
         return await self._control.cancel_and_wait(
@@ -221,12 +235,17 @@ class RunManager:
             prepared.workspace, prepared.catalog,
             ExecutionContext(
                 user_id=setup.user_id, agent_id=setup.agent_id, session_id=setup.session_id,
-                run_id=run_id, mode=setup.mode, call_depth=setup.call_depth,
+                run_id=run_id, mode=setup.mode, trigger=setup.trigger, call_depth=setup.call_depth,
                 workspace=prepared.workspace, task_manager=self._task_manager,
                 sandbox_handle=prepared.sandbox_handle, on_tool_meta=_publish_tool_meta,
                 orchestration_targets=setup.orchestration_targets,
                 settings=self._settings,
                 a2a_http_client_factory=self._a2a_http_client_factory,
+                redis_client=self._redis,
+                llm=self._llm,
+                agents_md_text=prepared.agents_md_text,
+                catalog=prepared.catalog,
+                session_factory=self._factory,
             ),
         )
 
@@ -310,8 +329,8 @@ class RunManager:
                 async with self._locked_session_row(s, sid, setup.user_id, lease):
                     if sid in self._active_by_session:
                         return None
-                    # 同事务再次捞未投递任务,合并工作区准备期间刚完成的任务。
-                    undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
+                    # 同事务再次捞未投递任务,合并工作区准备期间刚完成的任务(过滤 sub_agent 静默终局)。
+                    undelivered = await task_store.list_wakeup_eligible_tasks(s, sid)
                 if not any(t.status in ("completed", "failed") for t in undelivered):
                     return None
                 tr_msg = task_result_message(undelivered)
@@ -344,7 +363,7 @@ class RunManager:
             raise RunSetupFailed("server is shutting down")
         state = RunState(
             run_id=run_id, session_id=setup.session_id, user_id=setup.user_id, registry=registry,
-            agent_id=setup.agent_id, prompt=prompt, messages=messages, seqs=seqs,
+            agent_id=setup.agent_id, trigger=setup.trigger, prompt=prompt, messages=messages, seqs=seqs,
             agents_md_workspace=prepared.workspace if prepared.sandbox_handle else None, agents_md_agent_id=setup.agent_id,
             agents_md_base_hash=prepared.agents_md_base, agents_md_remote_hash=prepared.agents_md_remote,
         )
@@ -441,6 +460,7 @@ class RunManager:
             state, session_factory=self._factory, llm=self._llm, model=self._model, registry=registry,
             profile=self._compaction_profile, run_write=self._run_write, publish=self._stream.publish,
             owner_instance_id=self._instance_id if self._redis is not None else None,
+            task_manager=self._task_manager,
         )
         try:
             async with aclosing(
@@ -507,6 +527,9 @@ class RunManager:
     async def _do_finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
         """终局执行体:max_turns 停后台任务 → 回写 AGENTS.md → 条件更新 DB → hook → 广播终局并摘注册表。"""
         published = False
+        if status == "cancelled":
+            # 用户显式停止父 Run:不触发刚停完就立刻被后台任务唤醒
+            state.suppress_idle_wakeup = True
         if status == "failed" and is_max_turns_error(error):
             # 触发 max_turns 失控保险丝:禁止随后被后台任务再次唤醒,并在释放 running 状态前停掉运行中的后台任务。
             state.suppress_idle_wakeup = True

@@ -135,6 +135,7 @@ def create_app(
         redis_client=shared_redis,
         a2a_http_client_factory=a2a_http_client_factory,
     )
+    app.state.liveness.bind_wakeup(app.state.run_manager.start_wakeup_run)
     app.state.sessions = sessions_store or RedisSessionStore(shared_redis)
     app.state.workspace_root = settings.workspace_root
     app.include_router(health.router)

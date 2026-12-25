@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
+from server.db import subagent_events as subagent_event_store
 from server.db import tasks as task_store
 from server.db.models import Agent, ChatSession, Compaction, Message, Run
 from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
@@ -263,6 +264,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
     try:
         async with session_write(session, session_id, user_id):
             await sandbox_store.delete_session_records(session, session_id)
+            await subagent_event_store.stage_delete_session_subagent_events(session, session_id)
             await task_store.stage_delete_session_tasks(session, session_id)
             await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
             await session.execute(delete(Message).where(Message.session_id == session_id))

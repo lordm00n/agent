@@ -4,8 +4,8 @@ import json
 import logging
 
 from server.agent import compaction as comp
-from server.agent.context import repair_run_messages
-from server.agent.events import CompactionEndEvent, CompactionStartEvent
+from server.agent.context import pack_task_result_messages, repair_run_messages, task_result_item
+from server.agent.events import CompactionEndEvent, CompactionStartEvent, TaskResultEvent
 from server.agent.run_state import RunState
 from server.db import compactions as comp_store
 from server.db import messages as msg_store
@@ -54,7 +54,10 @@ async def history_view(s, session_id: str):
 class RunContext:
     """单次 agent_loop 的两个消息回调,共享同一份 RunState 和属主写保护。"""
 
-    def __init__(self, state: RunState, *, session_factory, llm, model, registry, profile, run_write, publish, owner_instance_id):
+    def __init__(
+        self, state: RunState, *, session_factory, llm, model, registry, profile, run_write, publish,
+        owner_instance_id, task_manager=None,
+    ):
         self._state = state
         self._factory = session_factory
         self._llm = llm
@@ -64,6 +67,7 @@ class RunContext:
         self._run_write = run_write
         self._publish = publish
         self._owner_instance_id = owner_instance_id
+        self._task_manager = task_manager
 
     async def persist_message(self, message: dict, usage_tokens=None) -> None:
         """逐条独立事务落库并回填 seq;失败包装成 persistence 错误上抛。"""
@@ -79,8 +83,35 @@ class RunContext:
             logger.exception("message persistence failed for run %s", state.run_id)
             raise RuntimeError(f"message persistence failed: {e}") from e
 
+    async def _deliver_pending_subagent_results(self, messages: list) -> None:
+        """忙时安全点(每次 client.stream 前):同事务领取已完成/失败的 sub_agent 结果并注入上下文。"""
+        state = self._state
+        if state.trigger == "a2a":
+            return
+        async with self._run_write(state, message=True) as s:
+            rows, claimed = await msg_store.deliver_subagent_results_in_tx(
+                s,
+                session_id=state.session_id,
+                run_id=state.run_id,
+                owner_instance_id=self._owner_instance_id,
+                pack_messages=pack_task_result_messages,
+            )
+        if not rows:
+            return
+        for row in rows:
+            messages.append(msg_store.message_to_dict(row))
+            state.seqs.append(row.seq)
+        await self._publish(
+            state,
+            TaskResultEvent(tasks=[task_result_item(t) for t in claimed], wakeup=False),
+        )
+        if self._task_manager is not None:
+            for t in claimed:
+                await self._task_manager.notify_task_updated(t.id)
+
     async def before_request(self, messages: list) -> None:
-        """超阈值时摘要旧段、写检查点、就地改写上下文。"""
+        """先在安全点领取已终局 SubAgent 回执,再按阈值做上下文压缩。"""
+        await self._deliver_pending_subagent_results(messages)
         state = self._state
         profile = self._profile
         if profile is None:

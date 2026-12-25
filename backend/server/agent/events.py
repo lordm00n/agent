@@ -29,6 +29,14 @@ class ToolMetaEvent:
 
 
 @dataclass
+class TaskResultEvent:
+    """父 Run 忙时安全点注入子任务结果后推给前端的可重放通知(非唤醒)。"""
+
+    tasks: list[dict]
+    wakeup: bool = False
+
+
+@dataclass
 class CompactionStartEvent:
     pass
 
@@ -54,8 +62,8 @@ class CancelledEvent:
 
 
 AgentEvent = (
-    TextDeltaEvent | ToolStartEvent | ToolEndEvent | ToolMetaEvent | CompactionStartEvent
-    | CompactionEndEvent | DoneEvent | ErrorEvent | CancelledEvent
+    TextDeltaEvent | ToolStartEvent | ToolEndEvent | ToolMetaEvent | TaskResultEvent
+    | CompactionStartEvent | CompactionEndEvent | DoneEvent | ErrorEvent | CancelledEvent
 )
 
 _TYPE_NAMES = {
@@ -63,6 +71,7 @@ _TYPE_NAMES = {
     ToolStartEvent: "tool_start",
     ToolEndEvent: "tool_end",
     ToolMetaEvent: "tool_meta",
+    TaskResultEvent: "task_result",
     CompactionStartEvent: "compaction_start",
     CompactionEndEvent: "compaction_end",
     DoneEvent: "done",
@@ -95,6 +104,8 @@ def to_sse(event: AgentEvent, seq: int) -> str:
         payload = {"type": type_name, "seq": seq, "id": event.id, "result": event.result}
     elif isinstance(event, ToolMetaEvent):
         payload = {"type": type_name, "seq": seq, "id": event.id, "meta": event.meta}
+    elif isinstance(event, TaskResultEvent):
+        payload = {"type": type_name, "seq": seq, "tasks": event.tasks, "wakeup": event.wakeup}
     elif isinstance(event, DoneEvent):
         payload = {"type": type_name, "seq": seq, "status": "completed"}
     elif isinstance(event, ErrorEvent):

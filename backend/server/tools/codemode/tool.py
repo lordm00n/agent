@@ -18,6 +18,7 @@ from websockets.asyncio.client import connect as ws_connect
 
 from server.sandbox.workspace import Workspace
 from server.tools.dispatcher import Tool, ToolDispatcher
+from server.tools.file_versions import FileVersionTracker, current_file_tracker
 
 from .declarations import render_declarations, tool_specs
 
@@ -60,6 +61,7 @@ def _output_text(state: dict) -> str:
 
 def make_codemode_tool(workspace: Workspace, dispatcher: ToolDispatcher, callable_tools: list[Tool]) -> Tool:
     specs = tool_specs(callable_tools)
+    allowed_names = frozenset(t.name for t in callable_tools)
     head = (
         f"Run Python code that orchestrates the other tools locally in {workspace.root}.\n"
         if workspace.mode == "local"
@@ -73,11 +75,19 @@ def make_codemode_tool(workspace: Workspace, dispatcher: ToolDispatcher, callabl
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 300:
             raise ValueError("timeout_seconds must be a number between 1 and 300")
         state: dict = {"output": [], "output_len": 0, "truncated": False, "calls": []}
+        parent_tracker = dispatcher.context.file_tracker
+        script_tracker = parent_tracker.fork() if isinstance(parent_tracker, FileVersionTracker) else None
         async with run_lock:
+            token = current_file_tracker.set(script_tracker) if script_tracker is not None else None
             try:
-                return await asyncio.wait_for(_execute(workspace, dispatcher, specs, args["code"], state), timeout)
+                return await asyncio.wait_for(
+                    _execute(workspace, dispatcher, specs, allowed_names, args["code"], state), timeout
+                )
             except TimeoutError:
                 return {"status": "timeout", "output": _output_text(state), "return_value": None, "calls": state["calls"]}
+            finally:
+                if token is not None:
+                    current_file_tracker.reset(token)
 
     return Tool(
         name="codemode",
@@ -96,22 +106,29 @@ def make_codemode_tool(workspace: Workspace, dispatcher: ToolDispatcher, callabl
     )
 
 
-async def _execute(workspace, dispatcher, specs, code: str, state: dict) -> dict:
+async def _execute(workspace, dispatcher, specs, allowed_names: frozenset[str], code: str, state: dict) -> dict:
     last: _StartupError | None = None
     for _ in range(3):
         state["calls"] = []
         try:
-            return await _attempt(workspace, dispatcher, specs, code, state)
+            return await _attempt(workspace, dispatcher, specs, allowed_names, code, state)
         except _StartupError as e:
             last = e
     raise RuntimeError(str(last))
 
 
-async def _dispatch_and_reply(conn, dispatcher, state: dict, msg: dict, send_lock: asyncio.Lock) -> None:
+async def _dispatch_and_reply(
+    conn, dispatcher, allowed_names: frozenset[str], state: dict, msg: dict, send_lock: asyncio.Lock
+) -> None:
     started = time.monotonic()
-    outcome = await dispatcher.dispatch(msg.get("name", ""), msg.get("args") or {}, source="codemode")
+    name = msg.get("name", "")
+    if name not in allowed_names:
+        from server.tools.dispatcher import ToolOutcome
+        outcome = ToolOutcome(ok=False, error=f"tool {name!r} is not allowed inside codemode")
+    else:
+        outcome = await dispatcher.dispatch(name, msg.get("args") or {}, source="codemode")
     state["calls"].append({
-        "name": msg.get("name", ""),
+        "name": name,
         "status": "ok" if outcome.ok else "error",
         "duration_ms": int((time.monotonic() - started) * 1000),
     })
@@ -127,7 +144,7 @@ async def _dispatch_and_reply(conn, dispatcher, state: dict, msg: dict, send_loc
         pass  # 脚本已结束/连接已关:回复无处可去,记录已保留
 
 
-async def _attempt(workspace, dispatcher, specs, code: str, state: dict) -> dict:
+async def _attempt(workspace, dispatcher, specs, allowed_names: frozenset[str], code: str, state: dict) -> dict:
     exec_id = secrets.token_hex(6)
     token = secrets.token_urlsafe(24)
     port = 20000 + secrets.randbelow(20000)
@@ -155,7 +172,7 @@ async def _attempt(workspace, dispatcher, specs, code: str, state: dict) -> dict
             if kind == "output":
                 _accumulate(state, msg.get("text", ""))
             elif kind == "call":
-                task = asyncio.create_task(_dispatch_and_reply(conn, dispatcher, state, msg, send_lock))
+                task = asyncio.create_task(_dispatch_and_reply(conn, dispatcher, allowed_names, state, msg, send_lock))
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
             elif kind == "done":

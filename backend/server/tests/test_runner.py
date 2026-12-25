@@ -752,6 +752,10 @@ async def test_local_run_agents_md_readonly_skills_and_shared_dir(session_factor
     storage = LocalObjectStorage(tmp_path / "obj")
     llm = FakeLLM([
         [
+            ToolCallDelta(index=0, id="c0", name="read", args_fragment='{"path":"AGENTS.md"}'),
+            Finish(reason="tool_calls"),
+        ],
+        [
             ToolCallDelta(index=0, id="c1", name="write", args_fragment='{"path":"AGENTS.md","content":"# edited"}'),
             Finish(reason="tool_calls"),
         ],

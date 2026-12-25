@@ -278,7 +278,7 @@ async def subscribe_events(
     return _sse_response(_sse_stream(request, owned[0].id, after_seq))
 
 
-@router.post("/runs/{run_id}/cancel", response_model=RunStatusOut)
+@router.post("/runs/{run_id}/cancel", response_model=RunStatusOut, response_model_exclude_none=True)
 async def cancel_run(
     run_id: str,
     request: Request,
@@ -291,12 +291,12 @@ async def cancel_run(
             raise HTTPException(status_code=404, detail="run not found")
         run_id, session_id = owned[0].id, owned[0].session_id
     try:
-        status = await request.app.state.run_manager.cancel(user_id=user.id, run_id=run_id)
+        status, cascade = await request.app.state.run_manager.cancel_with_details(user_id=user.id, run_id=run_id)
     except RunNotFound:
         raise HTTPException(status_code=404, detail="run not found") from None
     except RunSetupFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from None
-    return RunStatusOut(id=run_id, session_id=session_id, status=status)
+    return RunStatusOut(id=run_id, session_id=session_id, status=status, cascade_cancel=cascade)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

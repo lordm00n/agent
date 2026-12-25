@@ -33,14 +33,29 @@ def backgrounded_placeholder(task_id: str, tool_name: str) -> dict:
     }
 
 
+def subagent_placeholder(task_id: str) -> dict:
+    """sub_agent 专用立即后台占位 payload(进 role=tool)。"""
+    return {
+        "status": "backgrounded",
+        "tool": "sub_agent",
+        "task_id": task_id,
+        "subagent_id": task_id,
+        "message": "已派发；继续其他工作，结果会自动回传，无需轮询。",
+    }
+
+
 def _task_label(t) -> str | None:
-    """提取任务简短可读标识(A2A 取目标 Agent 名,bash 等取首参摘要),便于区分多任务回执。"""
+    """提取任务简短可读标识(sub_agent 取临时名,A2A 取目标 Agent 名,bash 等取首参摘要)。"""
+    args = getattr(t, "args", None)
+    if t.tool_name == "sub_agent" and isinstance(args, dict):
+        name = args.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
     meta = getattr(t, "meta", None)
     if t.tool_name == "a2a_call_agent" and isinstance(meta, dict):
         name = meta.get("target_agent_name")
         if isinstance(name, str) and name.strip():
             return name.strip()
-    args = getattr(t, "args", None)
     if isinstance(args, dict):
         for key in ("command", "code", "task", "path", "query"):
             val = args.get(key)
@@ -50,31 +65,64 @@ def _task_label(t) -> str | None:
     return None
 
 
+def task_result_item(t) -> dict:
+    """把单条终局后台任务打包为回执项(供消息入库与父 Run SSE 复用)。"""
+    item: dict = {
+        "task_id": t.id,
+        "tool": t.tool_name,
+        "tool_call_id": t.tool_call_id,
+        "status": t.status,
+    }
+    if t.tool_name == "sub_agent":
+        item["subagent_id"] = t.id
+    label = _task_label(t)
+    if label:
+        item["label"] = label
+    if t.result is not None:
+        item["result"] = t.result
+    if t.error is not None:
+        item["error"] = t.error
+    if t.created_at is not None and t.finished_at is not None:
+        item["duration_ms"] = max(0, int((t.finished_at - t.created_at).total_seconds() * 1000))
+    return item
+
+
 def task_result_message(tasks: list) -> dict:
     """把一条或多条终局后台任务打包为 subtype=task_result 回执消息。"""
-    items = []
-    for t in tasks:
-        item: dict = {
-            "task_id": t.id,
-            "tool": t.tool_name,
-            "tool_call_id": t.tool_call_id,
-            "status": t.status,
-        }
-        label = _task_label(t)
-        if label:
-            item["label"] = label
-        if t.result is not None:
-            item["result"] = t.result
-        if t.error is not None:
-            item["error"] = t.error
-        if t.created_at is not None and t.finished_at is not None:
-            item["duration_ms"] = max(0, int((t.finished_at - t.created_at).total_seconds() * 1000))
-        items.append(item)
+    items = [task_result_item(t) for t in tasks]
     return {
         "role": "user",
         "subtype": "task_result",
         "content": json.dumps({"tasks": items}, ensure_ascii=False),
     }
+
+
+def pack_task_result_messages(tasks: list, *, max_bytes: int = 56_000) -> list[dict]:
+    """按最终 JSON UTF-8 字节预算拆包,保证不超 MySQL TEXT 上限且不静默丢项。"""
+    if not tasks:
+        return []
+    messages: list[dict] = []
+    bucket: list[dict] = []
+    for t in tasks:
+        item = task_result_item(t)
+        candidate = bucket + [item]
+        encoded = json.dumps({"tasks": candidate}, ensure_ascii=False).encode("utf-8")
+        if bucket and len(encoded) > max_bytes:
+            messages.append({
+                "role": "user",
+                "subtype": "task_result",
+                "content": json.dumps({"tasks": bucket}, ensure_ascii=False),
+            })
+            bucket = [item]
+        else:
+            bucket = candidate
+    if bucket:
+        messages.append({
+            "role": "user",
+            "subtype": "task_result",
+            "content": json.dumps({"tasks": bucket}, ensure_ascii=False),
+        })
+    return messages
 
 
 def assistant_message(content: str | None, tool_calls: list[ToolCall]) -> dict:

@@ -113,9 +113,10 @@ async def test_codemode_oversized_return_is_script_error(tmp_path):
 # 双脚本同 run 并发执行:per-run 锁串行,两者都成功且不自锁(嵌套 sequential 工具可用)
 async def test_codemode_concurrent_invocations_serialized(tmp_path):
     reg = default_registry(str(tmp_path))
-    code = 'tools_sync.write(path="f.txt", content="x")\nawait asyncio.sleep(0.2)\nreturn 1'
+    code1 = 'tools_sync.write(path="f1.txt", content="x")\nawait asyncio.sleep(0.2)\nreturn 1'
+    code2 = 'tools_sync.write(path="f2.txt", content="y")\nawait asyncio.sleep(0.2)\nreturn 2'
     outs = await asyncio.gather(
-        reg.execute("codemode", {"code": code}),
-        reg.execute("codemode", {"code": code}),
+        reg.execute("codemode", {"code": code1}),
+        reg.execute("codemode", {"code": code2}),
     )
     assert all(_result(o)["status"] == "completed" for o in outs)

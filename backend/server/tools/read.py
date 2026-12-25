@@ -2,16 +2,19 @@
 
 from server.sandbox.workspace import Workspace
 
+from .file_versions import FileGuard
 from .registry import Tool
 
 DEFAULT_MAX_LINES = 2000
 
 
-def make_read_tool(workspace: Workspace, max_lines: int = DEFAULT_MAX_LINES) -> Tool:
+def make_read_tool(workspace: Workspace, max_lines: int = DEFAULT_MAX_LINES, *, file_guard: FileGuard | None = None) -> Tool:
     async def fn(args: dict) -> dict:
-        path = workspace.resolve(args["path"])
         offset = max(args.get("offset", 1), 1)
         limit = min(args.get("limit", max_lines), max_lines)
+        if file_guard is not None:
+            return await file_guard.read(args["path"], offset=offset, limit=limit, max_lines=max_lines)
+        path = workspace.resolve(args["path"])
         content = await workspace.read_text(path)
         lines = content.splitlines(keepends=True)
         window = lines[offset - 1: offset - 1 + limit]
