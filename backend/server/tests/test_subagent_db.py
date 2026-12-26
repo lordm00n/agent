@@ -1,13 +1,13 @@
-"""SubAgent DB 存取层测试:事件追加/分页/清理、并发与每轮额度原子校验、忙时同事务领取与静默隔离。"""
+"""SubAgent DB 存取层测试:隐藏子会话创建/追问登记、追问上限与并发互斥、删父会话级联清理、额度原子校验与忙时同事务领取。"""
 
 import pytest
 
 from server.agent.context import task_result_message
 from server.auth.password import hash_password
 from server.db import agents as agent_store
+from server.db import compactions as comp_store
 from server.db import messages as msg_store
 from server.db import sessions as session_store
-from server.db import subagent_events as event_store
 from server.db import tasks as task_store
 from server.db import users as user_store
 
@@ -28,11 +28,11 @@ async def _seed_run(session_factory, *, username="u1"):
         return user, agent, sess, run
 
 
-# 场景 1:subagent_events 按任务顺序递增 seq、分页读取、同步更新 meta,并在删会话时同事务级联清理
-async def test_subagent_events_append_paginate_and_cascade_delete(session_factory):
+# 场景 1:首次派发创建隐藏 trigger=subagent 子会话与首轮 Run/Message,侧栏不可见,删父会话同事务级联清理全部子记录
+async def test_subagent_hidden_session_messages_and_cascade_delete(session_factory):
     user, agent, sess, run = await _seed_run(session_factory)
     async with session_factory() as s:
-        task = await task_store.create_subagent_task_locked(
+        reg = await task_store.create_subagent_task_locked(
             s,
             task_id="sub-1",
             session_id=sess.id,
@@ -41,59 +41,155 @@ async def test_subagent_events_append_paginate_and_cascade_delete(session_factor
             origin_run_id=run.id,
             tool_call_id="tc-1",
             args={"name": "前端开发", "task": "修 Esc"},
-            meta={"subagent_id": "sub-1", "last_action": "已派发", "last_action_seq": 0},
+            meta={"last_action": "已派发", "last_action_seq": 0},
             owner_instance_id="inst-1",
         )
+    assert reg.task.id == "sub-1"
+    assert reg.subagent_id == "sub-1"
+    assert reg.turn == 1
+    assert reg.name == "前端开发"
+    assert reg.task.meta["subagent_id"] == "sub-1"
+    assert reg.task.meta["subagent_run_id"] == reg.sub_run_id
+    assert reg.task.meta["turn"] == 1
+
+    # 隐藏子会话落库在 sessions/runs/messages 表,但 list_sessions 侧栏列表不返回它
+    async with session_factory() as s:
+        sub_sess = await session_store.get_owned_session(s, user.id, reg.subagent_id)
+        listed = await session_store.list_sessions(s, user.id)
+        sub_msgs = await msg_store.list_session_messages(s, reg.subagent_id)
+        await comp_store.append_compaction(
+            s, reg.subagent_id, boundary_seq=1, summary="s", tokens_before=100, model="gpt-4o-mini"
+        )
+    assert sub_sess is not None and sub_sess.trigger == "subagent" and sub_sess.parent_session_id == sess.id
+    assert [row[0].id for row in listed] == [sess.id]
+    assert len(sub_msgs) == 1 and sub_msgs[0].role == "user" and sub_msgs[0].content == "修 Esc"
+
+    # 删父会话同事务清空子 sessions / runs / messages / compactions
+    async with session_factory() as s:
+        await session_store.finish_run(s, reg.sub_run_id, "completed")
+        await task_store.finish_task(s, reg.task.id, status="completed", result='{"output":"ok"}')
+        await session_store.finish_run(s, run.id, "completed")
+        assert await session_store.delete_session(s, user.id, sess.id) is True
 
     async with session_factory() as s:
-        rows = await event_store.append_events(
+        assert await session_store.get_owned_session(s, user.id, reg.subagent_id) is None
+        assert await session_store.list_runs(s, reg.subagent_id) == []
+        assert await msg_store.list_session_messages(s, reg.subagent_id) == []
+        assert await comp_store.latest_compaction(s, reg.subagent_id) is None
+
+
+# 场景 2:追问登记 —— 运行中拒绝、四种终局均允许追问、第 5 次追问成功、第 6 次超限拒绝、越权/不存在拒绝
+async def test_subagent_followup_states_and_max_5_limit(session_factory):
+    user, agent, sess, run = await _seed_run(session_factory, username="u_fu")
+    async with session_factory() as s:
+        first = await task_store.create_subagent_task_locked(
             s,
+            task_id="sub-t1",
             session_id=sess.id,
-            task_id=task.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-1",
+            args={"name": "调研助手", "task": "第一轮"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
             owner_instance_id="inst-1",
-            events=[
-                {"kind": event_store.KIND_TEXT, "content": "我先读取文件"},
-                {"kind": event_store.KIND_TOOL_START, "tool_call_id": "c1", "tool_name": "read", "args": {"path": "a.py"}},
-                {"kind": event_store.KIND_TOOL_END, "tool_call_id": "c1", "content": '{"result":"ok"}'},
-            ],
-            meta={"subagent_id": "sub-1", "last_action": "读取 a.py", "last_action_seq": 2},
+            max_per_run=20,
         )
-    assert [r.seq for r in rows] == [1, 2, 3]
 
-    # 分页读取与 has_more 判断
+    # 目标仍在 running 时拒绝追问
     async with session_factory() as s:
-        page1, more1 = await event_store.list_events(s, task.id, after_seq=0, limit=2)
-        page2, more2 = await event_store.list_events(s, task.id, after_seq=2, limit=2)
-        refreshed = await task_store.get_task(s, task.id)
-    assert [r.seq for r in page1] == [1, 2] and more1 is True
-    assert [r.seq for r in page2] == [3] and more2 is False
-    assert refreshed.meta["last_action"] == "读取 a.py"
-
-    # 属主不符或已终局拒绝迟写事件
-    async with session_factory() as s:
-        with pytest.raises(event_store.TaskInactive):
-            await event_store.append_events(
+        with pytest.raises(task_store.SubagentBusy):
+            await task_store.create_subagent_task_locked(
                 s,
+                task_id="sub-busy",
                 session_id=sess.id,
-                task_id=task.id,
-                owner_instance_id="wrong-inst",
-                events=[{"kind": event_store.KIND_TEXT, "content": "late"}],
+                user_id=user.id,
+                agent_id=agent.id,
+                origin_run_id=run.id,
+                tool_call_id="tc-busy",
+                args={"task": "不等完就追问"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
+                owner_instance_id="inst-1",
+                subagent_id=first.subagent_id,
+                max_per_run=20,
             )
 
-    # 删会话同步清掉 subagent_events
+    # 不存在或指向父会话(非 subagent)的 subagent_id 均被拒绝
+    for bad_id in ("nonexistent-id", sess.id):
+        async with session_factory() as s:
+            with pytest.raises(task_store.SubagentNotFound):
+                await task_store.create_subagent_task_locked(
+                    s,
+                    task_id=f"sub-bad-{bad_id}",
+                    session_id=sess.id,
+                    user_id=user.id,
+                    agent_id=agent.id,
+                    origin_run_id=run.id,
+                    tool_call_id=f"tc-bad-{bad_id}",
+                    args={"task": "追问"},
+                    meta={"last_action": "已派发", "last_action_seq": 0},
+                    owner_instance_id="inst-1",
+                    subagent_id=bad_id,
+                    max_per_run=20,
+                )
+
+    # 依次覆盖 completed / failed / cancelled / interrupted / completed 5 次追问均成功(共 6 轮)
+    prev_run_id = first.sub_run_id
+    prev_task_id = first.task.id
+    statuses = ["completed", "failed", "cancelled", "interrupted", "completed"]
+    for idx, terminal in enumerate(statuses, start=1):
+        async with session_factory() as s:
+            await session_store.finish_run(s, prev_run_id, terminal)
+            await task_store.finish_task(s, prev_task_id, status=terminal)
+        async with session_factory() as s:
+            fu = await task_store.create_subagent_task_locked(
+                s,
+                task_id=f"sub-fu-{idx}",
+                session_id=sess.id,
+                user_id=user.id,
+                agent_id=agent.id,
+                origin_run_id=run.id,
+                tool_call_id=f"tc-fu-{idx}",
+                args={"task": f"第 {idx} 次追问"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
+                owner_instance_id="inst-1",
+                subagent_id=first.subagent_id,
+                max_per_run=20,
+                max_followups=5,
+            )
+        assert fu.subagent_id == first.subagent_id
+        assert fu.turn == idx + 1
+        assert fu.name == "调研助手"
+        assert fu.task.args["name"] == "调研助手"
+        prev_run_id = fu.sub_run_id
+        prev_task_id = fu.task.id
+
+    # 结束第 6 轮后尝试第 6 次追问(第 7 轮)触发单 SubAgent 最大追问 5 次上限
     async with session_factory() as s:
-        await session_store.finish_run(s, run.id, "completed")
-        await task_store.finish_task(s, task.id, status="completed", result='{"output":"ok"}')
-        assert await session_store.delete_session(s, user.id, sess.id) is True
+        await session_store.finish_run(s, prev_run_id, "completed")
+        await task_store.finish_task(s, prev_task_id, status="completed")
     async with session_factory() as s:
-        leftover, _ = await event_store.list_events(s, task.id, after_seq=0, limit=10)
-    assert leftover == []
+        with pytest.raises(task_store.SubagentQuotaExceeded, match="5"):
+            await task_store.create_subagent_task_locked(
+                s,
+                task_id="sub-fu-over",
+                session_id=sess.id,
+                user_id=user.id,
+                agent_id=agent.id,
+                origin_run_id=run.id,
+                tool_call_id="tc-fu-over",
+                args={"task": "第 6 次追问"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
+                owner_instance_id="inst-1",
+                subagent_id=first.subagent_id,
+                max_per_run=20,
+                max_followups=5,
+            )
 
 
-# 场景 2:跨 Run 并发上限(4)与每父 Run 累计上限(8)在父行锁内强制拦截,重试同 ID 幂等
+# 场景 3:跨 Run 并发上限(4)与每父 Run 累计上限(8)在父行锁内强制拦截,重试同 ID 幂等
 async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_factory):
     user, agent, sess, run1 = await _seed_run(session_factory, username="u_quota")
-    # 登记 4 个 running 子任务占满会话并发上限
     for i in range(4):
         async with session_factory() as s:
             await task_store.create_subagent_task_locked(
@@ -105,7 +201,7 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
                 origin_run_id=run1.id,
                 tool_call_id=f"tc-{i}",
                 args={"name": f"A{i}", "task": "t"},
-                meta={"subagent_id": f"sub-r1-{i}"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
                 owner_instance_id="inst-1",
                 max_concurrent=4,
                 max_per_run=8,
@@ -122,10 +218,10 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
             origin_run_id=run1.id,
             tool_call_id="tc-0",
             args={"name": "A0", "task": "t"},
-            meta={"subagent_id": "sub-r1-0"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
             owner_instance_id="inst-1",
         )
-    assert same.id == "sub-r1-0"
+    assert same.task.id == "sub-r1-0"
 
     # 第 5 个被并发上限拒绝
     async with session_factory() as s:
@@ -139,7 +235,7 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
                 origin_run_id=run1.id,
                 tool_call_id="tc-over",
                 args={"name": "over", "task": "t"},
-                meta={"subagent_id": "sub-r1-over"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
                 owner_instance_id="inst-1",
                 max_concurrent=4,
                 max_per_run=8,
@@ -162,7 +258,7 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
                 origin_run_id=run2.id,
                 tool_call_id="tc-r2",
                 args={"name": "over2", "task": "t"},
-                meta={"subagent_id": "sub-r2-over"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
                 owner_instance_id="inst-1",
                 max_concurrent=4,
                 max_per_run=8,
@@ -183,7 +279,7 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
                 origin_run_id=run2.id,
                 tool_call_id=f"tc-r2-{i}",
                 args={"name": f"B{i}", "task": "t"},
-                meta={"subagent_id": f"sub-r2-{i}"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
                 owner_instance_id="inst-1",
                 max_concurrent=4,
                 max_per_run=8,
@@ -200,14 +296,14 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
                 origin_run_id=run2.id,
                 tool_call_id="tc-r2-9th",
                 args={"name": "B8", "task": "t"},
-                meta={"subagent_id": "sub-r2-9th"},
+                meta={"last_action": "已派发", "last_action_seq": 0},
                 owner_instance_id="inst-1",
                 max_concurrent=4,
                 max_per_run=8,
             )
 
 
-# 场景 3:忙时同事务领取只取 sub_agent 的 completed/failed,不抢 bash 也不吞 cancelled
+# 场景 4:忙时同事务领取只取 sub_agent 的 completed/failed,不抢 bash 也不吞 cancelled
 async def test_deliver_subagent_results_in_tx_only_claims_completed_and_failed(session_factory):
     user, agent, sess, run = await _seed_run(session_factory, username="u_deliver")
     async with session_factory() as s:
@@ -244,6 +340,5 @@ async def test_deliver_subagent_results_in_tx_only_claims_completed_and_failed(s
     async with session_factory() as s:
         assert (await task_store.get_task(s, t_ok.id)).notice_delivered is True
         assert (await task_store.get_task(s, t_ok.id)).wakeup_run_id == run.id
-        # cancelled 的 sub_agent 与 bash 未被抢走
         assert (await task_store.get_task(s, t_cancel.id)).notice_delivered is False
         assert (await task_store.get_task(s, t_bash.id)).notice_delivered is False

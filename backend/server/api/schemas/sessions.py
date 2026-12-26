@@ -99,3 +99,11 @@ class RunStatusOut(BaseModel):
     session_id: str
     status: str
     cascade_cancel: CascadeCancelSummary | None = None
+
+
+class SubagentDetailOut(BaseModel):
+    subagent_id: str
+    name: str
+    task: BackgroundTaskOut
+    runs: list[RunOut]
+    active_run_id: str | None = None

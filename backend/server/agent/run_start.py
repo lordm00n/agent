@@ -110,7 +110,7 @@ async def user_setup(
     session = None
     if session_id is not None:
         session = await store.get_owned_session(s, user_id, session_id)
-        if session is None or session.id != session_id or session.agent_id != agent_id:
+        if session is None or session.id != session_id or session.agent_id != agent_id or session.trigger == "subagent":
             raise RunNotFound("session not found")
         if session_id in active_by_session or await store.has_running_run(s, session_id):
             raise RunConflict("Session already has a running run; wait for it to finish and retry.")

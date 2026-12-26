@@ -46,10 +46,10 @@ def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, co
     # 仅 Sandbox 模式且非子实例且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
     if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets:
         reg.register(make_a2a_call_agent_tool(ctx))
-    # Local 与 Sandbox 用户发起的主 Run 均注入 sub_agent;子实例、task_wakeup、a2a 不注入
+    # Local 与 Sandbox 主 Run 及 task_wakeup 均注入 sub_agent;子实例与 a2a 禁止
     if (
         not ctx.is_subagent
-        and ctx.trigger == "user"
+        and ctx.trigger in ("user", "task_wakeup")
         and ctx.task_manager is not None
         and ctx.llm is not None
         and bool(ctx.session_id)

@@ -86,7 +86,7 @@ class RunContext:
     async def _deliver_pending_subagent_results(self, messages: list) -> None:
         """忙时安全点(每次 client.stream 前):同事务领取已完成/失败的 sub_agent 结果并注入上下文。"""
         state = self._state
-        if state.trigger == "a2a":
+        if state.trigger in ("a2a", "subagent"):
             return
         async with self._run_write(state, message=True) as s:
             rows, claimed = await msg_store.deliver_subagent_results_in_tx(

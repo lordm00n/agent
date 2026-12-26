@@ -1,14 +1,38 @@
 """background_tasks 表存取层(store):任务 CRUD、未投递查询、启动中断清扫。"""
 
+from dataclasses import dataclass
+
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import BackgroundTask, Run
+from server.db.models import BackgroundTask, ChatSession, Message, Run
 from server.db.session_lock import SessionBusy, session_write
 
 
+SUBAGENT_MAX_FOLLOWUPS = 5
+
+
 class SubagentQuotaExceeded(Exception):
-    """子任务并发或单轮累计额度超限。"""
+    """子任务并发、单轮累计或单 SubAgent 追问次数超限。"""
+
+
+class SubagentNotFound(Exception):
+    """目标 SubAgent 不存在或不属于当前父会话。"""
+
+
+class SubagentBusy(Exception):
+    """目标 SubAgent 仍在运行中,拒绝并发追问。"""
+
+
+@dataclass(frozen=True)
+class SubagentRegistration:
+    """一次 sub_agent 派发/追问在父行锁事务内落库后的完整关联句柄。"""
+
+    task: BackgroundTask
+    subagent_id: str
+    sub_run_id: str
+    name: str
+    turn: int
 
 
 async def create_subagent_task_locked(
@@ -23,10 +47,13 @@ async def create_subagent_task_locked(
     args: dict,
     meta: dict,
     owner_instance_id: str = "",
+    subagent_id: str | None = None,
+    sub_run_id: str | None = None,
     max_concurrent: int = 4,
     max_per_run: int = 8,
-) -> BackgroundTask:
-    """在父会话行锁内核验父 Run、并发额度(跨 Run)与单 Run 累计额度后登记 sub_agent 任务;同 ID 幂等。"""
+    max_followups: int = SUBAGENT_MAX_FOLLOWUPS,
+) -> SubagentRegistration:
+    """在父→子会话行锁内核验父 Run、额度与子状态,同事务建隐藏子会话/子 Run/首条 user 消息与父 BackgroundTask。"""
     async with session_write(session, session_id, user_id):
         existing = await session.get(BackgroundTask, task_id, populate_existing=True)
         if existing is not None:
@@ -35,7 +62,14 @@ async def create_subagent_task_locked(
                 and existing.origin_run_id == origin_run_id
                 and existing.tool_call_id == tool_call_id
             ):
-                return existing
+                ex_meta = existing.meta or {}
+                return SubagentRegistration(
+                    task=existing,
+                    subagent_id=str(ex_meta.get("subagent_id") or existing.id),
+                    sub_run_id=str(ex_meta.get("subagent_run_id") or ""),
+                    name=str(existing.args.get("name") or ex_meta.get("name") or "SubAgent"),
+                    turn=int(ex_meta.get("turn") or 1),
+                )
             raise SessionBusy("subagent task id conflict")
 
         run_row = (
@@ -80,6 +114,111 @@ async def create_subagent_task_locked(
                 f"本轮已累计派生 {per_run_count} 个子任务（上限 {max_per_run} 个），请基于已有结果完成当前工作。"
             )
 
+        task_prompt = str(args["task"])
+        resolved_sub_run_id = sub_run_id or Run.new_id()
+        if subagent_id:
+            # 锁序固定为 父会话 -> 子会话(与 delete_session 一致)
+            sub_sess = await session.scalar(
+                select(ChatSession).where(ChatSession.id == subagent_id).with_for_update()
+            )
+            if (
+                sub_sess is None
+                or sub_sess.user_id != user_id
+                or sub_sess.parent_session_id != session_id
+                or sub_sess.trigger != "subagent"
+            ):
+                raise SubagentNotFound("未找到对应的 SubAgent，请检查 subagent_id 或新建 SubAgent。")
+            active_child = await session.scalar(
+                select(Run.id)
+                .where(Run.session_id == subagent_id, Run.status == "running")
+                .limit(1)
+                .with_for_update()
+            )
+            if active_child is not None:
+                raise SubagentBusy("该 SubAgent 仍在运行中，请等待其完成后再追问。")
+            last_run_seq = int(
+                await session.scalar(
+                    select(Run.seq)
+                    .where(Run.session_id == subagent_id)
+                    .order_by(Run.seq.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+                or 0
+            )
+            if last_run_seq >= 1 + max_followups:
+                raise SubagentQuotaExceeded(
+                    f"该 SubAgent 已达到最大追问次数（{max_followups} 次），请基于已有结果汇总或新建 SubAgent。"
+                )
+            resolved_subagent_id = subagent_id
+            resolved_name = sub_sess.title or "SubAgent"
+            turn = last_run_seq + 1
+            last_msg_seq = int(
+                await session.scalar(
+                    select(Message.seq)
+                    .where(Message.session_id == subagent_id)
+                    .order_by(Message.seq.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+                or 0
+            )
+            next_msg_seq = last_msg_seq + 1
+        else:
+            parent_sess = await session.get(ChatSession, session_id)
+            resolved_subagent_id = task_id
+            resolved_name = str(args["name"])
+            turn = 1
+            next_msg_seq = 1
+            session.add(
+                ChatSession(
+                    id=resolved_subagent_id,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    title=resolved_name,
+                    mode=parent_sess.mode if parent_sess is not None else "sandbox",
+                    workspace_dir=parent_sess.workspace_dir if parent_sess is not None else None,
+                    trigger="subagent",
+                    parent_session_id=session_id,
+                    parent_agent_id=agent_id,
+                )
+            )
+            await session.flush()
+
+        session.add(
+            Run(
+                id=resolved_sub_run_id,
+                session_id=resolved_subagent_id,
+                seq=turn,
+                trigger="subagent",
+                prompt=task_prompt,
+                status="running",
+                owner_instance_id=owner_instance_id,
+            )
+        )
+        await session.flush()
+        session.add(
+            Message(
+                id=Message.new_id(),
+                session_id=resolved_subagent_id,
+                run_id=resolved_sub_run_id,
+                seq=next_msg_seq,
+                role="user",
+                content=task_prompt,
+            )
+        )
+
+        stored_args: dict = {"name": resolved_name, "task": task_prompt}
+        if subagent_id:
+            stored_args["subagent_id"] = resolved_subagent_id
+        stored_meta = {
+            **meta,
+            "task_id": task_id,
+            "subagent_id": resolved_subagent_id,
+            "subagent_run_id": resolved_sub_run_id,
+            "turn": turn,
+            "name": resolved_name,
+        }
         row = BackgroundTask(
             id=task_id,
             session_id=session_id,
@@ -88,8 +227,8 @@ async def create_subagent_task_locked(
             origin_run_id=origin_run_id,
             tool_call_id=tool_call_id,
             tool_name="sub_agent",
-            args=args,
-            meta=meta,
+            args=stored_args,
+            meta=stored_meta,
             status="running",
             owner_instance_id=owner_instance_id,
             notice_delivered=False,
@@ -97,7 +236,13 @@ async def create_subagent_task_locked(
         session.add(row)
         await session.flush()
     await session.refresh(row)
-    return row
+    return SubagentRegistration(
+        task=row,
+        subagent_id=resolved_subagent_id,
+        sub_run_id=resolved_sub_run_id,
+        name=resolved_name,
+        turn=turn,
+    )
 
 
 async def create_task(
@@ -138,6 +283,32 @@ async def update_task_meta(session: AsyncSession, task_id: str, meta: dict) -> B
     res = await session.execute(update(BackgroundTask).where(BackgroundTask.id == task_id).values(meta=meta))
     await session.commit()
     return await get_task(session, task_id) if res.rowcount == 1 else None
+
+
+async def update_running_task_meta(session: AsyncSession, task_id: str, meta: dict) -> BackgroundTask | None:
+    """仅当任务仍在 running 时更新 meta(防终局后迟到动作覆写)。"""
+    res = await session.execute(
+        update(BackgroundTask)
+        .where(BackgroundTask.id == task_id, BackgroundTask.status == "running")
+        .values(meta=meta)
+    )
+    await session.commit()
+    return await get_task(session, task_id) if res.rowcount == 1 else None
+
+
+async def get_latest_subagent_task(
+    session: AsyncSession, session_id: str, subagent_id: str
+) -> BackgroundTask | None:
+    """查父会话内某个 subagent_id 最新一轮的 BackgroundTask(按单调递增 turn 排序,免疫同秒 created_at 碰撞)。"""
+    rows = await list_session_tasks(session, session_id)
+    matched = [
+        row
+        for row in rows
+        if row.tool_name == "sub_agent" and ((row.meta or {}).get("subagent_id") or row.id) == subagent_id
+    ]
+    if not matched:
+        return None
+    return max(matched, key=lambda r: (int((r.meta or {}).get("turn") or 0), r.created_at, r.id))
 
 
 async def get_task(session: AsyncSession, task_id: str) -> BackgroundTask | None:

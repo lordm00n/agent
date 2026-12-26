@@ -218,7 +218,7 @@ async def get_session_detail(
     session: AsyncSession = Depends(get_session),
 ):
     sess = await store.get_owned_session(session, user.id, session_id)
-    if sess is None:
+    if sess is None or sess.trigger == "subagent":
         raise HTTPException(status_code=404, detail="session not found")
     runs = await store.list_runs(session, session_id)
     # 消息在 messages 表:按 run 分组组装回 runs[].messages(全部状态都带已落库消息)
@@ -287,7 +287,7 @@ async def cancel_run(
     # manager 查询或写入终局也需要连接,先释放归属查询的连接。
     async with request.app.state.session_factory() as session:
         owned = await store.get_owned_run(session, user.id, run_id)
-        if owned is None:
+        if owned is None or owned[1].trigger == "subagent":
             raise HTTPException(status_code=404, detail="run not found")
         run_id, session_id = owned[0].id, owned[0].session_id
     try:

@@ -15,11 +15,9 @@ from server.agent.subagent import (
     SUBAGENT_MAX_CONCURRENT,
     SUBAGENT_MAX_PER_RUN,
     run_subagent,
-    subagent_stream_key,
 )
-from server.db import subagent_events as subagent_event_store
 from server.db import tasks as task_store
-from server.db.models import BackgroundTask
+from server.db.models import BackgroundTask, Run
 from server.liveness import alive_key
 
 logger = logging.getLogger(__name__)
@@ -101,11 +99,29 @@ class BackgroundTaskManager:
         self._shutting_down = False
         self._live: dict[str, BackgroundTaskHandle] = {}
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
+        self._subagent_model: str = ""
+        self._subagent_compaction_profile = None
+        self._register_subagent_state = None
+        self._unregister_subagent_state = None
         # ponytail: 进程内单锁串行化任务落库写操作,避免并发 adopt/finish 撞 SQLite StaticPool 事务交错
         self._db_lock = asyncio.Lock()
 
     def bind_wakeup(self, wakeup_fn: Callable[[str], Awaitable[str | None]]) -> None:
         self._wakeup_fn = wakeup_fn
+
+    def bind_subagent_runtime(
+        self,
+        *,
+        model: str = "",
+        compaction_profile=None,
+        register_state=None,
+        unregister_state=None,
+    ) -> None:
+        """注入 RunManager 的模型、压缩档案与本地子 Run 订阅注册表。"""
+        self._subagent_model = model
+        self._subagent_compaction_profile = compaction_profile
+        self._register_subagent_state = register_state
+        self._unregister_subagent_state = unregister_state
 
     async def adopt(
         self,
@@ -159,7 +175,7 @@ class BackgroundTaskManager:
         agent_id: str,
         origin_run_id: str,
         tool_call_id: str,
-        name: str,
+        name: str | None,
         task_prompt: str,
         mode: str,
         workspace,
@@ -168,21 +184,27 @@ class BackgroundTaskManager:
         agents_md_text: str,
         catalog,
         settings,
+        subagent_id: str | None = None,
     ) -> tuple[str, dict]:
-        """专用立即后台登记:锁会话校验父 Run 与 4/8 额度 → 落库 running → 开闸异步跑子实例。"""
+        """专用立即后台登记:父→子会话行锁校验额度与状态 → 同事务建子会话/子 Run/首条消息与任务 → 开闸异步执行。"""
         task_id = BackgroundTask.new_id()
-        initial_meta = {"subagent_id": task_id, "last_action": "已派发", "last_action_seq": 0}
+        sub_run_id = Run.new_id()
+        initial_meta = {"last_action": "已派发", "last_action_seq": 0}
         gate = asyncio.Event()
+        reg_holder: list[task_store.SubagentRegistration] = []
 
         async def _on_meta_updated(tid: str, _meta: dict) -> None:
             await self.notify_task_updated(tid)
 
         async def _run_gated() -> dict:
             await gate.wait()
+            reg = reg_holder[0]
             return await run_subagent(
                 task_id=task_id,
-                name=name,
-                task_prompt=task_prompt,
+                subagent_id=reg.subagent_id,
+                sub_run_id=reg.sub_run_id,
+                name=reg.name,
+                turn=reg.turn,
                 session_id=session_id,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -197,6 +219,11 @@ class BackgroundTaskManager:
                 session_factory=self._factory,
                 redis_client=self._redis,
                 owner_instance_id=self._instance_id,
+                model=self._subagent_model or getattr(settings, "model", ""),
+                compaction_profile=self._subagent_compaction_profile,
+                register_state=self._register_subagent_state,
+                unregister_state=self._unregister_subagent_state,
+                is_cancelled=lambda: handle.cancel_requested,
                 on_meta_updated=_on_meta_updated,
             )
 
@@ -214,7 +241,7 @@ class BackgroundTaskManager:
             self._cancel_listener = asyncio.create_task(self._listen_for_cancels())
         try:
             async with self._db_lock, self._factory() as s:
-                row = await task_store.create_subagent_task_locked(
+                reg = await task_store.create_subagent_task_locked(
                     s,
                     task_id=task_id,
                     session_id=session_id,
@@ -222,13 +249,17 @@ class BackgroundTaskManager:
                     agent_id=agent_id,
                     origin_run_id=origin_run_id,
                     tool_call_id=tool_call_id,
-                    args={"name": name, "task": task_prompt},
+                    args={"name": name or "", "task": task_prompt},
                     meta=initial_meta,
                     owner_instance_id=self._instance_id,
+                    subagent_id=subagent_id,
+                    sub_run_id=sub_run_id,
                     max_concurrent=SUBAGENT_MAX_CONCURRENT,
                     max_per_run=SUBAGENT_MAX_PER_RUN,
                 )
-                task_payload = serialize_task(row)
+                reg_holder.append(reg)
+                task_payload = serialize_task(reg.task)
+                final_meta = dict(reg.task.meta or {})
         except BaseException:
             self._live.pop(task_id, None)
             coro_task.cancel()
@@ -236,7 +267,7 @@ class BackgroundTaskManager:
             raise
         handle.watcher_task = asyncio.create_task(self._watch(handle, task_payload))
         gate.set()
-        return task_id, initial_meta
+        return task_id, final_meta
 
     async def notify_task_updated(self, task_id: str) -> dict | None:
         """读取最新任务快照并广播 task_updated(用于子动作刷新与忙时领取后清理后台栏)。"""
@@ -561,56 +592,6 @@ class BackgroundTaskManager:
             return
         async with self._subscription(f"session:events:{session_id}") as events:
             yield events
-
-    async def subscribe_subagent_events(self, task_id: str, after_seq: int = 0) -> AsyncIterator[dict]:
-        """先从 DB 补齐 after_seq 之后已提交事件,再经 Redis Stream 增量订阅,终局补齐尾段后发 task_terminal。"""
-        cursor = max(0, after_seq)
-        stream_key = subagent_stream_key(task_id)
-        while True:
-            async with self._factory() as s:
-                rows, has_more = await subagent_event_store.list_events(s, task_id, after_seq=cursor, limit=100)
-                task = await task_store.get_task(s, task_id)
-            for row in rows:
-                cursor = row.seq
-                yield subagent_event_store.serialize_event(row)
-            if has_more:
-                continue
-            if task is None or task.status != "running":
-                # 终局后再补一次尾段确保不丢最后一条事件
-                async with self._factory() as s:
-                    tail, _ = await subagent_event_store.list_events(s, task_id, after_seq=cursor, limit=500)
-                for row in tail:
-                    cursor = row.seq
-                    yield subagent_event_store.serialize_event(row)
-                yield {
-                    "type": "task_terminal",
-                    "status": task.status if task is not None else "deleted",
-                    "last_seq": cursor,
-                }
-                return
-
-            if self._redis is not None:
-                try:
-                    entries = await self._redis.xread({stream_key: f"{cursor}-0"}, count=50, block=1000)
-                except (OSError, RedisError):
-                    yield {"type": "stream_error", "message": "实时连接暂时中断，请重新连接。"}
-                    await asyncio.sleep(0.5)
-                    continue
-                for _k, items in entries or ():
-                    for _eid, fields in items:
-                        raw = fields.get(b"event") if isinstance(fields, dict) and b"event" in fields else fields.get("event")
-                        if not raw:
-                            continue
-                        ev = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-                        seq = int(ev.get("seq", 0))
-                        if seq <= cursor:
-                            continue
-                        if seq != cursor + 1:
-                            break  # 缺号:下一轮从 DB 补齐
-                        cursor = seq
-                        yield ev
-            else:
-                await asyncio.sleep(0.1)
 
     async def subscribe_session(self, session_id: str) -> AsyncIterator[dict]:
         async with self.session_events(session_id) as events:

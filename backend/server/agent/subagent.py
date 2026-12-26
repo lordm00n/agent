@@ -1,15 +1,26 @@
-"""SubAgent 运行时:独立上下文执行 agent_loop、可见事件落库与 Redis Stream、短动作摘要与资源释放。"""
+"""SubAgent 运行时:基于隐藏子会话(trigger=subagent)复跑 agent_loop,复用 messages/compactions/RunStream。"""
 
 import asyncio
-import json
 import logging
-import time
-from contextlib import nullcontext
+from contextlib import aclosing, asynccontextmanager, nullcontext
 
-from server.agent.context import system_message, user_message
-from server.agent.events import DoneEvent, ErrorEvent, TextDeltaEvent, ToolEndEvent, ToolStartEvent
+from server.agent.context import system_message
+from server.agent.events import (
+    CancelledEvent,
+    DoneEvent,
+    ErrorEvent,
+    TextDeltaEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+)
 from server.agent.loop import agent_loop
-from server.db import subagent_events as event_store
+from server.agent.run_context import RunContext, history_view
+from server.agent.run_state import RunState
+from server.agent.run_stream import RunStream
+from server.db import sessions as session_store
+from server.db import tasks as task_store
+from server.db.messages import RunInactive
+from server.db.session_lock import SessionGone
 from server.skills.loader import SkillCatalog
 from server.skills.prompt import render_skills_section
 from server.tools.builtin import build_registry
@@ -22,22 +33,18 @@ SUBAGENT_MAX_TURNS = 20
 SUBAGENT_MAX_CONCURRENT = 4
 SUBAGENT_MAX_PER_RUN = 8
 SUBAGENT_MAX_OUTPUT_CHARS = 32_000
-SUBAGENT_MAX_TOOL_RESULT_CHARS = 16_000
-SUBAGENT_STREAM_TTL = 3600
-_TEXT_FLUSH_INTERVAL = 0.15
-_TEXT_FLUSH_CHARS = 512
 
 
-def subagent_stream_key(task_id: str) -> str:
-    return f"subagent:events:{task_id}"
+class _SubRunRevoked(Exception):
+    """子 Run 已被其他实例回收或终局,属主须立刻停止写入。"""
 
 
 def _build_subagent_system_prompt(name: str, agents_md_text: str, catalog: SkillCatalog | None) -> str:
     role_block = (
         f"# 角色与边界（临时 SubAgent：{name}）\n"
-        "你是主 Agent 派生的临时 SubAgent，拥有独立对话上下文，与父 Agent 共享同一工作区。\n"
-        "- 请直接、独立完成分配给你的任务，不要向用户反问。\n"
-        "- 修改文件优先使用 `read`、`write`、`edit`；若遇到 `FILE_CHANGED` 冲突，必须先重新 `read` 最新内容再判断如何合并，绝不通过 shell 强行覆盖。\n"
+        "你是主 Agent 派生的 SubAgent，拥有跨追问延续的独立对话上下文，与父 Agent 共享同一工作区。\n"
+        "- 请直接、独立完成分配或追问给你的任务，不要向用户反问。\n"
+        "- 每次新一轮追问开始时共享工作区可能已被其他执行者改动；修改文件优先使用 `read`、`write`、`edit`，遇到 `FILE_CHANGED` 冲突必须重新 `read` 再合并，绝不通过 shell 强行覆盖。\n"
         "- 完成后给出清晰、自包含的最终答复（主 Agent 只会收到你的最终答复，看不到中间步骤）。"
     )
     sections = [x for x in (agents_md_text, render_skills_section(catalog) if catalog else "", role_block) if x]
@@ -66,16 +73,6 @@ def _format_last_action(tool_name: str, args: dict) -> str:
     return f"正在调用 {tool_name}"
 
 
-def _sanitize_tool_args(args: dict) -> dict:
-    clean: dict = {}
-    for k, v in (args or {}).items():
-        if isinstance(v, str) and len(v) > 4000:
-            clean[k] = v[:4000] + "…[truncated]"
-        else:
-            clean[k] = v
-    return clean
-
-
 def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
@@ -91,27 +88,13 @@ def _extract_final_output(messages: list[dict]) -> str:
     return ""
 
 
-async def _publish_stream(redis_client, task_id: str, rows: list) -> None:
-    if redis_client is None or not rows:
-        return
-    key = subagent_stream_key(task_id)
-    try:
-        async with redis_client.pipeline(transaction=True) as pipe:
-            for row in rows:
-                payload = json.dumps(event_store.serialize_event(row), ensure_ascii=False)
-                pipe.xadd(key, {"event": payload}, id=f"{row.seq}-0")
-            pipe.expire(key, SUBAGENT_STREAM_TTL)
-            async with asyncio.timeout(3):
-                await pipe.execute()
-    except Exception:
-        logger.warning("failed to publish subagent stream events for %s", task_id, exc_info=True)
-
-
 async def run_subagent(
     *,
     task_id: str,
+    subagent_id: str,
+    sub_run_id: str,
     name: str,
-    task_prompt: str,
+    turn: int,
     session_id: str,
     user_id: str,
     agent_id: str,
@@ -126,9 +109,14 @@ async def run_subagent(
     session_factory,
     redis_client,
     owner_instance_id: str,
+    model: str = "",
+    compaction_profile=None,
+    register_state=None,
+    unregister_state=None,
+    is_cancelled=None,
     on_meta_updated=None,
 ) -> dict:
-    """运行单个临时 SubAgent:独立上下文 + 受限工具集 + 增量可见事件持久化。"""
+    """运行单轮 SubAgent:加载历史(含未闭合工具修补) → 跑 agent_loop(消息落 messages + 流推 RunStream) → 同步终局。"""
     child_ctx = ExecutionContext(
         user_id=user_id,
         agent_id=agent_id,
@@ -147,88 +135,161 @@ async def run_subagent(
     )
     child_registry = build_registry(workspace, catalog, child_ctx)
     sys_prompt = _build_subagent_system_prompt(name, agents_md_text, catalog)
-    messages: list[dict] = [system_message(sys_prompt), user_message(task_prompt)]
 
-    text_buf: list[str] = []
-    text_buf_len = 0
-    last_flush = time.monotonic()
-    last_action = "正在分析"
+    async with session_factory() as s:
+        history, history_seqs, latest = await history_view(s, subagent_id)
+    messages: list[dict] = [system_message(sys_prompt), *history]
+    seqs: list[int | None] = [None, *history_seqs]
+
+    state = RunState(
+        run_id=sub_run_id,
+        session_id=subagent_id,
+        user_id=user_id,
+        agent_id=agent_id,
+        trigger="subagent",
+        messages=messages,
+        seqs=seqs,
+        boundary_seq=latest.boundary_seq if latest is not None else 0,
+        summary=latest.summary if latest is not None else None,
+        compaction_created_at=latest.created_at if latest is not None else None,
+        registry=child_registry,
+    )
+
+    owner_for_write = owner_instance_id if redis_client is not None else None
+
+    @asynccontextmanager
+    async def _sub_run_write(st: RunState, *, message: bool = False):
+        st.writing = True
+        try:
+            async with session_factory() as s:
+                if not st.finished and not message:
+                    row = await session_store.get_run(s, st.run_id)
+                    if (
+                        row is None
+                        or row.status != "running"
+                        or (owner_for_write and row.owner_instance_id != owner_for_write)
+                    ):
+                        raise RunInactive(row.status if row else None)
+                yield s
+        except (RunInactive, SessionGone) as exc:
+            if isinstance(exc, RunInactive):
+                st.final_status = exc.status
+            raise _SubRunRevoked() from exc
+        finally:
+            st.writing = False
+
+    run_stream = RunStream(session_factory, redis_client, _sub_run_write)
+    sub_ctx = RunContext(
+        state,
+        session_factory=session_factory,
+        llm=llm,
+        model=model or getattr(settings, "model", ""),
+        registry=child_registry,
+        profile=compaction_profile,
+        run_write=_sub_run_write,
+        publish=run_stream.publish,
+        owner_instance_id=owner_for_write,
+        task_manager=None,
+    )
+
+    base_meta = {
+        "task_id": task_id,
+        "subagent_id": subagent_id,
+        "subagent_run_id": sub_run_id,
+        "turn": turn,
+        "name": name,
+    }
+    last_action = "已派发"
     last_action_seq = 0
 
-    async def _flush(extra_events: list[dict] | None = None, *, new_action: str | None = None) -> None:
-        nonlocal text_buf, text_buf_len, last_flush, last_action, last_action_seq
-        batch: list[dict] = []
-        if text_buf:
-            batch.append({"kind": event_store.KIND_TEXT, "content": "".join(text_buf)})
-            text_buf = []
-            text_buf_len = 0
-        if extra_events:
-            batch.extend(extra_events)
-        last_flush = time.monotonic()
-        if not batch and new_action is None:
+    async def _update_action(action: str) -> None:
+        nonlocal last_action, last_action_seq
+        if action == last_action:
             return
-        meta_to_write = None
-        if new_action is not None and new_action != last_action:
-            last_action = new_action
-            last_action_seq += 1
-            meta_to_write = {
-                "subagent_id": task_id,
-                "last_action": last_action,
-                "last_action_seq": last_action_seq,
-            }
-        async with session_factory() as s:
-            rows = await event_store.append_events(
-                s,
-                session_id=session_id,
-                task_id=task_id,
-                owner_instance_id=owner_instance_id,
-                events=batch,
-                meta=meta_to_write,
-            )
-        await _publish_stream(redis_client, task_id, rows)
-        if meta_to_write is not None and on_meta_updated is not None:
-            await on_meta_updated(task_id, meta_to_write)
+        last_action = action
+        last_action_seq += 1
+        meta = {**base_meta, "last_action": last_action, "last_action_seq": last_action_seq}
+        try:
+            async with session_factory() as s:
+                updated = await task_store.update_running_task_meta(s, task_id, meta)
+            if updated is not None and on_meta_updated is not None:
+                await on_meta_updated(task_id, meta)
+        except Exception:
+            logger.warning("failed to update subagent last_action for %s", task_id, exc_info=True)
 
+    async def _finish_sub_run(status: str, terminal_ev, error: str | None = None) -> None:
+        if state.finished:
+            return
+        async def _commit():
+            async with session_factory() as s:
+                won = await session_store.finish_run(s, sub_run_id, status, error=error)
+            state.finished = True
+            if won:
+                try:
+                    await run_stream.publish(state, terminal_ev)
+                except Exception:
+                    logger.warning("failed to publish terminal event for subagent run %s", sub_run_id, exc_info=True)
+        await asyncio.shield(asyncio.create_task(_commit()))
+
+    if register_state is not None:
+        register_state(state)
     lease_cm = sandbox_handle.lease() if sandbox_handle is not None else nullcontext()
-    async with lease_cm:
-        async for ev in agent_loop(messages, llm, child_registry, max_turns=SUBAGENT_MAX_TURNS):
-            if isinstance(ev, TextDeltaEvent):
-                if ev.content:
-                    text_buf.append(ev.content)
-                    text_buf_len += len(ev.content)
-                    if text_buf_len >= _TEXT_FLUSH_CHARS or (time.monotonic() - last_flush) >= _TEXT_FLUSH_INTERVAL:
-                        await _flush(new_action="正在生成回复" if last_action == "已派发" else None)
-            elif isinstance(ev, ToolStartEvent):
-                action = _format_last_action(ev.name, ev.args)
-                await _flush(
-                    [{
-                        "kind": event_store.KIND_TOOL_START,
-                        "tool_call_id": ev.id,
-                        "tool_name": ev.name,
-                        "args": _sanitize_tool_args(ev.args),
-                    }],
-                    new_action=action,
+    try:
+        async with lease_cm:
+            async with aclosing(
+                agent_loop(
+                    state.messages,
+                    llm,
+                    child_registry,
+                    max_turns=SUBAGENT_MAX_TURNS,
+                    on_message=sub_ctx.persist_message,
+                    before_request=sub_ctx.before_request,
                 )
-            elif isinstance(ev, ToolEndEvent):
-                result_str, _ = _truncate_text(ev.result, SUBAGENT_MAX_TOOL_RESULT_CHARS)
-                await _flush([{
-                    "kind": event_store.KIND_TOOL_END,
-                    "tool_call_id": ev.id,
-                    "content": result_str,
-                }])
-            elif isinstance(ev, ErrorEvent):
-                await _flush()
-                raise RuntimeError(ev.message)
-            elif isinstance(ev, DoneEvent):
-                await _flush()
-                raw_output = _extract_final_output(messages)
-                if not raw_output:
-                    raise RuntimeError("子任务结束时未返回有效答复")
-                output, truncated = _truncate_text(raw_output, SUBAGENT_MAX_OUTPUT_CHARS)
-                return {
-                    "subagent_id": task_id,
-                    "output": output,
-                    "truncated": truncated,
-                }
-        await _flush()
-        raise RuntimeError("子任务异常提前终止")
+            ) as stream:
+                async for ev in stream:
+                    if isinstance(ev, TextDeltaEvent):
+                        await run_stream.publish(state, ev)
+                        if ev.content and last_action == "已派发":
+                            await _update_action("正在生成回复")
+                    elif isinstance(ev, ToolStartEvent):
+                        await run_stream.publish(state, ev)
+                        await _update_action(_format_last_action(ev.name, ev.args))
+                    elif isinstance(ev, ToolEndEvent):
+                        await run_stream.publish(state, ev)
+                    elif isinstance(ev, ErrorEvent):
+                        await _finish_sub_run("failed", ev, error=ev.message)
+                        raise RuntimeError(ev.message)
+                    elif isinstance(ev, DoneEvent):
+                        raw_output = _extract_final_output(state.messages)
+                        if not raw_output:
+                            msg = "子任务结束时未返回有效答复"
+                            await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
+                            raise RuntimeError(msg)
+                        await _finish_sub_run("completed", ev)
+                        output, truncated = _truncate_text(raw_output, SUBAGENT_MAX_OUTPUT_CHARS)
+                        return {
+                            "subagent_id": subagent_id,
+                            "output": output,
+                            "truncated": truncated,
+                        }
+                    else:
+                        await run_stream.publish(state, ev)
+        msg = "子任务异常提前终止"
+        await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
+        raise RuntimeError(msg)
+    except _SubRunRevoked:
+        state.finished = True
+        raise RuntimeError("subagent run revoked") from None
+    except asyncio.CancelledError:
+        if is_cancelled is not None and is_cancelled():
+            await _finish_sub_run("cancelled", CancelledEvent())
+        else:
+            await _finish_sub_run("interrupted", ErrorEvent(message="server shutdown"), error="server shutdown")
+        raise
+    except Exception as exc:
+        if not state.finished:
+            await _finish_sub_run("failed", ErrorEvent(message=str(exc)), error=str(exc))
+        raise
+    finally:
+        if unregister_state is not None:
+            unregister_state(sub_run_id)

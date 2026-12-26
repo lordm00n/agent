@@ -5,7 +5,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
-from server.db import subagent_events as subagent_event_store
 from server.db import tasks as task_store
 from server.db.models import Agent, ChatSession, Compaction, Message, Run
 from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
@@ -159,8 +158,8 @@ async def resolve_session_origins(session: AsyncSession, sessions: list[ChatSess
 
 
 async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | None = None):
-    """返回 [(session, latest_run, active_run_id, running_task_count)],按 updated_at 倒序。"""
-    stmt = select(ChatSession).where(ChatSession.user_id == user_id)
+    """返回 [(session, latest_run, active_run_id, running_task_count)],按 updated_at 倒序(排除隐藏 subagent 子会话)。"""
+    stmt = select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.trigger != "subagent")
     if agent_id:
         stmt = stmt.where(ChatSession.agent_id == agent_id)
     result = await session.execute(stmt.order_by(ChatSession.updated_at.desc(), ChatSession.id))
@@ -263,13 +262,22 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
         return False
     try:
         async with session_write(session, session_id, user_id):
+            # 锁序统一为 父会话 -> 子会话(按 id 升序),与追问登记一致,杜绝死锁
+            child_ids = list(
+                await session.scalars(
+                    select(ChatSession.id)
+                    .where(ChatSession.parent_session_id == session_id, ChatSession.trigger == "subagent")
+                    .order_by(ChatSession.id)
+                    .with_for_update()
+                )
+            )
+            all_ids = [session_id, *child_ids]
             await sandbox_store.delete_session_records(session, session_id)
-            await subagent_event_store.stage_delete_session_subagent_events(session, session_id)
             await task_store.stage_delete_session_tasks(session, session_id)
-            await session.execute(delete(Compaction).where(Compaction.session_id == session_id))
-            await session.execute(delete(Message).where(Message.session_id == session_id))
-            await session.execute(delete(Run).where(Run.session_id == session_id))
-            await session.execute(delete(ChatSession).where(ChatSession.id == session_id))
+            await session.execute(delete(Compaction).where(Compaction.session_id.in_(all_ids)))
+            await session.execute(delete(Message).where(Message.session_id.in_(all_ids)))
+            await session.execute(delete(Run).where(Run.session_id.in_(all_ids)))
+            await session.execute(delete(ChatSession).where(ChatSession.id.in_(all_ids)))
     except SessionGone:
         return False
     return True

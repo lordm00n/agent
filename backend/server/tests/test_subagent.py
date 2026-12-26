@@ -54,7 +54,7 @@ async def _login_client(app, session_factory, username="u_sub"):
     return client, user, agent
 
 
-# 场景 1:Local 与 Sandbox 主 Run 均注册 sub_agent;子实例与 task_wakeup 均不注册,codemode 也不能代派
+# 场景 1:Local 与 Sandbox 主 Run 及 task_wakeup 均注册 sub_agent;子实例与 a2a 禁止,codemode 也不能代派
 def test_subagent_registration_boundaries(tmp_path):
     tm = BackgroundTaskManager(None)
     llm = object()
@@ -86,7 +86,7 @@ def test_subagent_registration_boundaries(tmp_path):
     assert "sub_agent" not in child_reg._tools
     assert "a2a_call_agent" not in child_reg._tools
 
-    # task_wakeup 禁止再派生 sub_agent,阻断唤醒→派生→唤醒循环
+    # task_wakeup 允许追问与新建 sub_agent;a2a 仍禁止
     wake_reg = build_registry(
         sbx,
         context=ExecutionContext(
@@ -94,7 +94,16 @@ def test_subagent_registration_boundaries(tmp_path):
             mode="sandbox", trigger="task_wakeup", task_manager=tm, llm=llm,
         ),
     )
-    assert "sub_agent" not in wake_reg._tools
+    assert "sub_agent" in wake_reg._tools
+
+    a2a_reg = build_registry(
+        sbx,
+        context=ExecutionContext(
+            user_id="u1", agent_id="a1", session_id="s1", run_id="r3",
+            mode="sandbox", trigger="a2a", task_manager=tm, llm=llm,
+        ),
+    )
+    assert "sub_agent" not in a2a_reg._tools
 
 
 # 场景 2:立即后台派发 + 忙时 before_request 中途注入 + 空闲 task_wakeup 唤醒 + 不建子会话
@@ -129,8 +138,11 @@ async def test_subagent_async_dispatch_busy_inject_and_idle_wakeup(session_facto
                     yield TextDelta("3 个用例全部通过")
                     yield Finish("stop")
                     return
-            # 唤醒 Run 也没有 sub_agent,且历史里带有 task_result
-            if "sub_agent" not in tool_names and any(m.get("subtype") == "task_result" for m in messages):
+            # 唤醒 Run 历史里带有任务 B 的 task_result
+            if any(
+                m.get("subtype") == "task_result" and "回归测试" in (m.get("content") or "")
+                for m in messages
+            ):
                 yield TextDelta("收到回归测试结论，全部通过。")
                 yield Finish("stop")
                 return
@@ -281,7 +293,7 @@ async def test_cancel_parent_run_cascades_all_current_run_tasks_and_reports_summ
             await client.aclose()
 
 
-# 场景 4:GET /api/v1/tasks/{id}/subagent 与 /events 鉴权 404、只读详情重放与 task_terminal 收尾
+# 场景 4:GET /api/v1/tasks/{id}/subagent 返回统一 runs/messages 结构、经 /runs/{sub_run_id}/events 重放 SSE、并隔离普通会话写入口
 async def test_subagent_detail_and_sse_endpoints_and_auth(session_factory, tmp_path):
     redis = FakeAsyncRedis()
     done_gate = asyncio.Event()
@@ -326,6 +338,8 @@ async def test_subagent_detail_and_sse_endpoints_and_auth(session_factory, tmp_p
                 tasks = await task_store.list_session_tasks(s, sid)
             sub = tasks[0]
             assert sub.status == "completed"
+            subagent_id = sub.meta["subagent_id"]
+            sub_run_id = sub.meta["subagent_run_id"]
 
             # 他人越权 404
             assert (await other_client.get(f"/api/v1/tasks/{sub.id}/subagent")).status_code == 404
@@ -337,26 +351,42 @@ async def test_subagent_detail_and_sse_endpoints_and_auth(session_factory, tmp_p
                 )
             assert (await client.get(f"/api/v1/tasks/{bash_t.id}/subagent")).status_code == 404
 
-            # 本人查询只读详情:含 text_delta、tool_start、tool_end 且顺序递增
-            detail = await client.get(f"/api/v1/tasks/{sub.id}/subagent?after_seq=0&limit=100")
+            # 本人查询只读详情:含 subagent_id、name、task、runs(含 messages)与 active_run_id
+            detail = await client.get(f"/api/v1/tasks/{sub.id}/subagent")
             assert detail.status_code == 200
             d = detail.json()
+            assert d["subagent_id"] == subagent_id
+            assert d["name"] == "调研助手"
             assert d["task"]["id"] == sub.id
-            types = [e["type"] for e in d["events"]]
-            assert "text_delta" in types and "tool_start" in types and "tool_end" in types
-            assert [e["seq"] for e in d["events"]] == sorted(e["seq"] for e in d["events"])
+            assert d["active_run_id"] is None
+            assert len(d["runs"]) == 1
+            roles = [m["role"] for m in d["runs"][0]["messages"]]
+            assert roles == ["user", "assistant", "tool", "assistant"]
 
-            # 订阅 SSE 重放全部事件并以 task_terminal 正常收尾
-            sse_resp = await client.get(f"/api/v1/tasks/{sub.id}/subagent/events?after_seq=0")
+            # 复用 /api/v1/runs/{sub_run_id}/events 重放子 Run 事件并以 done 正常收尾
+            sse_resp = await client.get(f"/api/v1/runs/{sub_run_id}/events?after_seq=0")
             assert sse_resp.status_code == 200
             frames = [
                 json.loads(line[6:])
                 for line in sse_resp.text.splitlines()
                 if line.startswith("data: ")
             ]
-            assert frames[-1]["type"] == "task_terminal"
-            assert frames[-1]["status"] == "completed"
-            assert frames[-1]["last_seq"] == d["next_seq"]
+            assert any(f["type"] == "text_delta" for f in frames)
+            assert any(f["type"] == "tool_start" and f["name"] == "write" for f in frames)
+            assert frames[-1]["type"] == "done"
+
+            # 普通会话列表不暴露隐藏子会话;直接访问子会话详情/发消息/取消子 run/删子会话均被 404 隔离
+            sessions_resp = await client.get("/api/v1/sessions")
+            assert [item["id"] for item in sessions_resp.json()] == [sid]
+            assert (await client.get(f"/api/v1/sessions/{subagent_id}")).status_code == 404
+            assert (
+                await client.post(
+                    f"/api/v1/agents/{agent.id}/runs",
+                    json={"session_id": subagent_id, "content": "绕过主 Agent 说话"},
+                )
+            ).status_code == 404
+            assert (await client.post(f"/api/v1/runs/{sub_run_id}/cancel")).status_code == 404
+            assert (await client.delete(f"/api/v1/sessions/{subagent_id}")).status_code == 404
         finally:
             await client.aclose()
             await other_client.aclose()
@@ -565,3 +595,247 @@ async def test_single_cancel_subagent_silent_and_subagent_max_turns_isolated(ses
             assert t_c.status == "cancelled" and t_c.notice_delivered is False
         finally:
             await client.aclose()
+
+
+# 场景 9:主 Agent(含 task_wakeup 轮)通过 subagent_id 追问已完成/已取消子任务,子模型看到完整历史且未闭合工具自动补占位
+async def test_subagent_followup_in_wakeup_and_after_cancelled_repairs_history(session_factory, tmp_path):
+    redis = FakeAsyncRedis()
+    sub_received: list[list[dict]] = []
+    wakeup_followup_done = asyncio.Event()
+
+    class FollowupLLM:
+        def __init__(self):
+            self.parent_step = 0
+            self.followup_sent = False
+
+        async def stream(self, messages, tools):
+            is_sub = bool(messages and messages[0]["role"] == "system" and "# 角色与边界（临时 SubAgent" in messages[0]["content"])
+            if is_sub:
+                sub_received.append(list(messages))
+                last_user = messages[-1]["content"]
+                if "第一轮任务" in last_user:
+                    yield TextDelta("首轮结论：发现 2 个问题。")
+                    yield Finish("stop")
+                    return
+                if "继续补充" in last_user:
+                    # 追问时必须能看到首轮 user 与首轮 assistant 历史
+                    assert any("第一轮任务" in (m.get("content") or "") for m in messages)
+                    assert any("首轮结论：发现 2 个问题。" in (m.get("content") or "") for m in messages)
+                    yield TextDelta("追问结论：已补充修复建议。")
+                    yield Finish("stop")
+                    wakeup_followup_done.set()
+                    return
+                if "从中断恢复" in last_user:
+                    # 上一轮 cancelled 未闭合 tool_call 必须已被补上 role=tool 占位
+                    assert any(m.get("role") == "tool" and m.get("tool_call_id") == "broken_tc" for m in messages)
+                    yield TextDelta("已从中断处继续完成。")
+                    yield Finish("stop")
+                    return
+
+            # 主 Agent:看最新 task_result 决定下一步
+            tr_msgs = [m for m in messages if m.get("subtype") == "task_result"]
+            if tr_msgs:
+                payload = json.loads(tr_msgs[-1]["content"])
+                last_item = payload["tasks"][-1]
+                if "首轮结论" in (last_item.get("result") or "") and not self.followup_sent:
+                    self.followup_sent = True
+                    # 在 task_wakeup 轮里省略 name,仅传 subagent_id + task 发起追问
+                    yield ToolCallDelta(
+                        0, "c_fu", "sub_agent",
+                        json.dumps({"subagent_id": last_item["subagent_id"], "task": "继续补充修复建议"}, ensure_ascii=False),
+                    )
+                    yield Finish("tool_calls")
+                    return
+                if "追问结论" in (last_item.get("result") or ""):
+                    yield TextDelta("已拿到首轮和追问的全部结果。")
+                    yield Finish("stop")
+                    return
+            self.parent_step += 1
+            if self.parent_step == 1:
+                yield ToolCallDelta(
+                    0, "c_init", "sub_agent",
+                    json.dumps({"name": "代码审查", "task": "第一轮任务：检查模块"}, ensure_ascii=False),
+                )
+                yield Finish("tool_calls")
+            elif self.parent_step == 2:
+                yield TextDelta("已派发代码审查。")
+                yield Finish("stop")
+            else:
+                yield TextDelta("已发出追问，等待结果。")
+                yield Finish("stop")
+
+    app = create_app(llm=FollowupLLM(), settings=_settings(tmp_path), session_factory=session_factory, redis_client=redis)
+    async with app.router.lifespan_context(app):
+        client, user, agent = await _login_client(app, session_factory, username="u_followup")
+        try:
+            sid, run1_id = await app.state.run_manager.start_run(user.id, agent.id, None, "审查代码")
+            [ev async for _, ev in app.state.run_manager.subscribe(run1_id, 0)]
+            await asyncio.wait_for(wakeup_followup_done.wait(), timeout=5.0)
+            # 等第 3 条 run(追问结果唤醒的汇总)结束
+            for _ in range(120):
+                async with session_factory() as s:
+                    runs = await session_store.list_runs(s, sid)
+                if len(runs) == 3 and runs[-1].status == "completed":
+                    break
+                await asyncio.sleep(0.03)
+            assert len(runs) == 3
+            assert runs[1].trigger == "task_wakeup" and runs[2].trigger == "task_wakeup"
+
+            async with session_factory() as s:
+                tasks = await task_store.list_session_tasks(s, sid)
+            assert len(tasks) == 2
+            t1, t2 = sorted(tasks, key=lambda r: r.meta["turn"])
+            assert t1.id != t2.id
+            assert t1.meta["subagent_id"] == t2.meta["subagent_id"]
+            assert t1.meta["turn"] == 1 and t2.meta["turn"] == 2
+            assert t2.args["name"] == "代码审查"
+
+            # 详情接口用任意一轮 task_id(即使同秒创建)都稳定返回最新一轮 task 与完整 2 轮 runs + messages
+            detail = await client.get(f"/api/v1/tasks/{t1.id}/subagent")
+            assert detail.status_code == 200
+            d = detail.json()
+            assert d["subagent_id"] == t1.meta["subagent_id"]
+            assert d["name"] == "代码审查"
+            assert d["task"]["id"] == t2.id
+            assert len(d["runs"]) == 2
+
+            # 另造一轮 cancelled 且带未闭合 tool_call 的历史,验证追问时 repair_run_messages 自动补占位并跑通
+            subagent_id = t1.meta["subagent_id"]
+            async with session_factory() as s:
+                sub_sess = await session_store.get_owned_session(s, user.id, subagent_id)
+                broken_run = await session_store.create_run(
+                    s, sub_sess, prompt="被取消轮",
+                    initial_messages=[{"role": "user", "content": "被取消轮"}],
+                    trigger="subagent", owner_instance_id=app.state.instance_id,
+                )
+                await msg_store.append_message(
+                    s, subagent_id, broken_run.id,
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{"id": "broken_tc", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.py"}'}}],
+                    },
+                    owner_instance_id=app.state.instance_id,
+                )
+                await session_store.finish_run(s, broken_run.id, "cancelled")
+
+                parent_sess = await session_store.get_owned_session(s, user.id, sid)
+                p_run = await session_store.create_run(
+                    s, parent_sess, prompt="继续",
+                    initial_messages=[{"role": "user", "content": "继续"}],
+                    owner_instance_id=app.state.instance_id,
+                )
+            t3_id, _ = await app.state.task_manager.launch_subagent(
+                session_id=sid, user_id=user.id, agent_id=agent.id, origin_run_id=p_run.id,
+                tool_call_id="tc_resume", name=None, task_prompt="从中断恢复并收尾",
+                subagent_id=subagent_id, mode="sandbox",
+                workspace=SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace"),
+                sandbox_handle=None, llm=app.state.llm, agents_md_text="", catalog=None,
+                settings=app.state.settings,
+            )
+            await app.state.task_manager.wait_all_idle(timeout=5.0)
+            async with session_factory() as s:
+                t3 = await task_store.get_task(s, t3_id)
+                await session_store.finish_run(s, p_run.id, "completed")
+            assert t3.status == "completed"
+            assert "已从中断处继续完成" in (t3.result or "")
+        finally:
+            await client.aclose()
+
+
+# 场景 10:SubAgent 上下文自动压缩落 compactions 表 + 同批并发追问同一 subagent_id 互斥(仅 1 成功 1 拒绝)
+async def test_subagent_compaction_and_concurrent_followup_mutex(session_factory, tmp_path):
+    from server.settings import CompactionProfile
+
+    redis = FakeAsyncRedis()
+    sub_release = asyncio.Event()
+    summary_called = asyncio.Event()
+
+    class CompactAndMutexLLM:
+        def __init__(self):
+            self.parent_turn = 0
+            self.sub_calls = 0
+
+        async def stream(self, messages, tools):
+            # 摘要请求(compaction 直调,无 tools):只对 SubAgent 历史触发时置位
+            if not tools and messages and "summarization assistant" in (messages[0].get("content") or ""):
+                if "首轮长输出" in (messages[-1].get("content") or ""):
+                    summary_called.set()
+                yield TextDelta("## Goal\n完成子任务压缩测试\n## Progress\n### Done\n- [x] 首轮已完成")
+                yield Finish("stop")
+                return
+            is_sub = bool(messages and messages[0]["role"] == "system" and "# 角色与边界（临时 SubAgent" in messages[0]["content"])
+            if is_sub:
+                self.sub_calls += 1
+                if self.sub_calls == 1:
+                    yield TextDelta("首轮长输出 " + ("A" * 400))
+                    yield Finish("stop", total_tokens=500)
+                    return
+                await sub_release.wait()
+                yield TextDelta("二轮追问完成。")
+                yield Finish("stop", total_tokens=100)
+                return
+
+            self.parent_turn += 1
+            if self.parent_turn == 1:
+                yield ToolCallDelta(0, "c1", "sub_agent", json.dumps({"name": "分析员", "task": "首轮分析"}, ensure_ascii=False))
+                yield Finish("tool_calls")
+            elif self.parent_turn == 2:
+                yield TextDelta("首轮已派发。")
+                yield Finish("stop")
+            else:
+                tr_msgs = [m for m in messages if m.get("subtype") == "task_result"]
+                if tr_msgs and self.parent_turn == 3:
+                    sid_sub = json.loads(tr_msgs[-1]["content"])["tasks"][0]["subagent_id"]
+                    # 同批并行对同一个 subagent_id 发起 2 次追问:只能成功 1 次,另 1 次工具返回 error
+                    yield ToolCallDelta(
+                        0, "c_f1", "sub_agent",
+                        json.dumps({"subagent_id": sid_sub, "task": "并发追问一：请基于第一轮分析进一步补充边界条件和回归要点"}, ensure_ascii=False),
+                    )
+                    yield ToolCallDelta(
+                        1, "c_f2", "sub_agent",
+                        json.dumps({"subagent_id": sid_sub, "task": "并发追问二：请基于第一轮分析进一步补充边界条件和回归要点"}, ensure_ascii=False),
+                    )
+                    yield Finish("tool_calls")
+                else:
+                    yield TextDelta("并发测试收尾。")
+                    yield Finish("stop")
+
+    s_cfg = _settings(tmp_path)
+    # 设小窗口让 SubAgent 第 2 轮触发 compaction
+    s_cfg = Settings(**{
+        **s_cfg.__dict__,
+        "compaction_profile": CompactionProfile(context_window=300, reserve_tokens=50, keep_recent_tokens=20),
+    })
+    app = create_app(llm=CompactAndMutexLLM(), settings=s_cfg, session_factory=session_factory, redis_client=redis)
+    assert isinstance(app.state.run_manager._compaction_profile, CompactionProfile)
+    async with app.router.lifespan_context(app):
+        _, user, agent = await _login_client(app, session_factory, username="u_comp_sub")
+        sid, run1_id = await app.state.run_manager.start_run(user.id, agent.id, None, "开始")
+        [ev async for _, ev in app.state.run_manager.subscribe(run1_id, 0)]
+
+        # 等第 2 个 run(task_wakeup)发起并发追问并结束
+        for _ in range(120):
+            async with session_factory() as s:
+                runs = await session_store.list_runs(s, sid)
+            if len(runs) >= 2 and runs[1].status == "completed":
+                break
+            await asyncio.sleep(0.03)
+        assert len(runs) >= 2 and runs[1].status == "completed"
+
+        # 确认只有 1 个追问任务成功登记(总计 2 个任务:首轮 + 1 个追问),且另一条 tool 消息收到运行中报错
+        async with session_factory() as s:
+            tasks = await task_store.list_session_tasks(s, sid)
+            parent_msgs = await msg_store.list_session_messages(s, sid)
+        assert len(tasks) == 2
+        tool_errors = [m.content for m in parent_msgs if m.role == "tool" and "仍在运行中" in (m.content or "")]
+        assert len(tool_errors) == 1
+
+        # 放行第 2 轮并验证 SubAgent 触发了 compaction 落 compactions 表
+        sub_release.set()
+        await asyncio.wait_for(summary_called.wait(), timeout=5.0)
+        await app.state.task_manager.wait_all_idle(timeout=5.0)
+        from server.db import compactions as comp_store
+        async with session_factory() as s:
+            comp = await comp_store.latest_compaction(s, tasks[0].meta["subagent_id"])
+        assert comp is not None and "完成子任务压缩测试" in comp.summary

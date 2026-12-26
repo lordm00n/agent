@@ -33,13 +33,13 @@ def backgrounded_placeholder(task_id: str, tool_name: str) -> dict:
     }
 
 
-def subagent_placeholder(task_id: str) -> dict:
+def subagent_placeholder(task_id: str, subagent_id: str | None = None) -> dict:
     """sub_agent 专用立即后台占位 payload(进 role=tool)。"""
     return {
         "status": "backgrounded",
         "tool": "sub_agent",
         "task_id": task_id,
-        "subagent_id": task_id,
+        "subagent_id": subagent_id or task_id,
         "message": "已派发；继续其他工作，结果会自动回传，无需轮询。",
     }
 
@@ -74,7 +74,8 @@ def task_result_item(t) -> dict:
         "status": t.status,
     }
     if t.tool_name == "sub_agent":
-        item["subagent_id"] = t.id
+        meta = getattr(t, "meta", None)
+        item["subagent_id"] = (meta.get("subagent_id") if isinstance(meta, dict) else None) or t.id
     label = _task_label(t)
     if label:
         item["label"] = label

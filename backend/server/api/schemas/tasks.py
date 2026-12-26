@@ -22,10 +22,3 @@ class BackgroundTaskOut(BaseModel):
     notice_delivered: bool = False
     created_at: datetime
     finished_at: datetime | None = None
-
-
-class SubagentDetailOut(BaseModel):
-    task: BackgroundTaskOut
-    events: list[dict]
-    next_seq: int
-    has_more: bool

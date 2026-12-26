@@ -64,8 +64,6 @@ class RunManager:
         self._preparing: set[asyncio.Task] = set()
         self._hooks = hooks if hooks is not None else HookRegistry()
         self._task_manager = task_manager
-        if task_manager is not None:
-            task_manager.bind_wakeup(self.start_wakeup_run)
         self._registry = registry
         self._model = model
         self._compaction_profile = compaction_profile
@@ -81,11 +79,26 @@ class RunManager:
         self._sandbox_manager = sandbox_manager
         self._local_enabled = settings is not None and settings.local_mode_enabled
         self._runs: dict[str, RunState] = {}
+        self._subagent_runs: dict[str, RunState] = {}
         self._active_by_session: dict[str, str] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
         self._start_lock_refs: dict[str, int] = {}
         self._stream = RunStream(session_factory, redis_client, self._run_write)
         self._control = RunControl(session_factory, redis_client, instance_id, self._runs, self._finish_and_publish)
+        if task_manager is not None:
+            task_manager.bind_wakeup(self.start_wakeup_run)
+            task_manager.bind_subagent_runtime(
+                model=self._model,
+                compaction_profile=self._compaction_profile,
+                register_state=self._register_subagent_state,
+                unregister_state=self._unregister_subagent_state,
+            )
+
+    def _register_subagent_state(self, state: RunState) -> None:
+        self._subagent_runs[state.run_id] = state
+
+    def _unregister_subagent_state(self, run_id: str) -> None:
+        self._subagent_runs.pop(run_id, None)
 
     async def start(self) -> None:
         await self._control.start()
@@ -99,8 +112,9 @@ class RunManager:
             await self._sandbox_manager.close()
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[tuple[int, AgentEvent]]:
-        """按游标重放再转实时;断开订阅不取消后台执行。"""
-        async for item in self._stream.subscribe(run_id, after_seq, self._runs):
+        """按游标重放再转实时;断开订阅不取消后台执行(兼容主 Run 与 SubAgent 子 Run)。"""
+        combined = {**self._runs, **self._subagent_runs}
+        async for item in self._stream.subscribe(run_id, after_seq, combined):
             yield item
 
     async def cancel(self, user_id: str, run_id: str) -> str:
@@ -402,7 +416,7 @@ class RunManager:
         async with self._session_lock(session_id) as lease:
             async with self._factory() as s:
                 sess = await store.get_owned_session(s, user_id, session_id)
-                if sess is None or sess.id != session_id:
+                if sess is None or sess.id != session_id or sess.trigger == "subagent":
                     raise RunNotFound("session not found")
                 runs = await store.list_runs(s, session_id)
                 if draft_run_id and [r.id for r in runs] != [draft_run_id]:
