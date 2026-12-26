@@ -184,6 +184,11 @@ function toolStatusFromResult(result: string): ToolStatus {
   return 'success'
 }
 
+/** 提取 SubAgent 稳定身份(同 subagent_id 跨多轮追问归为一组,缺省退回 task.id)。 */
+export function subagentKey(task: BackgroundTask): string {
+  return (typeof task.meta?.subagent_id === 'string' && task.meta.subagent_id) || task.id
+}
+
 /** 识别转后台占位 JSON:status === "backgrounded" 且带 task_id。 */
 export function parseBackgroundedResult(result: string | undefined): { taskId: string; tool?: string } | null {
   if (!result) return null
@@ -387,7 +392,13 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       if (i !== -1) {
         const tool = entries[i] as Extract<Entry, { kind: 'tool' }>
         const nextMeta = mergeToolMeta(tool.meta, event.meta)
-        const taskId = tool.taskId ?? (typeof nextMeta?.subagent_id === 'string' ? nextMeta.subagent_id : undefined)
+        const taskId =
+          tool.taskId ??
+          (typeof nextMeta?.task_id === 'string'
+            ? nextMeta.task_id
+            : typeof nextMeta?.subagent_id === 'string'
+              ? nextMeta.subagent_id
+              : undefined)
         entries[i] = { ...tool, taskId, meta: nextMeta }
       }
       break

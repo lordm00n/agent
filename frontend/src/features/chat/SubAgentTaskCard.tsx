@@ -50,7 +50,7 @@ const SUB_STATUS: Record<ToolStatus, { label: string; textClass: string; icon: R
   },
 }
 
-function parseSubResult(result: string | undefined): { output?: string; error?: string; subagentId?: string } {
+function parseSubResult(result: string | undefined): { output?: string; error?: string; taskId?: string; subagentId?: string } {
   if (!result) return {}
   try {
     const parsed = JSON.parse(result)
@@ -59,7 +59,8 @@ function parseSubResult(result: string | undefined): { output?: string; error?: 
     const inner = parsed.result && typeof parsed.result === 'object' ? parsed.result : parsed
     return {
       output: typeof inner.output === 'string' ? inner.output : undefined,
-      subagentId: typeof inner.subagent_id === 'string' ? inner.subagent_id : typeof inner.task_id === 'string' ? inner.task_id : undefined,
+      taskId: typeof inner.task_id === 'string' ? inner.task_id : undefined,
+      subagentId: typeof inner.subagent_id === 'string' ? inner.subagent_id : undefined,
     }
   } catch {
     return {}
@@ -93,8 +94,26 @@ export function SubAgentTaskCard({
   }, [status])
 
   const parsed = parseSubResult(result)
-  const resolvedId = task?.id ?? taskId ?? meta?.subagent_id ?? parsed.subagentId
-  const name = (typeof args.name === 'string' && args.name.trim()) || 'SubAgent'
+  const resolvedId =
+    task?.id ??
+    taskId ??
+    (typeof meta?.task_id === 'string' ? meta.task_id : undefined) ??
+    parsed.taskId ??
+    meta?.subagent_id ??
+    parsed.subagentId
+  const name =
+    (typeof args.name === 'string' && args.name.trim()) ||
+    (typeof task?.meta?.name === 'string' && task.meta.name.trim()) ||
+    (typeof meta?.name === 'string' && meta.name.trim()) ||
+    'SubAgent'
+  const turn =
+    typeof task?.meta?.turn === 'number'
+      ? task.meta.turn
+      : typeof meta?.turn === 'number'
+        ? meta.turn
+        : typeof args.subagent_id === 'string' && args.subagent_id.trim()
+          ? 2
+          : 1
   const taskText = (typeof args.task === 'string' && args.task.trim()) || ''
   const s = SUB_STATUS[status]
 
@@ -156,6 +175,11 @@ export function SubAgentTaskCard({
         <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 font-mono text-[11px] font-medium text-neutral-600">
           SubAgent
         </span>
+        {turn > 1 && (
+          <span className="shrink-0 rounded-full border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-neutral-600">
+            追问 · 第 {turn} 轮
+          </span>
+        )}
         <span className="flex-1" />
         <span className={cn('inline-flex shrink-0 items-center gap-1 text-xs font-medium', s.textClass)}>
           {s.icon}

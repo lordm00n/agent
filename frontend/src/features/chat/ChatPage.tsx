@@ -194,6 +194,11 @@ export function ChatPage({
   const subagentTasks = active?.backgroundTasks.filter((t) => t.tool_name === 'sub_agent') ?? []
   const openSubagentTaskId =
     active && openSubagent && openSubagent.sessionId === active.id ? openSubagent.taskId : null
+  const openSubagentKey = (() => {
+    if (!openSubagentTaskId) return null
+    const found = subagentTasks.find((t) => t.id === openSubagentTaskId)
+    return (found && typeof found.meta?.subagent_id === 'string' && found.meta.subagent_id) || openSubagentTaskId
+  })()
   const handleOpenSubagent = useCallback(
     (taskId: string) => {
       if (!active) return
@@ -420,7 +425,7 @@ export function ChatPage({
         />
         {active && openSubagentTaskId && (
           <SubAgentPanel
-            key={openSubagentTaskId}
+            key={openSubagentKey ?? openSubagentTaskId}
             taskId={openSubagentTaskId}
             tasks={subagentTasks}
             onSelectTask={handleOpenSubagent}

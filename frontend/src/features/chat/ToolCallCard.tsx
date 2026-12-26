@@ -93,7 +93,16 @@ export function ToolCallCard({
   onOpenSubagent?: (taskId: string) => void
 }) {
   if (name === 'sub_agent') {
-    const resolvedId = task?.id ?? taskId ?? meta?.subagent_id
+    const resolvedTaskId =
+      task?.id ?? taskId ?? (typeof meta?.task_id === 'string' ? meta.task_id : undefined) ?? meta?.subagent_id
+    const resolvedSubId =
+      (typeof task?.meta?.subagent_id === 'string' ? task.meta.subagent_id : undefined) ??
+      meta?.subagent_id ??
+      resolvedTaskId
+    const selected = Boolean(
+      selectedSubagentId &&
+        (selectedSubagentId === resolvedTaskId || selectedSubagentId === resolvedSubId),
+    )
     return (
       <SubAgentTaskCard
         args={args}
@@ -102,7 +111,7 @@ export function ToolCallCard({
         taskId={taskId}
         meta={meta}
         task={task}
-        selected={Boolean(resolvedId && selectedSubagentId === resolvedId)}
+        selected={selected}
         onOpen={onOpenSubagent}
       />
     )

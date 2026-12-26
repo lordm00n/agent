@@ -125,6 +125,9 @@ export interface ToolMeta {
   context_id?: string
   task_id?: string
   subagent_id?: string
+  subagent_run_id?: string
+  turn?: number
+  name?: string
   last_action?: string
   last_action_seq?: number
   [key: string]: unknown
@@ -177,8 +180,8 @@ export type Entry =
   | { kind: 'notice'; id: string; tone: 'error' | 'stopped'; content: string }
 
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
-export type RunTrigger = 'user' | 'task_wakeup' | 'a2a'
-export type SessionTrigger = 'user' | 'a2a'
+export type RunTrigger = 'user' | 'task_wakeup' | 'a2a' | 'subagent'
+export type SessionTrigger = 'user' | 'a2a' | 'subagent'
 
 /** GET /sessions 的列表摘要;latest_run_status/active_run_id/running_task_count 驱动状态与后台徽标。 */
 export interface SessionSummary {
@@ -265,18 +268,12 @@ export interface RunStatusResult {
   cascade_cancel?: CascadeCancelSummary | null
 }
 
-export type SubagentEventItem =
-  | { seq: number; type: 'text_delta'; content: string }
-  | { seq: number; type: 'tool_start'; id: string; name: string; args: Record<string, unknown> }
-  | { seq: number; type: 'tool_end'; id: string; result: string }
-  | { type: 'task_terminal'; status: BackgroundTaskStatus | 'deleted'; last_seq: number }
-  | { type: 'stream_error'; message: string }
-
 export interface SubagentDetailResponse {
+  subagent_id: string
+  name: string
   task: BackgroundTask
-  events: Extract<SubagentEventItem, { seq: number }>[]
-  next_seq: number
-  has_more: boolean
+  runs: RunRecord[]
+  active_run_id: string | null
 }
 
 /** 本地视图:草稿(isDraft,未落库)与后端 session 共用一形,entries 只服务渲染。 */

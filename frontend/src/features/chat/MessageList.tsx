@@ -75,9 +75,7 @@ function EntryView({
         </div>
       )
     case 'tool': {
-      const linkedTask =
-        (entry.taskId ? tasksById?.get(entry.taskId) : undefined) ??
-        (typeof entry.meta?.subagent_id === 'string' ? tasksById?.get(entry.meta.subagent_id) : undefined)
+      const linkedTask = entry.taskId ? tasksById?.get(entry.taskId) : undefined
       return (
         <div className="flex gap-3">
           <AgentAvatar />
