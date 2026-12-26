@@ -4,6 +4,9 @@
 @import "@fontsource-variable/nunito";
 @import "@fontsource-variable/jetbrains-mono";
 
+@source "../node_modules/streamdown/dist/*.js";
+@source "../node_modules/@streamdown/code/dist/*.js";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
@@ -18,6 +21,7 @@
     --color-accent: var(--accent);
     --color-muted-foreground: var(--muted-foreground);
     --color-muted: var(--muted);
+    --color-sidebar: var(--sidebar);
     --color-secondary-foreground: var(--secondary-foreground);
     --color-secondary: var(--secondary);
     --color-primary-foreground: var(--primary-foreground);
@@ -51,6 +55,7 @@
     --secondary-foreground: #000000;
     --muted: #fafafa;
     --muted-foreground: #737373; /* body */
+    --sidebar: #fafafa; /* surface-soft:供 streamdown 代码块/表格外壳复用 */
     --accent: #fafafa;
     --accent-foreground: #000000;
     --destructive: #dc2626;
@@ -70,4 +75,144 @@
   html {
     @apply font-sans;
     }
+}
+
+/* 对话 Markdown 排版(对齐 DESIGN.md:极简 README 质感,无阴影、无斜体装饰、12px 卡片 + 胶囊按钮) */
+.markdown-content [data-streamdown^="heading-"] {
+    font-family: var(--font-heading);
+    color: var(--foreground);
+    letter-spacing: 0;
+    margin-top: 1.25em;
+    margin-bottom: 0.4em;
+}
+
+.markdown-content [data-streamdown="heading-1"] {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
+
+.markdown-content [data-streamdown="heading-2"] {
+    font-size: 1.125rem;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.markdown-content [data-streamdown="heading-3"] {
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.45;
+}
+
+.markdown-content [data-streamdown="heading-4"],
+.markdown-content [data-streamdown="heading-5"],
+.markdown-content [data-streamdown="heading-6"] {
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+.markdown-content [data-streamdown="unordered-list"],
+.markdown-content [data-streamdown="ordered-list"] {
+    list-style-position: outside;
+    padding-inline-start: 1.25rem;
+}
+
+.markdown-content [data-streamdown="list-item"] {
+    padding-block: 0.125rem;
+}
+
+.markdown-content [data-streamdown="inline-code"] {
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background-color: var(--muted);
+    color: var(--foreground);
+    padding: 0.1rem 0.375rem;
+    font-size: 0.8125rem;
+}
+
+.markdown-content [data-streamdown="code-block"],
+.markdown-content [data-streamdown="raw-code-block"] {
+    margin-block: 0.75rem;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background-color: var(--muted);
+    box-shadow: none;
+}
+
+.markdown-content [data-streamdown="code-block-header"] {
+    height: 1.75rem;
+    padding-inline: 0.375rem;
+    color: var(--muted-foreground);
+}
+
+.markdown-content [data-streamdown="code-block-actions"] {
+    border-radius: 9999px;
+    border: 1px solid var(--border);
+    background-color: var(--card);
+    padding: 0.125rem 0.25rem;
+}
+
+.markdown-content [data-streamdown="code-block-copy-button"],
+.markdown-content [data-streamdown="code-block-download-button"] {
+    border-radius: 9999px;
+}
+
+/* 代码区与表格滚动区使用纸白画布(--card),与 #fafafa 外壳形成 1px 发丝线层级 */
+.markdown-content [data-streamdown="code-block-body"],
+.markdown-content [data-streamdown="table-wrapper"] .bg-background {
+    background-color: var(--card);
+    border-radius: 8px;
+}
+
+.markdown-content [data-streamdown="code-block"] pre,
+.markdown-content [data-streamdown="code-block"] code {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.55;
+}
+
+.markdown-content [data-streamdown="blockquote"] {
+    margin-block: 0.75rem;
+    border-inline-start: 2px solid #d4d4d4;
+    padding-inline-start: 0.875rem;
+    color: #525252;
+    font-style: normal;
+}
+
+.markdown-content [data-streamdown="link"] {
+    color: var(--foreground);
+    text-decoration-color: #a3a3a3;
+    text-underline-offset: 3px;
+}
+
+.markdown-content [data-streamdown="link"]:hover {
+    text-decoration-color: var(--foreground);
+}
+
+.markdown-content [data-streamdown="table-wrapper"] {
+    margin-block: 0.75rem;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background-color: var(--muted);
+}
+
+.markdown-content [data-streamdown="table-wrapper"] button {
+    border-radius: 9999px;
+}
+
+.markdown-content [data-streamdown="table-header-cell"] {
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--foreground);
+}
+
+.markdown-content [data-streamdown="table-cell"] {
+    font-size: 0.8125rem;
+    color: #525252;
+}
+
+.markdown-content [data-streamdown="horizontal-rule"] {
+    margin-block: 1.25rem;
+    border-color: var(--border);
 }

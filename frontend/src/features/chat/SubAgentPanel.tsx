@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 
+import { MarkdownContent } from '@/components/MarkdownContent'
 import { fetchSubagentDetail, subscribeSubagentEvents } from '@/lib/api'
 import { formatDurationMs, formatElapsed, isCascadeCancelled } from '@/lib/chat-state'
 import type {
@@ -434,14 +435,14 @@ export function SubAgentPanel({
             </span>
             <div className="min-w-0 flex-1 space-y-3">
               <div className="text-[13px] font-semibold text-foreground">{taskName}</div>
-              {timeline.map((item) =>
+              {timeline.map((item, idx) =>
                 item.kind === 'text' ? (
-                  <div
+                  <MarkdownContent
                     key={item.key}
-                    className="text-sm leading-relaxed whitespace-pre-wrap text-neutral-700"
-                  >
-                    {item.content}
-                  </div>
+                    content={item.content}
+                    streaming={status === 'running' && idx === timeline.length - 1}
+                    className="text-neutral-700"
+                  />
                 ) : (
                   <ToolCallCard
                     key={item.key}

@@ -7,6 +7,7 @@ tool call 卡片、notice 居中提示。自动滚底只对流式中/刚发送�
 import { useEffect, useRef } from 'react'
 import { Bot, Check, CircleAlert, OctagonPause, TriangleAlert, X } from 'lucide-react'
 
+import { MarkdownContent } from '@/components/MarkdownContent'
 import { ToolCallCard } from './ToolCallCard'
 import { formatTaskResultSummary } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
@@ -25,6 +26,7 @@ function AgentAvatar({ size = 28 }: { size?: number }) {
 
 function EntryView({
   entry,
+  streaming = false,
   agentName,
   a2aOriginLabel,
   tasksById,
@@ -34,6 +36,7 @@ function EntryView({
   onOpenSubagent,
 }: {
   entry: Entry
+  streaming?: boolean
   agentName?: string
   a2aOriginLabel?: string | null
   tasksById?: Map<string, BackgroundTask>
@@ -67,9 +70,7 @@ function EntryView({
                 </span>
               </div>
             )}
-            <div className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-              {entry.content}
-            </div>
+            <MarkdownContent content={entry.content} streaming={streaming} />
           </div>
         </div>
       )
@@ -179,6 +180,10 @@ export function MessageList({
           <EntryView
             key={entry.id}
             entry={entry}
+            streaming={
+              conversation.phase === 'streaming' &&
+              idx === conversation.entries.length - 1
+            }
             agentName={activeAgentName}
             a2aOriginLabel={idx === firstUserIdx ? a2aOriginCaption : null}
             tasksById={tasksById}
