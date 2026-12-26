@@ -1,17 +1,21 @@
 /*
 routes.ts 单测:URL pathname ↔ 页面映射。每个页面一个路径,
-刷新/直达按路径恢复;未知路径兜底对话页(应用默认页)。
-会话只存内存,刻意不进 URL —— 刷新后会话不存在,带 id 的 URL 是死路。
+刷新/直达按路径恢复;对话会话通过 /chat/:id 编码在 URL 中;未知路径兜底对话页(应用默认页)。
 */
 
 import { expect, it } from 'vitest'
 
-import { agentEditPath, parseRoute, skillDetailPath } from './routes'
+import { agentEditPath, chatSessionPath, parseRoute, skillDetailPath } from './routes'
 
-// 场景 1:对话页是默认页 —— '/' 与 '/chat' 都映射到它
-it('maps / and /chat to the chat page', () => {
+// 场景 1:对话页是默认页 —— '/' 与 '/chat' 映射到无 sessionId 的对话页,'/chat/:id' 解析出 sessionId
+it('maps /, /chat, and /chat/:id to the chat page', () => {
   expect(parseRoute('/')).toEqual({ page: 'chat' })
   expect(parseRoute('/chat')).toEqual({ page: 'chat' })
+  expect(parseRoute('/chat/sess_1')).toEqual({ page: 'chat', sessionId: 'sess_1' })
+  expect(parseRoute('/chat/sess_1/')).toEqual({ page: 'chat', sessionId: 'sess_1' })
+  expect(chatSessionPath('sess_1')).toBe('/chat/sess_1')
+  expect(parseRoute(chatSessionPath('a/b'))).toEqual({ page: 'chat', sessionId: 'a/b' })
+  expect(parseRoute('/chat/%E0%A4%A')).toEqual({ page: 'chat', sessionId: '%E0%A4%A' })
 })
 
 // 场景 2:Agents 三视图各有路径:list / new / :id/edit,刷新可直达恢复

@@ -14,7 +14,7 @@ import {
   filterConversations,
   visibleBackgroundBarTasks,
 } from '@/lib/chat-state'
-import { agentEditPath } from '@/lib/routes'
+import { agentEditPath, type NavigateFn } from '@/lib/routes'
 import { cn } from '@/lib/utils'
 import { Composer } from './Composer'
 import { ConversationSidebar } from './ConversationSidebar'
@@ -46,12 +46,14 @@ function writePinned(pinned: boolean) {
 
 export function ChatPage({
   tabActive,
+  sessionId,
   onNavigate,
 }: {
   tabActive: boolean
-  onNavigate: (path: string) => void
+  sessionId?: string
+  onNavigate: NavigateFn
 }) {
-  const m = useSessionManager(tabActive)
+  const m = useSessionManager(tabActive, { sessionId, onNavigate })
   const [sidebarPinned, setSidebarPinned] = useState<boolean>(readPinned)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')

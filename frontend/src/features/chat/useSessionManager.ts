@@ -29,12 +29,21 @@ import {
   formatCascadeCancelNotice,
   resolveAgentForNew,
 } from '@/lib/chat-state'
+import { CHAT_PATH, chatSessionPath, type NavigateFn } from '@/lib/routes'
 import type { Agent, Conversation, RunRecord, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
 
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
 const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
 
-export function useSessionManager(tabActive: boolean) {
+export function useSessionManager(
+  tabActive: boolean,
+  opts?: {
+    sessionId?: string
+    onNavigate?: NavigateFn
+  },
+) {
+  const routeSessionId = opts?.sessionId
+  const onNavigate = opts?.onNavigate
   const [agents, setAgents] = useState<Agent[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
@@ -48,9 +57,33 @@ export function useSessionManager(tabActive: boolean) {
   const runBySession = useRef(new Map<string, string>())
   const startControllers = useRef(new Map<string, AbortController>())
   const inFlightDetail = useRef(new Map<string, Promise<RunRecord | null | undefined>>())
+  const activeIdRef = useRef<string | null>(null)
   const activeSessionIdRef = useRef<string | null>(null)
   const conversationsRef = useRef<Conversation[]>(conversations)
+  const tabActiveRef = useRef(tabActive)
+  const routeSessionIdRef = useRef(routeSessionId)
+  const onNavigateRef = useRef(onNavigate)
+  const navTokenRef = useRef(0)
+  const prevRouteSessionIdRef = useRef<string | undefined>(routeSessionId)
+  const wasTabActiveRef = useRef(tabActive)
   const booted = useRef(false)
+
+  const active = conversations.find((c) => c.id === activeId) ?? null
+  const activeSessionId = active && !active.isDraft ? active.id : null
+
+  useEffect(() => {
+    conversationsRef.current = conversations
+    activeIdRef.current = activeId
+    activeSessionIdRef.current = activeSessionId
+    tabActiveRef.current = tabActive
+    routeSessionIdRef.current = routeSessionId
+    onNavigateRef.current = onNavigate
+  }, [conversations, activeId, activeSessionId, tabActive, routeSessionId, onNavigate])
+
+  const syncUrl = useCallback((path: string, replace = false) => {
+    if (!tabActiveRef.current) return
+    onNavigateRef.current?.(path, replace ? { replace: true } : undefined)
+  }, [])
 
   const update = useCallback((id: string, fn: (c: Conversation) => Conversation) => {
     setConversations((prev) => prev.map((c) => (c.id === id ? fn(c) : c)))
@@ -226,32 +259,88 @@ export function useSessionManager(tabActive: boolean) {
   )
 
   const loadInitial = useCallback(async () => {
+    const token = ++navTokenRef.current
     try {
       const list = await fetchAgents()
       setAgents(list)
       setLoadError(null)
       const summaries = await refreshList()
-      // 初始落点只定一次;后续切回 Chat Tab 时同步刷新当前会话详情,防止切走期间错过的后台唤醒滞留旧态
+      if (navTokenRef.current !== token) return
+      const desiredId = routeSessionIdRef.current
+
+      // 初始落点只定一次;后续切回 Chat Tab 时按当前 URL 会话(或已选非草稿会话)回 DB 同步最新状态
       if (booted.current) {
-        if (activeSessionIdRef.current) void openSession(activeSessionIdRef.current)
+        const targetId = desiredId ?? activeSessionIdRef.current
+        if (!targetId) return
+        const found = summaries.find((s) => s.id === targetId)
+        if (found) {
+          setAgentFilter((cur) => (cur !== 'all' && found.agent_id !== cur ? 'all' : cur))
+          if (activeIdRef.current !== targetId) {
+            activeIdRef.current = targetId
+            setActiveId(targetId)
+          }
+          if (!desiredId) syncUrl(chatSessionPath(targetId), true)
+          void openSession(targetId)
+          return
+        }
+        setNavigationError('目标会话不存在或已被删除。')
+        if (summaries.length > 0) {
+          activeIdRef.current = summaries[0].id
+          setActiveId(summaries[0].id)
+          syncUrl(chatSessionPath(summaries[0].id), true)
+          void openSession(summaries[0].id)
+        } else {
+          const def = list.find((a) => a.is_default) ?? list[0]
+          if (def) {
+            const draft = createConversation(def.id)
+            setConversations((prev) => [draft, ...prev])
+            activeIdRef.current = draft.id
+            setActiveId(draft.id)
+          } else {
+            activeIdRef.current = null
+            setActiveId(null)
+          }
+          syncUrl(CHAT_PATH, true)
+        }
         return
       }
+
       booted.current = true
+      if (desiredId) {
+        const found = summaries.find((s) => s.id === desiredId)
+        if (found) {
+          activeIdRef.current = desiredId
+          setActiveId(desiredId)
+          const res = await openSession(desiredId)
+          if (navTokenRef.current !== token) return
+          if (res === undefined) {
+            setNavigationError('目标会话不存在或已被删除。')
+            void refreshList()
+          }
+          return
+        }
+        setNavigationError('目标会话不存在或已被删除。')
+      }
+
       if (summaries.length > 0) {
+        activeIdRef.current = summaries[0].id
         setActiveId(summaries[0].id)
+        syncUrl(chatSessionPath(summaries[0].id), true)
         void openSession(summaries[0].id)
       } else {
         const def = list.find((a) => a.is_default) ?? list[0]
         if (def) {
           const draft = createConversation(def.id)
           setConversations((prev) => [draft, ...prev])
+          activeIdRef.current = draft.id
           setActiveId(draft.id)
         }
+        if (desiredId) syncUrl(CHAT_PATH, true)
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '加载失败')
     }
-  }, [openSession, refreshList])
+  }, [openSession, refreshList, syncUrl])
 
   useEffect(() => {
     if (tabActive) {
@@ -267,56 +356,155 @@ export function useSessionManager(tabActive: boolean) {
   )
 
   const selectSession = (id: string) => {
+    ++navTokenRef.current
     setNavigationError(null)
+    activeIdRef.current = id
     setActiveId(id)
     const conv = conversations.find((c) => c.id === id)
+    if (conv?.isDraft) {
+      syncUrl(CHAT_PATH)
+      return
+    }
+    syncUrl(chatSessionPath(id))
     // 切回已加载过的非草稿会话也必须回 DB 对齐:离开期间其会话级 SSE 已断开,后台任务与唤醒 run 可能已推进
     if (conv && !conv.isDraft) void openSession(id)
   }
 
-  /** 双向跳转目标会话(A2A 卡片跳子会话 / 来源标签跳回主会话):本地列表尚未收录时先刷新列表,
-   * 若被当前 Agent 筛选隐藏则切回「全部 Agent」,目标已删除或不可达时给出明确提示。 */
-  const openLinkedSession = useCallback(
-    async (sessionId: string) => {
+  /** 按 sessionId 打开目标会话:本地尚未收录时先刷新列表,若被 Agent 筛选隐藏则切回「全部 Agent」,
+   * 目标已删除或不可达时给出明确提示。供 A2A 双向跳转与浏览器前进/后退(popstate)共用。 */
+  const openSessionById = useCallback(
+    async (
+      sessionId: string,
+      opts: { pushUrl: boolean; fallbackOnMissing?: boolean },
+    ) => {
+      const token = ++navTokenRef.current
       setNavigationError(null)
-      let target = conversations.find((c) => c.id === sessionId)
+
+      const fallbackToValid = (summaries?: SessionSummary[]) => {
+        if (!opts.fallbackOnMissing) return
+        const currentValid =
+          activeIdRef.current && activeIdRef.current !== sessionId
+            ? conversationsRef.current.find((c) => c.id === activeIdRef.current)
+            : null
+        if (currentValid) {
+          syncUrl(currentValid.isDraft ? CHAT_PATH : chatSessionPath(currentValid.id), true)
+          return
+        }
+        const nextId =
+          summaries?.find((s) => s.id !== sessionId)?.id ??
+          conversationsRef.current.find((c) => !c.isDraft && c.id !== sessionId)?.id
+        if (nextId) {
+          activeIdRef.current = nextId
+          setActiveId(nextId)
+          syncUrl(chatSessionPath(nextId), true)
+          void openSession(nextId)
+        } else {
+          const existingDraft = conversationsRef.current.find((c) => c.isDraft)
+          if (existingDraft) {
+            activeIdRef.current = existingDraft.id
+            setActiveId(existingDraft.id)
+          } else {
+            activeIdRef.current = null
+            setActiveId(null)
+          }
+          syncUrl(CHAT_PATH, true)
+        }
+      }
+
+      const target = conversationsRef.current.find((c) => c.id === sessionId)
       if (!target) {
         try {
           const summaries = await refreshList()
+          if (navTokenRef.current !== token) return
           const found = summaries.find((s) => s.id === sessionId)
           if (!found) {
             setNavigationError('目标会话不存在或已被删除，无法跳转。')
+            fallbackToValid(summaries)
             return
           }
-          if (agentFilter !== 'all' && found.agent_id !== agentFilter) {
-            setAgentFilter('all')
-          }
+          setAgentFilter((cur) => (cur !== 'all' && found.agent_id !== cur ? 'all' : cur))
+          activeIdRef.current = sessionId
           setActiveId(sessionId)
+          if (opts.pushUrl) syncUrl(chatSessionPath(sessionId))
           const res = await openSession(sessionId)
+          if (navTokenRef.current !== token) return
           if (res === undefined) {
             setNavigationError('目标会话不存在或已被删除，无法跳转。')
-            void refreshList()
+            const latestSummaries = await refreshList().catch(() => undefined)
+            if (navTokenRef.current !== token) return
+            fallbackToValid(latestSummaries)
           }
           return
         } catch {
+          if (navTokenRef.current !== token) return
           setNavigationError('加载目标会话失败，请检查网络后重试。')
           return
         }
       }
-      if (agentFilter !== 'all' && target.agentId !== agentFilter) {
-        setAgentFilter('all')
-      }
+
+      setAgentFilter((cur) => (cur !== 'all' && target.agentId !== cur ? 'all' : cur))
+      activeIdRef.current = sessionId
       setActiveId(sessionId)
+      if (opts.pushUrl) syncUrl(target.isDraft ? CHAT_PATH : chatSessionPath(sessionId))
       if (!target.isDraft) {
         const res = await openSession(sessionId)
+        if (navTokenRef.current !== token) return
         if (res === undefined) {
           setNavigationError('目标会话不存在或已被删除，无法跳转。')
-          void refreshList()
+          const latestSummaries = await refreshList().catch(() => undefined)
+          if (navTokenRef.current !== token) return
+          fallbackToValid(latestSummaries)
         }
       }
     },
-    [agentFilter, conversations, openSession, refreshList],
+    [openSession, refreshList, syncUrl],
   )
+
+  /** 双向跳转目标会话(A2A 卡片跳子会话 / 来源标签跳回主会话),同时把目标会话 id 推入 URL。 */
+  const openLinkedSession = useCallback(
+    (sessionId: string) => openSessionById(sessionId, { pushUrl: true }),
+    [openSessionById],
+  )
+
+  // 浏览器前进/后退(popstate)或 Chat Tab 内 URL 在 /chat ↔ /chat/:id 间切换时同步选中会话
+  useEffect(() => {
+    const prevRouteSessionId = prevRouteSessionIdRef.current
+    const wasTabActive = wasTabActiveRef.current
+    prevRouteSessionIdRef.current = routeSessionId
+    wasTabActiveRef.current = tabActive
+
+    // Tab 刚切回时由 loadInitial 统一按最新 routeSessionId 同步,这里不重复拉取
+    if (!tabActive || !wasTabActive || !booted.current) return
+
+    if (routeSessionId) {
+      if (routeSessionId === activeIdRef.current) return
+      void openSessionById(routeSessionId, { pushUrl: false, fallbackOnMissing: true })
+      return
+    }
+
+    if (prevRouteSessionId === undefined) return
+    const curActive = activeIdRef.current
+      ? conversationsRef.current.find((c) => c.id === activeIdRef.current)
+      : null
+    if (curActive?.isDraft) return
+    const draft = conversationsRef.current.find((c) => c.isDraft)
+    if (draft) {
+      ++navTokenRef.current
+      setNavigationError(null)
+      activeIdRef.current = draft.id
+      setActiveId(draft.id)
+      return
+    }
+    const first = conversationsRef.current.find((c) => !c.isDraft)
+    if (first) {
+      ++navTokenRef.current
+      setNavigationError(null)
+      activeIdRef.current = first.id
+      setActiveId(first.id)
+      syncUrl(chatSessionPath(first.id), true)
+      void openSession(first.id)
+    }
+  }, [tabActive, routeSessionId, openSession, openSessionById, syncUrl])
 
   const newConversation = (opts?: { mode?: SessionMode; workspaceDir?: string | null }) => {
     if (!agents) return
@@ -326,9 +514,13 @@ export function useSessionManager(tabActive: boolean) {
       if (owner) agentId = owner.id
     }
     if (!agentId) return
+    ++navTokenRef.current
+    setNavigationError(null)
     const draft = createConversation(agentId, opts)
     setConversations((prev) => [draft, ...prev])
+    activeIdRef.current = draft.id
     setActiveId(draft.id)
+    syncUrl(CHAT_PATH)
   }
 
   const updateDraftEnvironment = (mode: SessionMode, workspaceDir: string | null) => {
@@ -394,7 +586,14 @@ export function useSessionManager(tabActive: boolean) {
                     : c,
                 ),
               )
-              setActiveId((cur) => (cur === localId ? sessionId : cur))
+              if (activeIdRef.current === localId) {
+                activeIdRef.current = sessionId
+                setActiveId(sessionId)
+                // 草稿首发拿到真实 sessionId 后原地写入 URL(replace),刷新/分享可直达且不留空 /chat 历史
+                syncUrl(chatSessionPath(sessionId), true)
+              } else {
+                setActiveId((cur) => (cur === localId ? sessionId : cur))
+              }
             },
           },
         )
@@ -533,29 +732,27 @@ export function useSessionManager(tabActive: boolean) {
         .catch(() => setLoadError('对话列表刷新失败，请检查网络后重试'))
     }
     if (activeId !== id) return
+    ++navTokenRef.current
     if (rest.length > 0) {
       const next = rest[Math.min(idx, rest.length - 1)]
+      activeIdRef.current = next.id
       setActiveId(next.id)
-      if (!next.isDraft && !next.loaded) void openSession(next.id)
+      syncUrl(next.isDraft ? CHAT_PATH : chatSessionPath(next.id), true)
+      if (!next.isDraft) void openSession(next.id)
     } else {
       const agentId = agents ? resolveAgentForNew(agentFilter, agents) : null
       if (agentId) {
         const draft = createConversation(agentId)
         setConversations([draft])
+        activeIdRef.current = draft.id
         setActiveId(draft.id)
       } else {
+        activeIdRef.current = null
         setActiveId(null)
       }
+      syncUrl(CHAT_PATH, true)
     }
   }
-
-  const active = conversations.find((c) => c.id === activeId) ?? null
-  const activeSessionId = active && !active.isDraft ? active.id : null
-
-  useEffect(() => {
-    conversationsRef.current = conversations
-    activeSessionIdRef.current = activeSessionId
-  }, [conversations, activeSessionId])
 
   // 为当前打开的非草稿会话维持轻量会话级 SSE,实时接收后台任务变更与免刷新自动唤醒
   useEffect(() => {

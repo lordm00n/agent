@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { createConversation } from '@/lib/chat-state'
+import { useRoute } from '@/lib/routes'
 import type { BackgroundTask, ToolStatus } from '@/lib/types'
 import { A2ATaskCard } from './A2ATaskCard'
 import { BackgroundTasksBar } from './BackgroundTasksBar'
@@ -253,8 +254,10 @@ it('renders pending-wakeup completed tasks in BackgroundTasksBar without cancel 
   }
 })
 
-// 场景 5:ChatPage 双向跳转 —— 主会话点击 A2A 卡片跳入子会话并显示来源标签,再点击来源标签跳回主会话
-it('supports bidirectional jump between parent and A2A child sessions in ChatPage', async () => {
+// 场景 5:ChatPage 双向跳转与 URL 同步 —— 主会话点击 A2A 卡片跳入子会话并更新 URL 为 /chat/s-child,
+// 点击来源标签跳回主会话并更新 URL 为 /chat/s-parent,浏览器 popstate 回退/直达刷新子会话链接均正常恢复
+it('supports bidirectional jump between parent and A2A child sessions with URL sync and deep link', async () => {
+  window.history.replaceState(null, '', '/chat')
   const parentSummary = {
     id: 's-parent',
     agent_id: 'a-main',
@@ -378,7 +381,13 @@ it('supports bidirectional jump between parent and A2A child sessions in ChatPag
     })
   })
 
-  const m = mount(<ChatPage tabActive onNavigate={() => {}} />)
+  function RoutedChat() {
+    const { route, navigate } = useRoute()
+    const sessionId = route.page === 'chat' ? route.sessionId : undefined
+    return <ChatPage tabActive sessionId={sessionId} onNavigate={navigate} />
+  }
+
+  const m = mount(<RoutedChat />)
   try {
     await m.render()
     await act(async () => {
@@ -386,7 +395,8 @@ it('supports bidirectional jump between parent and A2A child sessions in ChatPag
       await Promise.resolve()
     })
 
-    // 主会话渲染 A2A 卡片和「已启用 A2A Agent Orchestrator」底栏提示
+    // 首次从 /chat 进入默认落到最新会话,URL 同步为 /chat/s-parent
+    expect(window.location.pathname).toBe('/chat/s-parent')
     expect(m.el.textContent).toContain('代码审查专家')
     expect(m.el.textContent).toContain('已启用 A2A Agent Orchestrator（1 个可编排 Agent）')
     const jumpToChild = Array.from(m.el.querySelectorAll('button')).find((b) =>
@@ -398,13 +408,14 @@ it('supports bidirectional jump between parent and A2A child sessions in ChatPag
       await Promise.resolve()
     })
 
-    // 跳入子会话:顶栏出现可点击 SessionOriginTag,正文显示子 Agent 结论,且不得出现错误 banner
+    // 跳入子会话:URL 变为 /chat/s-child,顶栏出现可点击 SessionOriginTag,正文显示子 Agent 结论
+    expect(window.location.pathname).toBe('/chat/s-child')
     expect(m.el.querySelector('[role="alert"]')).toBeNull()
     expect(m.el.textContent).toContain('来自 通用助手 · 并行代码审查与接口文档')
     expect(m.el.textContent).toContain('审计完成，锁顺序安全。')
     expect(m.el.textContent).toContain('由 A2A 编排创建的子会话')
 
-    // 点击来源标签跳回主会话,同样不得出现错误 banner
+    // 点击来源标签跳回主会话:URL 变为 /chat/s-parent,无错误 banner
     const backBtn = Array.from(m.el.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('来自 通用助手 · 并行代码审查与接口文档'),
     )!
@@ -413,10 +424,38 @@ it('supports bidirectional jump between parent and A2A child sessions in ChatPag
       await Promise.resolve()
       await Promise.resolve()
     })
+    expect(window.location.pathname).toBe('/chat/s-parent')
     expect(m.el.querySelector('[role="alert"]')).toBeNull()
     expect(m.el.textContent).toContain('已派发代码审查专家。')
+
+    // 模拟浏览器后退(popstate 回到 /chat/s-child):自动切回 A2A 子会话
+    await act(async () => {
+      window.history.replaceState(null, '', '/chat/s-child')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(m.el.querySelector('[role="alert"]')).toBeNull()
+    expect(m.el.textContent).toContain('审计完成，锁顺序安全。')
   } finally {
     await m.unmount()
+  }
+
+  // 模拟在 /chat/s-child 直接刷新/新标签打开:首屏直接定位到子会话(而非列表第一条 s-parent)
+  window.history.replaceState(null, '', '/chat/s-child')
+  const refreshed = mount(<RoutedChat />)
+  try {
+    await refreshed.render()
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(window.location.pathname).toBe('/chat/s-child')
+    expect(refreshed.el.querySelector('[role="alert"]')).toBeNull()
+    expect(refreshed.el.textContent).toContain('审计完成，锁顺序安全。')
+    expect(refreshed.el.textContent).toContain('来自 通用助手 · 并行代码审查与接口文档')
+  } finally {
+    await refreshed.unmount()
   }
 })
 

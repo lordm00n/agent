@@ -14,7 +14,7 @@ import { ChatPage } from '@/features/chat/ChatPage'
 import { SkillsPage } from '@/features/skills/SkillsPage'
 import { LoginPage } from '@/features/login/LoginPage'
 import { fetchMe, getToken, logout, setUnauthorizedHandler } from '@/lib/auth'
-import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, SKILLS_PATH, useRoute } from '@/lib/routes'
+import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, SKILLS_PATH, chatSessionPath, useRoute } from '@/lib/routes'
 import type { User } from '@/lib/types'
 
 type AuthState =
@@ -24,8 +24,10 @@ type AuthState =
 
 function App() {
   const { route, navigate } = useRoute()
-  // 登录后要回跳的应用路径(未登录直达 /agents 时记下,别丢)
+  // 登录后要回跳的应用路径(未登录直达 /agents 或 /chat/:id 时记下,别丢)
   const returnTo = useRef<string | null>(null)
+  // 记住最近一次对话页路径(含会话 id),切去 Agents/Skills 再点回「对话」Tab 时回到原会话
+  const lastChatPath = useRef(CHAT_PATH)
 
   // 有 token 先进 checking 验真,无 token 直接登录页(避免先闪登录页再跳壳)
   const [auth, setAuth] = useState<AuthState>(
@@ -34,7 +36,10 @@ function App() {
 
   useEffect(() => {
     // 任何请求 401(token 过期/被登出)→ 统一回登录页
-    setUnauthorizedHandler(() => setAuth({ phase: 'login' }))
+    setUnauthorizedHandler(() => {
+      lastChatPath.current = CHAT_PATH
+      setAuth({ phase: 'login' })
+    })
     if (!getToken()) return
     fetchMe()
       .then((user) => setAuth({ phase: 'app', user }))
@@ -42,18 +47,29 @@ function App() {
     return () => setUnauthorizedHandler(undefined)
   }, [])
 
-  // URL 与鉴权态对齐:未登录只许 /login;已登录把 / 与未知路径归一到 /chat
+  const chatSessionId = route.page === 'chat' ? route.sessionId : undefined
+
+  useEffect(() => {
+    if (auth.phase === 'app' && route.page === 'chat') {
+      lastChatPath.current = chatSessionId ? chatSessionPath(chatSessionId) : CHAT_PATH
+    }
+  }, [auth.phase, route.page, chatSessionId])
+
+  // URL 与鉴权态对齐:未登录只许 /login;已登录把 / 与未知路径归一到 /chat(保留 /chat/:sessionId)
   useEffect(() => {
     if (auth.phase === 'login' && route.page !== 'login') {
       returnTo.current = window.location.pathname
       navigate(LOGIN_PATH, { replace: true })
-    } else if (auth.phase === 'app' && route.page === 'chat' && window.location.pathname !== CHAT_PATH) {
-      navigate(CHAT_PATH, { replace: true })
+    } else if (auth.phase === 'app' && route.page === 'chat') {
+      const canonical = chatSessionId ? chatSessionPath(chatSessionId) : CHAT_PATH
+      if (window.location.pathname !== canonical) {
+        navigate(canonical, { replace: true })
+      }
     } else if (auth.phase === 'app' && route.page === 'login') {
       navigate(returnTo.current ?? CHAT_PATH, { replace: true })
       returnTo.current = null
     }
-  }, [auth.phase, route.page, navigate])
+  }, [auth.phase, route.page, chatSessionId, navigate])
 
   if (auth.phase === 'checking') return <div className="h-dvh bg-card" />
   if (auth.phase === 'login') {
@@ -79,17 +95,24 @@ function App() {
         <GlobalSidebar
           activeTab={activeTab}
           onTabChange={(tab: SidebarTab) =>
-            navigate(tab === 'agents' ? AGENTS_PATH : tab === 'skills' ? SKILLS_PATH : CHAT_PATH)
+            navigate(
+              tab === 'agents'
+                ? AGENTS_PATH
+                : tab === 'skills'
+                  ? SKILLS_PATH
+                  : lastChatPath.current,
+            )
           }
           user={auth.user}
           onLogout={() => {
             void logout()
+            lastChatPath.current = CHAT_PATH
             setAuth({ phase: 'login' })
             navigate(LOGIN_PATH, { replace: true })
           }}
         />
         <div className={isChat ? 'flex min-w-0 flex-1' : 'hidden'}>
-          <ChatPage tabActive={isChat} onNavigate={navigate} />
+          <ChatPage tabActive={isChat} sessionId={chatSessionId} onNavigate={navigate} />
         </div>
         <div className={isAgents ? 'flex min-w-0 flex-1' : 'hidden'}>
           <AgentsPage route={route} tabActive={isAgents} onNavigate={navigate} />
