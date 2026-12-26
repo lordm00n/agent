@@ -27,9 +27,9 @@ def test_registry_schemas_match_openai_format(tmp_path):
     assert fn["name"] == "read"
     assert "description" in fn
     assert fn["parameters"]["type"] == "object"
-    # 验收标准:全部内置工具注册(4 个文件/系统工具 + skill + codemode,不含已移除的 get_current_time)
+    # 验收标准:全部默认内置工具注册(4 个文件/系统工具 + skill + web_fetch + codemode;web_search 仅在配置 TAVILY_API_KEY 时注册)
     assert {s["function"]["name"] for s in schemas} == {
-        "read", "bash", "edit", "write", "skill", "codemode"
+        "read", "bash", "edit", "write", "skill", "web_fetch", "codemode"
     }
 
 
@@ -107,7 +107,7 @@ def test_execution_mode_defaults_to_sequential():
 # 有副作用的(write/edit/bash)必须串行;未知/已移除工具名查不到返回 None
 def test_builtin_execution_modes(tmp_path):
     reg = default_registry(str(tmp_path))
-    for name in ("read", "skill", "codemode"):
+    for name in ("read", "skill", "web_fetch", "codemode"):
         assert reg.execution_mode(name) == "parallel", name
     for name in ("write", "edit", "bash"):
         assert reg.execution_mode(name) == "sequential", name

@@ -81,6 +81,7 @@ class Settings:
     server_port: int = 8000
     a2a_base_url: str = ""
     a2a_max_depth: int = 3
+    tavily_api_key: str = ""
 
     @property
     def resolved_a2a_base_url(self) -> str:
@@ -200,4 +201,5 @@ def load_settings() -> Settings:
         server_port=_bounded_int("SERVER_PORT", Settings.server_port, maximum=65535),
         a2a_base_url=os.environ.get("A2A_BASE_URL", "").strip(),
         a2a_max_depth=_bounded_int("A2A_MAX_DEPTH", Settings.a2a_max_depth),
+        tavily_api_key=os.environ.get("TAVILY_API_KEY", "").strip(),
     )

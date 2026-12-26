@@ -162,3 +162,14 @@ def test_load_settings_a2a_config(monkeypatch):
     with pytest.raises(ValueError, match="A2A_MAX_DEPTH"):
         load_settings()
 
+
+# Tavily Web Search Key:默认留空(不注册 web_search),设置后去除首尾空白原样读取
+def test_load_settings_tavily_api_key(monkeypatch):
+    _required_env(monkeypatch)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    assert load_settings().tavily_api_key == ""
+
+    monkeypatch.setenv("TAVILY_API_KEY", "  tvly-dev-secret  ")
+    assert load_settings().tavily_api_key == "tvly-dev-secret"
+
+

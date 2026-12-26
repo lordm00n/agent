@@ -19,6 +19,8 @@ from .write import make_write_tool
 from ..a2a.tool import make_a2a_call_agent_tool
 from ..skills.tool import make_skill_tool
 from .sub_agent import make_sub_agent_tool
+from .web_fetch import make_web_fetch_tool
+from .web_search import make_web_search_tool
 
 
 def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
@@ -36,6 +38,11 @@ def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, co
     reg.register(make_edit_tool(workspace, file_guard=file_guard))
     reg.register(make_write_tool(workspace, file_guard=file_guard))
     reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
+    reg.register(make_web_fetch_tool())
+    # 仅配置了 TAVILY_API_KEY 时注入 web_search(Key 仅留后端,沙箱不可见)
+    tavily_key = getattr(ctx.settings, "tavily_api_key", "") if ctx.settings is not None else ""
+    if tavily_key:
+        reg.register(make_web_search_tool(tavily_key))
     # 仅 Sandbox 模式且非子实例且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
     if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets:
         reg.register(make_a2a_call_agent_tool(ctx))
