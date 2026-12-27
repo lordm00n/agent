@@ -13,6 +13,18 @@ export interface AuthResponse {
 
 export type SessionMode = 'sandbox' | 'local'
 
+export interface ModelOption {
+  id: string
+  provider: string
+  context_window: number | null
+  is_default: boolean
+}
+
+export interface ModelsResponse {
+  default_model: string
+  models: ModelOption[]
+}
+
 export interface LocalDirectoryEntry {
   name: string
   path: string
@@ -190,6 +202,7 @@ export interface SessionSummary {
   title: string
   mode?: SessionMode
   workspace_dir?: string | null
+  model?: string | null
   trigger?: SessionTrigger
   parent_session_id?: string | null
   parent_agent_id?: string | null
@@ -235,6 +248,7 @@ export interface SessionDetail {
   title: string
   mode?: SessionMode
   workspace_dir?: string | null
+  model?: string | null
   trigger?: SessionTrigger
   parent_session_id?: string | null
   parent_agent_id?: string | null
@@ -283,6 +297,7 @@ export interface Conversation {
   title: string | null
   mode: SessionMode
   workspaceDir: string | null
+  model?: string | null
   trigger?: SessionTrigger
   parentSessionId?: string | null
   parentAgentId?: string | null

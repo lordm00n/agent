@@ -1,18 +1,19 @@
 /*
-输入区:多行自适应 Textarea,Enter 发送、Shift+Enter 换行;空文本或 Local 未选目录时禁用发送
-并展示明确原因。下方运行环境栏:草稿态可切换 Sandbox / Local 与选择本地目录(弹窗列 Agent 的
-local_dirs,为空时提供跳转编辑 Agent 入口);落库后切换为只读标识。
+输入区:多行自适应 Textarea,Enter 发送、Shift+Enter 换行;底部左区为模型选择器 + 快捷键提示,
+右区为发送/停止主 CTA。下方运行环境栏:草稿态可切换 Sandbox / Local 与选择本地目录(弹窗列
+Agent 的 local_dirs,为空时提供跳转编辑 Agent 入口);落库后切换为只读标识。
 */
 
 import { useRef, useState } from 'react'
-import { ArrowUp, Box, Check, Folder, LoaderCircle, Square } from 'lucide-react'
+import { ArrowUp, Box, Check, Folder, Keyboard, LoaderCircle, Square } from 'lucide-react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 
 import { BackgroundTasksBar } from './BackgroundTasksBar'
+import { ModelSelector } from './ModelSelector'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { dirBasename } from '@/lib/chat-state'
-import type { BackgroundTask, SessionMode } from '@/lib/types'
+import type { BackgroundTask, ModelOption, SessionMode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function Composer({
@@ -28,6 +29,13 @@ export function Composer({
   runningTasks,
   orchestrationTargetCount = 0,
   isA2AChild = false,
+  models = null,
+  defaultModel = null,
+  selectedModel = null,
+  modelsError = null,
+  retiredModelNotice = null,
+  onModelChange,
+  onRetryModels,
   onCancelTask,
   onOpenSession,
   onOpenSubagent,
@@ -49,6 +57,13 @@ export function Composer({
   runningTasks: BackgroundTask[]
   orchestrationTargetCount?: number
   isA2AChild?: boolean
+  models?: ModelOption[] | null
+  defaultModel?: string | null
+  selectedModel?: string | null
+  modelsError?: string | null
+  retiredModelNotice?: string | null
+  onModelChange?: (modelId: string) => void
+  onRetryModels?: () => void
   onCancelTask: (taskId: string) => Promise<void>
   onOpenSession?: (sessionId: string) => void
   onOpenSubagent?: (taskId: string) => void
@@ -87,13 +102,13 @@ export function Composer({
         onOpenSession={onOpenSession}
         onOpenSubagent={onOpenSubagent}
       />
-      <div className="flex items-end gap-2 rounded-2xl border bg-card px-3 py-2">
+      <div className="flex flex-col gap-2.5 rounded-[16px] border border-neutral-300 bg-card px-3.5 py-3">
         <Textarea
           ref={textareaRef}
           value={text}
           rows={1}
           placeholder={isA2AChild ? `可直接在此向「${agentName}」继续追问…` : `给${agentName}发送消息…`}
-          className="max-h-40 flex-1 resize-none border-0 bg-transparent p-1.5 shadow-none focus-visible:ring-0"
+          className="max-h-40 min-h-[24px] w-full resize-none rounded-none border-0 bg-transparent px-0.5 py-0.5 shadow-none focus-visible:ring-0"
           onChange={(e) => {
             setText(e.target.value)
             resize()
@@ -105,34 +120,55 @@ export function Composer({
             }
           }}
         />
-        {streaming ? (
-          <Button
-            type="button"
-            size="icon"
-            aria-label={stopping ? '正在停止' : '停止生成'}
-            disabled={stopping}
-            className="rounded-full"
-            onClick={onStop}
-          >
-            {stopping ? (
-              <LoaderCircle className="size-3.5 animate-spin" />
-            ) : (
-              <Square className="size-3.5 fill-current" />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            {onModelChange && (
+              <ModelSelector
+                models={models}
+                defaultModel={defaultModel}
+                selectedModel={selectedModel}
+                disabled={streaming}
+                error={modelsError}
+                retiredNotice={retiredModelNotice}
+                onSelect={onModelChange}
+                onRetry={onRetryModels ?? (() => {})}
+              />
             )}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="icon"
-            aria-label="发送"
-            title={!canSend ? sendDisabledReason : undefined}
-            className="rounded-full"
-            disabled={!text.trim() || !canSend}
-            onClick={send}
-          >
-            <ArrowUp className="size-4" />
-          </Button>
-        )}
+            <span aria-hidden="true" className="hidden h-3.5 w-px bg-border sm:inline-block" />
+            <span className="hidden items-center gap-1.5 text-xs text-muted-foreground/70 sm:inline-flex">
+              <Keyboard className="size-3.5 text-neutral-400" />
+              Enter 发送 · Shift+Enter 换行
+            </span>
+          </div>
+          {streaming ? (
+            <Button
+              type="button"
+              aria-label={stopping ? '正在停止' : '停止生成'}
+              disabled={stopping}
+              className="h-8 gap-1.5 rounded-full px-3.5 text-[13px] font-medium"
+              onClick={onStop}
+            >
+              {stopping ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Square className="size-3 fill-current" />
+              )}
+              停止
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              aria-label="发送"
+              title={!canSend ? sendDisabledReason : undefined}
+              className="h-8 gap-1.5 rounded-full px-3.5 text-[13px] font-medium"
+              disabled={!text.trim() || !canSend}
+              onClick={send}
+            >
+              <ArrowUp className="size-3.5" />
+              发送
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Composer 下方运行环境栏 */}
@@ -230,7 +266,9 @@ export function Composer({
           )}
         </div>
 
-        <span className="text-xs text-muted-foreground/60">Enter 发送 · Shift + Enter 换行</span>
+        <span className="text-xs text-muted-foreground/60">
+          {isDraft ? '发送首条消息后锁定运行模式' : '会话已落库 · 运行模式不可变更'}
+        </span>
       </div>
 
       {/* Local 目录选择弹窗(列出当前 Agent 已配置的 local_dirs) */}
@@ -267,7 +305,7 @@ export function Composer({
                   </Button>
                 </div>
               ) : (
-                <div className="max-h-64 overflow-y-auto rounded-xl border divide-y">
+                <div className="max-h-64 divide-y overflow-y-auto rounded-xl border">
                   {agentLocalDirs.map((dir) => {
                     const selected = dir === workspaceDir
                     return (

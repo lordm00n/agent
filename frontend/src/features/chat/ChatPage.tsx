@@ -410,6 +410,13 @@ export function ChatPage({
           runningTasks={barTasks}
           orchestrationTargetCount={activeAgent?.orchestration_targets?.length ?? 0}
           isA2AChild={active?.trigger === 'a2a'}
+          models={m.models}
+          defaultModel={m.defaultModel}
+          selectedModel={m.selectedModel}
+          modelsError={m.modelsError}
+          retiredModelNotice={m.retiredModelNotice}
+          onModelChange={m.onModelChange}
+          onRetryModels={() => void m.onRetryModels()}
           onCancelTask={m.onCancelTask}
           onOpenSession={(sid) => void m.onOpenLinkedSession(sid)}
           onOpenSubagent={handleOpenSubagent}

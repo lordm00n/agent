@@ -10,6 +10,7 @@ import type {
   Agent,
   BackgroundTask,
   LocalDirectoriesResponse,
+  ModelsResponse,
   RunStatusResult,
   SessionDetail,
   SessionMode,
@@ -29,6 +30,17 @@ export async function fetchAgents(): Promise<Agent[]> {
   const res = await authedFetch('/api/v1/agents')
   if (!res.ok) throw new Error(`加载 Agent 列表失败(${res.status})`)
   return res.json()
+}
+
+/** GET /api/v1/models:后端 config.toml 暴露的可选模型清单(不含 api_key / base_url)。 */
+export async function fetchModels(): Promise<ModelsResponse> {
+  const res = await authedFetch('/api/v1/models')
+  if (!res.ok) throw new Error(await errorMessage(res))
+  const data = await res.json()
+  if (!data || !Array.isArray(data.models) || typeof data.default_model !== 'string') {
+    throw new Error('模型列表响应格式异常')
+  }
+  return data as ModelsResponse
 }
 
 /** GET /api/v1/agents/{id}:详情含 AGENTS.md 正文(列表不回填正文,编辑页单查)。 */
@@ -105,6 +117,7 @@ export async function startRun(
   opts?: {
     mode?: SessionMode
     workspaceDir?: string | null
+    model?: string
     onStart?: (sessionId: string, runId: string) => void
     signal?: AbortSignal
   },
@@ -114,10 +127,12 @@ export async function startRun(
     session_id?: string
     mode?: SessionMode
     workspace_dir?: string
+    model?: string
   } = { content }
   if (sessionId !== null) body.session_id = sessionId
   if (opts?.mode) body.mode = opts.mode
   if (opts?.workspaceDir) body.workspace_dir = opts.workspaceDir
+  if (opts?.model) body.model = opts.model
   const res = await authedFetch(`/api/v1/agents/${agentId}/runs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

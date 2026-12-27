@@ -13,6 +13,7 @@ import {
   cancelRun,
   deleteSession,
   fetchAgents,
+  fetchModels,
   fetchSessionDetail,
   fetchSessions,
   startRun,
@@ -30,7 +31,15 @@ import {
   resolveAgentForNew,
 } from '@/lib/chat-state'
 import { CHAT_PATH, chatSessionPath, type NavigateFn } from '@/lib/routes'
-import type { Agent, Conversation, RunRecord, SessionMode, SessionSummary, SseEvent } from '@/lib/types'
+import type {
+  Agent,
+  Conversation,
+  ModelOption,
+  RunRecord,
+  SessionMode,
+  SessionSummary,
+  SseEvent,
+} from '@/lib/types'
 
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
 const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
@@ -45,6 +54,9 @@ export function useSessionManager(
   const routeSessionId = opts?.sessionId
   const onNavigate = opts?.onNavigate
   const [agents, setAgents] = useState<Agent[] | null>(null)
+  const [models, setModels] = useState<ModelOption[] | null>(null)
+  const [defaultModel, setDefaultModel] = useState<string | null>(null)
+  const [modelsError, setModelsError] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -80,6 +92,17 @@ export function useSessionManager(
     onNavigateRef.current = onNavigate
   }, [conversations, activeId, activeSessionId, tabActive, routeSessionId, onNavigate])
 
+  const loadModels = useCallback(async () => {
+    try {
+      const res = await fetchModels()
+      setModels(res.models)
+      setDefaultModel(res.default_model)
+      setModelsError(null)
+    } catch (err) {
+      setModelsError(err instanceof Error ? err.message : '无法加载可用模型列表')
+    }
+  }, [])
+
   const syncUrl = useCallback((path: string, replace = false) => {
     if (!tabActiveRef.current) return
     onNavigateRef.current?.(path, replace ? { replace: true } : undefined)
@@ -104,6 +127,7 @@ export function useSessionManager(
             title: s.title,
             mode: s.mode ?? 'sandbox',
             workspaceDir: s.workspace_dir ?? null,
+            model: s.model ?? null,
             trigger: s.trigger ?? 'user',
             parentSessionId: s.parent_session_id ?? null,
             parentAgentId: s.parent_agent_id ?? null,
@@ -131,6 +155,7 @@ export function useSessionManager(
           title: s.title,
           mode: s.mode ?? old.mode,
           workspaceDir: s.workspace_dir !== undefined ? s.workspace_dir : old.workspaceDir,
+          model: old.model ?? s.model ?? null,
           trigger: s.trigger ?? old.trigger,
           parentSessionId: s.parent_session_id !== undefined ? s.parent_session_id : old.parentSessionId,
           parentAgentId: s.parent_agent_id !== undefined ? s.parent_agent_id : old.parentAgentId,
@@ -179,6 +204,7 @@ export function useSessionManager(
           title: detail.title,
           mode: detail.mode ?? c.mode,
           workspaceDir: detail.workspace_dir !== undefined ? detail.workspace_dir : c.workspaceDir,
+          model: c.model ?? detail.model ?? null,
           trigger: detail.trigger ?? c.trigger,
           parentSessionId: detail.parent_session_id !== undefined ? detail.parent_session_id : c.parentSessionId,
           parentAgentId: detail.parent_agent_id !== undefined ? detail.parent_agent_id : c.parentAgentId,
@@ -260,6 +286,7 @@ export function useSessionManager(
 
   const loadInitial = useCallback(async () => {
     const token = ++navTokenRef.current
+    void loadModels()
     try {
       const list = await fetchAgents()
       setAgents(list)
@@ -340,7 +367,7 @@ export function useSessionManager(
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '加载失败')
     }
-  }, [openSession, refreshList, syncUrl])
+  }, [loadModels, openSession, refreshList, syncUrl])
 
   useEffect(() => {
     if (tabActive) {
@@ -535,10 +562,41 @@ export function useSessionManager(
     })
   }
 
+  const selectModel = (modelId: string) => {
+    if (!activeId) return
+    update(activeId, (c) => {
+      if (c.phase === 'streaming') return c
+      return { ...c, model: modelId }
+    })
+  }
+
+  // 解析当前会话实际生效的模型与「历史模型已下线」轻提示(遵循模型选择交互状态规范)
+  const resolveConversationModel = (conv: Conversation | null) => {
+    const stored = conv?.model ?? null
+    if (models !== null && models.length > 0) {
+      const available = new Set(models.map((item) => item.id))
+      if (stored && available.has(stored)) {
+        return { selectedModel: stored, retiredModelNotice: null as string | null }
+      }
+      const fallback = defaultModel && available.has(defaultModel) ? defaultModel : models[0].id
+      if (stored && !available.has(stored)) {
+        return {
+          selectedModel: fallback,
+          retiredModelNotice: `原模型 ${stored} 已下线，已切换为默认模型`,
+        }
+      }
+      return { selectedModel: fallback, retiredModelNotice: null as string | null }
+    }
+    return { selectedModel: stored ?? defaultModel, retiredModelNotice: null as string | null }
+  }
+
+  const { selectedModel, retiredModelNotice } = resolveConversationModel(active)
+
   const send = (text: string) => {
     const conv = conversations.find((c) => c.id === activeId)
     if (!conv || conv.phase === 'streaming') return
     if (!canSendInConversation(conv).ok) return
+    const resolved = resolveConversationModel(conv).selectedModel
     const localId = conv.id
     let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
     let sawTerminal = false
@@ -547,6 +605,7 @@ export function useSessionManager(
     update(localId, (c) => ({
       ...c,
       title: c.title ?? deriveTitle(text),
+      model: resolved ?? c.model,
       updatedAt: Date.now(),
       phase: 'streaming',
       runStatus: 'running',
@@ -574,6 +633,7 @@ export function useSessionManager(
           {
             mode: conv.isDraft ? conv.mode : undefined,
             workspaceDir: conv.isDraft && conv.mode === 'local' ? conv.workspaceDir : undefined,
+            model: resolved ?? undefined,
             signal: startController.signal,
             onStart: (sessionId, runId) => {
               boundId = sessionId
@@ -822,6 +882,13 @@ export function useSessionManager(
     agents,
     agentsError: loadError,
     onRetry: loadInitial,
+    models,
+    defaultModel,
+    selectedModel,
+    modelsError,
+    retiredModelNotice,
+    onModelChange: selectModel,
+    onRetryModels: loadModels,
     agentFilter,
     onFilterChange: setAgentFilter,
     conversations: visible,

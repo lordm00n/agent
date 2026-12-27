@@ -61,6 +61,20 @@ export function createConversation(
   }
 }
 
+/** 格式化模型上下文窗口 token 数为简洁人类可读文案(如 1M 上下文 / 128K 上下文)。 */
+export function formatContextWindow(tokens: number | null | undefined): string | null {
+  if (!tokens || tokens <= 0) return null
+  if (tokens >= 1_000_000) {
+    const m = tokens % 1_000_000 === 0 ? String(tokens / 1_000_000) : (tokens / 1_000_000).toFixed(1)
+    return `${m}M 上下文`
+  }
+  if (tokens >= 1_000) {
+    const k = tokens % 1_000 === 0 ? String(tokens / 1_000) : String(Math.round(tokens / 1_000))
+    return `${k}K 上下文`
+  }
+  return `${tokens} 上下文`
+}
+
 /** 提取绝对路径的末尾目录名,根目录返回 /。 */
 export function dirBasename(path: string): string {
   const trimmed = path.replace(/\/+$/, '')
