@@ -3,7 +3,7 @@
 对象存储是真源,DB 的 agents_md_hash 是指针,沙箱 /workspace/AGENTS.md 是可改
 工作副本;同步按内容哈希在 run 边界结算,不拦截工具调用。key 哈希寻址:
 agents/{agent_id}/{sha256}/AGENTS.md,先传对象后切指针。旧 hash 可能仍有在途读者,
-也可能被再次引用,仅允许停写、排空后按 DB 引用延迟回收(见 docs/skill-agent-storage.md)。
+也可能被再次引用,仅允许停写、排空后按 DB 引用延迟回收。
 """
 
 import hashlib
