@@ -13,8 +13,8 @@ from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture
-async def client(session_factory, tmp_path, monkeypatch):
-    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
+async def client(session_factory, tmp_path, patch_config):
+    patch_config({"server": {"enable_local_mode": True}})
     storage = LocalObjectStorage(tmp_path / "obj")
     app = create_app(session_factory=session_factory, storage=storage)
     await auth_bypass(app, session_factory)

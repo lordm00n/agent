@@ -63,7 +63,7 @@ def create_app(
     settings = settings or load_settings()
     owned_engine = None
     if session_factory is None:
-        owned_engine = make_engine(settings.database_url)
+        owned_engine = make_engine(settings.database_url, pool_options=settings.mysql_pool_options)
         session_factory = make_session_factory(owned_engine)
     owns_redis = redis_client is None
     shared_redis = redis_client if redis_client is not None else redis_from_url(settings.redis_url, socket_connect_timeout=2)

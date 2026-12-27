@@ -1,124 +1,196 @@
-"""settings 模块:环境变量 / .env 配置加载。"""
+"""settings 模块:config.toml + ${ENV} 插值与校验。"""
 
 import os
+from pathlib import Path
 
 import pytest
 
-from server.settings import CompactionProfile, Settings, load_settings
+from server.settings import CompactionProfile, ModelConfig, ProviderConfig, Settings, load_settings
 
 
-def _required_env(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
-    monkeypatch.setenv("JWT_SECRET", "jwt-test")
-    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-
-
-# 测试必须与本地 backend/.env 隔离:load_dotenv 会把 .env 的值注入
-# os.environ,把 monkeypatch 删掉的变量重新填回来,导致断言失效。
-# 这里统一禁用 dotenv 加载,测试只看 monkeypatch 设置的环境变量。
-@pytest.fixture(autouse=True)
-def _no_dotenv(monkeypatch):
-    monkeypatch.setattr("server.settings.load_dotenv", lambda *a, **kw: False)
-
-
-# 正常路径:全部环境变量都提供时,原样读取
-# (base_url 为空表示走 OpenAI 官方默认地址)
-def test_load_settings_reads_env_vars(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://opencode.ai/zen/v1")
-    monkeypatch.setenv("OPENAI_MODEL", "gpt-5-nano")
-    monkeypatch.setenv("WORKSPACE_ROOT", "/tmp/ws")
+# 正常路径:完整 config.toml 配合环境变量插值,正确组装多 provider/模型与默认模型字段
+def test_load_settings_full_toml(monkeypatch, tmp_path):
     monkeypatch.setenv("DATABASE_URL", "mysql+asyncmy://u:p@localhost/agent")
-    monkeypatch.setenv("JWT_SECRET", "jwt-test")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-    s = load_settings()
-    assert s == Settings(
-        api_key="sk-test",
-        base_url="https://opencode.ai/zen/v1",
-        model="gpt-5-nano",
-        workspace_root="/tmp/ws",
-        database_url="mysql+asyncmy://u:p@localhost/agent",
-        jwt_secret="jwt-test",
-        redis_url="redis://localhost:6379/0",
-        token_ttl_secs=7200,
-        sandbox_local_simulation=True,
+    monkeypatch.setenv("JWT_SECRET", "jwt-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+[server]
+host = "0.0.0.0"
+port = 9000
+workspace_root = "/tmp/ws"
+
+[database]
+url = "${DATABASE_URL}"
+
+[redis]
+url = "${REDIS_URL}"
+
+[auth]
+jwt_secret = "${JWT_SECRET}"
+
+[llm]
+default_model = "fast"
+
+[llm.compaction_defaults]
+reserve_tokens = 100
+keep_recent_tokens = 200
+
+[llm.providers.openai]
+base_url = "https://opencode.ai/zen/v1"
+api_key = "${OPENAI_API_KEY}"
+
+[llm.providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key = "${OPENROUTER_API_KEY}"
+
+[llm.models.fast]
+provider = "openai"
+upstream_model = "gpt-5-nano"
+context_window = 1000
+reserve_tokens = 30
+
+[llm.models."nvidia/nemotron:free"]
+provider = "openrouter"
+context_window = 1000000
+
+[sandbox]
+local_simulation = true
+""",
+        encoding="utf-8",
+    )
+    s = load_settings(cfg)
+    assert s.api_key == "sk-openai"
+    assert s.base_url == "https://opencode.ai/zen/v1"
+    assert s.model == "gpt-5-nano"
+    assert s.default_model == "fast"
+    assert s.compaction_profile == CompactionProfile(1000, 30, 200)
+    assert s.workspace_root == "/tmp/ws"
+    assert s.server_host == "0.0.0.0"
+    assert s.server_port == 9000
+    assert s.providers == {
+        "openai": ProviderConfig("openai", "sk-openai", "https://opencode.ai/zen/v1"),
+        "openrouter": ProviderConfig("openrouter", "sk-or", "https://openrouter.ai/api/v1"),
+    }
+    assert s.models["nvidia/nemotron:free"] == ModelConfig(
+        id="nvidia/nemotron:free",
+        provider="openrouter",
+        upstream_model="nvidia/nemotron:free",
+        compaction_profile=CompactionProfile(1000000, 100, 200),
     )
 
 
-# 可选项缺省:base_url=None(走官方地址)、model 用默认、workspace 用 cwd
-# DATABASE_URL 是必填项,缺了必须启动即报错
-# (缺 OPENAI_API_KEY 的报错在下一个测试覆盖)
-def test_load_settings_defaults(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
-    monkeypatch.setenv("JWT_SECRET", "jwt-test")
-    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_MODEL", raising=False)
-    monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
-    monkeypatch.delenv("TOKEN_TTL_SECS", raising=False)
+# 缺省值:未写 server/s3/a2a/tools 及 base_url/context_window 时使用合理默认值,压缩关闭
+def test_load_settings_defaults():
     s = load_settings()
     assert s.base_url is None
     assert s.model == "gpt-4o-mini"
+    assert s.compaction_profile is None
     assert s.workspace_root == os.getcwd()
     assert s.token_ttl_secs == 7200
+    assert s.server_host == "127.0.0.1"
+    assert s.server_port == 8000
+    assert s.db_pool_pre_ping is True
+    assert s.db_pool_size == 5
 
 
-# 模型档案:模型级 reserve 覆盖默认值,keep 未覆盖时用 defaults
-def test_load_settings_compaction_profile_merges_defaults(monkeypatch, tmp_path):
-    _required_env(monkeypatch)
-    profile = tmp_path / "profiles.toml"
-    profile.write_text(
-        '[defaults]\nreserve_tokens = 100\nkeep_recent_tokens = 200\n'
-        '[models."test-model"]\ncontext_window = 1000\nreserve_tokens = 30\n',
+# 环境变量插值:支持局部拼接、${VAR:-default} 缺省回退、$${ 字面量转义,且值含引号不会破坏 TOML
+def test_env_interpolation_features(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOST_VAR", "example.com")
+    monkeypatch.setenv("TRICKY_SECRET", 'a"b\\c\nd')
+    monkeypatch.delenv("OPT_VAR", raising=False)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+[database]
+url = "${DATABASE_URL}"
+
+[redis]
+url = "${REDIS_URL}"
+
+[auth]
+jwt_secret = "${TRICKY_SECRET}"
+
+[llm]
+default_model = "m"
+[llm.providers.p]
+base_url = "https://${HOST_VAR}/v1"
+api_key = "$${LITERAL}"
+[llm.models.m]
+provider = "p"
+
+[sandbox]
+local_simulation = true
+
+[tools.tavily]
+api_key = "${OPT_VAR:-fallback-key}"
+""",
         encoding="utf-8",
     )
-    monkeypatch.setenv("OPENAI_MODEL", "test-model")
-    monkeypatch.setenv("MODEL_PROFILES_PATH", str(profile))
-    assert load_settings().compaction_profile == CompactionProfile(1000, 30, 200)
+    s = load_settings(cfg)
+    assert s.jwt_secret == 'a"b\\c\nd'
+    assert s.base_url == "https://example.com/v1"
+    assert s.api_key == "${LITERAL}"
+    assert s.tavily_api_key == "fallback-key"
 
 
-# 未知模型不在档案中:不猜窗口,profile 为 None(压缩关闭),其余配置照常加载
-def test_load_settings_unknown_model_has_no_profile(monkeypatch, tmp_path):
-    _required_env(monkeypatch)
-    profile = tmp_path / "profiles.toml"
-    profile.write_text('[models."other"]\ncontext_window = 1000\n', encoding="utf-8")
-    monkeypatch.setenv("OPENAI_MODEL", "test-model")
-    monkeypatch.setenv("MODEL_PROFILES_PATH", str(profile))
-    assert load_settings().compaction_profile is None
+# 必填环境变量未设置或为空:启动立即报错并指明配置路径与变量名(Fail-Fast)
+@pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "DATABASE_URL", "JWT_SECRET", "REDIS_URL"])
+def test_missing_required_env_var_raises(monkeypatch, missing):
+    monkeypatch.delenv(missing, raising=False)
+    with pytest.raises(ValueError, match=missing):
+        load_settings()
+
+    monkeypatch.setenv(missing, "")
+    with pytest.raises(ValueError, match=missing):
+        load_settings()
 
 
-# 档案文件缺失或 TOML 非法:profile 为 None,服务不因压缩配置启动失败
-def test_load_settings_bad_profile_file_has_no_profile(monkeypatch, tmp_path):
-    _required_env(monkeypatch)
-    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
-    monkeypatch.setenv("MODEL_PROFILES_PATH", str(tmp_path / "missing.toml"))
-    assert load_settings().compaction_profile is None
+# 配置文件不存在或 TOML 语法非法:直接抛 ValueError 阻止启动
+def test_missing_or_invalid_toml_raises(tmp_path):
+    with pytest.raises(ValueError, match="Config file not found"):
+        load_settings(tmp_path / "missing.toml")
+
     bad = tmp_path / "bad.toml"
     bad.write_text("not = [valid", encoding="utf-8")
-    monkeypatch.setenv("MODEL_PROFILES_PATH", str(bad))
-    assert load_settings().compaction_profile is None
+    with pytest.raises(ValueError, match="Invalid TOML"):
+        load_settings(bad)
 
 
-# 缺必填项必须立刻报错,而不是等到第一次用到时才神秘失败
-@pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "DATABASE_URL", "JWT_SECRET", "REDIS_URL"])
-def test_load_settings_missing_required_raises(monkeypatch, missing):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
-    monkeypatch.setenv("JWT_SECRET", "jwt-test")
-    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-    monkeypatch.delenv(missing, raising=False)
-    try:
+# 拼错配置键(未知 key):启动直接报错,防止 typo 悄悄失效
+def test_unknown_config_key_raises(patch_config):
+    patch_config({"server": {"prot": 8080}})
+    with pytest.raises(ValueError, match="prot"):
         load_settings()
-        raise AssertionError("expected ValueError")
-    except ValueError as e:
-        assert missing in str(e)
 
 
-# S3 对象存储配置:默认留空不硬编码真实 bucket/域名,设置环境变量后原样读取
-def test_load_settings_s3_config(monkeypatch):
-    _required_env(monkeypatch)
+# 模型引用不存在的 provider 或 default_model 未在 models 中声明:启动即报错
+def test_invalid_llm_references_raise(patch_config):
+    patch_config({"llm": {"default_model": "nonexistent"}})
+    with pytest.raises(ValueError, match="default_model"):
+        load_settings()
+
+    patch_config({"llm": {"default_model": "gpt-4o-mini", "models": {"gpt-4o-mini": {"provider": "ghost"}}}})
+    with pytest.raises(ValueError, match="ghost"):
+        load_settings()
+
+
+# 压缩档案校验:reserve_tokens >= context_window 或未写 context_window 却写 reserve_tokens 均报错
+def test_invalid_compaction_profile_raises(patch_config):
+    patch_config({"llm": {"models": {"gpt-4o-mini": {"provider": "openai", "context_window": 100, "reserve_tokens": 100}}}})
+    with pytest.raises(ValueError, match="reserve_tokens"):
+        load_settings()
+
+    patch_config({"llm": {"models": {"gpt-4o-mini": {"provider": "openai", "context_window": None, "reserve_tokens": 100}}}})
+    with pytest.raises(ValueError, match="context_window"):
+        load_settings()
+
+
+# S3 对象存储配置:默认留空不硬编码真实 bucket/域名,配置后原样读取并支持 ${VAR:-} 可选密钥
+def test_load_settings_s3_config(monkeypatch, patch_config):
     s_default = load_settings()
     assert s_default.s3_endpoint_url == ""
     assert s_default.s3_region == ""
@@ -127,12 +199,18 @@ def test_load_settings_s3_config(monkeypatch):
     assert s_default.s3_bucket == ""
     assert s_default.s3_prefix == "agent/"
 
-    monkeypatch.setenv("S3_ENDPOINT_URL", "https://s3.cn-south-1.qiniucs.com")
-    monkeypatch.setenv("S3_REGION", "cn-south-1")
     monkeypatch.setenv("S3_ACCESS_KEY", "ak-test")
     monkeypatch.setenv("S3_SECRET_KEY", "sk-test")
-    monkeypatch.setenv("S3_BUCKET", "test-bucket")
-    monkeypatch.setenv("S3_PREFIX", "custom/")
+    patch_config({
+        "s3": {
+            "endpoint_url": "https://s3.cn-south-1.qiniucs.com",
+            "region": "cn-south-1",
+            "access_key": "${S3_ACCESS_KEY:-}",
+            "secret_key": "${S3_SECRET_KEY:-}",
+            "bucket": "test-bucket",
+            "prefix": "custom/",
+        },
+    })
     s = load_settings()
     assert s.s3_endpoint_url == "https://s3.cn-south-1.qiniucs.com"
     assert s.s3_region == "cn-south-1"
@@ -142,34 +220,37 @@ def test_load_settings_s3_config(monkeypatch):
     assert s.s3_prefix == "custom/"
 
 
-# A2A 编排配置:默认 a2a_base_url 为空(解析为 server_host:server_port),a2a_max_depth 默认 3 且拒绝非正数
-def test_load_settings_a2a_config(monkeypatch):
-    _required_env(monkeypatch)
-    monkeypatch.delenv("A2A_BASE_URL", raising=False)
-    monkeypatch.delenv("A2A_MAX_DEPTH", raising=False)
+# A2A 编排配置:默认 base_url 解析为 server_host:server_port,max_depth 默认 3 且拒绝非正数
+def test_load_settings_a2a_config(patch_config):
     s = load_settings()
     assert s.a2a_base_url == ""
     assert s.resolved_a2a_base_url == "http://127.0.0.1:8000"
     assert s.a2a_max_depth == 3
 
-    monkeypatch.setenv("A2A_BASE_URL", "http://agent-svc:9000/")
-    monkeypatch.setenv("A2A_MAX_DEPTH", "5")
+    patch_config({"a2a": {"base_url": "http://agent-svc:9000/", "max_depth": 5}})
     s2 = load_settings()
     assert s2.resolved_a2a_base_url == "http://agent-svc:9000"
     assert s2.a2a_max_depth == 5
 
-    monkeypatch.setenv("A2A_MAX_DEPTH", "0")
-    with pytest.raises(ValueError, match="A2A_MAX_DEPTH"):
+    patch_config({"a2a": {"max_depth": 0}})
+    with pytest.raises(ValueError, match="a2a.max_depth"):
         load_settings()
 
 
 # Tavily Web Search Key:默认留空(不注册 web_search),设置后去除首尾空白原样读取
-def test_load_settings_tavily_api_key(monkeypatch):
-    _required_env(monkeypatch)
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+def test_load_settings_tavily_api_key(monkeypatch, patch_config):
+    patch_config({"tools": {"tavily": {"api_key": "${TAVILY_API_KEY:-}"}}})
     assert load_settings().tavily_api_key == ""
 
     monkeypatch.setenv("TAVILY_API_KEY", "  tvly-dev-secret  ")
     assert load_settings().tavily_api_key == "tvly-dev-secret"
 
 
+# 仓库自带的 config.example.toml 模板本身必须能配合 4 个必填环境变量直接通过加载校验
+def test_config_example_toml_is_valid():
+    example = Path(__file__).resolve().parents[2] / "config.example.toml"
+    s = load_settings(example)
+    assert s.model == "gpt-4o-mini"
+    assert s.compaction_profile == CompactionProfile(128000, 16384, 20000)
+    assert s.open_sandbox_domain == "localhost:8080"
+    assert s.tavily_api_key == ""

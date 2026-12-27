@@ -23,7 +23,7 @@ def main() -> None:
     # init 用独立的 engine,跑完就释放 —— 不跨 event loop 持有连接
     # 注意:多实例下启动期不做全表 running 清扫,失联实例的僵尸记录由心跳 + Reaper 异步回收
     async def init() -> None:
-        engine = make_engine(settings.database_url)
+        engine = make_engine(settings.database_url, pool_options=settings.mysql_pool_options)
         try:
             await init_db(engine)
             factory = make_session_factory(engine)

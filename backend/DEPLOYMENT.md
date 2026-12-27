@@ -1,13 +1,14 @@
 # 后端部署
 
-以下命令在 `backend/` 下执行。安装锁定依赖 `uv sync --frozen`，通过环境变量或 `.env`
-提供 `OPENAI_API_KEY`、`DATABASE_URL`、`JWT_SECRET` 和 `REDIS_URL`。各副本共用 MySQL、
-Redis 和 JWT 密钥；凭据不要放进镜像。其他配置见 `.env.example`。
+以下命令在 `backend/` 下执行。安装锁定依赖 `uv sync --frozen`，准备配置文件 `config.toml`
+（以 `config.example.toml` 为模板，容器部署可用 `AGENT_CONFIG_PATH` 指向挂载的 ConfigMap），
+并通过环境变量（本地可用 `.env`）注入 `OPENAI_API_KEY`、`DATABASE_URL`、`JWT_SECRET` 和
+`REDIS_URL` 等凭据。各副本共用 MySQL、Redis 和 JWT 密钥；凭据不要放进镜像或 ConfigMap。
 
 ## 初始化和监听
 
-本地 `uv run server` 会先初始化再监听 `127.0.0.1:8000`。可用 `SERVER_HOST`、
-`SERVER_PORT`（1–65535）覆盖；容器需要对 Pod 网络监听时显式设为 `0.0.0.0`，
+本地 `uv run server` 会先初始化再监听 `127.0.0.1:8000`。可在 `config.toml` 的 `[server]`
+中设置 `host`、`port`（1–65535）；容器需要对 Pod 网络监听时显式设为 `0.0.0.0`，
 只允许受信任的入口访问，尤其不要将本地工作区模式直接暴露到公网。
 
 生产先创建数据库。升级存量库时，发布前由 DBA 按所用版本的迁移说明补齐列和索引
@@ -27,15 +28,15 @@ uv run uvicorn server.api.app:create_app --factory --host 0.0.0.0 --port 8000 \
   --workers 1 --lifespan on --timeout-graceful-shutdown 10
 ```
 
-直接运行 Uvicorn 时由它的 `--host` / `--port` 控制监听，`SERVER_*` 不替代这些参数。
+直接运行 Uvicorn 时由它的 `--host` / `--port` 控制监听，`config.toml` 中的 `[server]` 不替代这些参数。
 每 Pod 一个 worker。若仅部署本项，活跃 run 的续订、取消和后台事件仍依赖进程内状态；
 跨实例路由功能上线前维持单实例，不能仅靠探针实现跨副本订阅。
 
 ## 连接预算
 
-MySQL 每进程一池，默认 `DB_POOL_PRE_PING=true`（可用 `true/false/1/0`），
-`DB_POOL_RECYCLE=1800`（正整数秒，建议小于服务端空闲断开时间），`DB_POOL_SIZE=5`
-（正整数），`DB_MAX_OVERFLOW=10`（非负，0 禁用额外连接）。非法值启动报错。SQLite 使用原生池。
+MySQL 每进程一池，在 `config.toml` 的 `[database]` 中配置：默认 `pool_pre_ping = true`（布尔值），
+`pool_recycle = 1800`（正整数秒，建议小于服务端空闲断开时间），`pool_size = 5`
+（正整数），`max_overflow = 10`（非负，0 禁用额外连接）。非法值启动报错。SQLite 使用原生池。
 滚动更新期间按 **峰值 Pod 数 × worker 数 × (size + overflow)** 估算 MySQL 连接上限，
 另为初始化、运维和其他应用留余量。
 

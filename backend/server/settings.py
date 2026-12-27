@@ -1,41 +1,45 @@
-"""Configuration from environment variables / .env."""
+"""Configuration from config.toml with ${ENV} interpolation (backed by os.environ / .env)."""
 
-import logging
 import os
+import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from dotenv import load_dotenv
 
-logger = logging.getLogger(__name__)
-
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TOKEN_TTL_SECS = 7200
+DEFAULT_COMPACTION_RESERVE_TOKENS = 16384
+DEFAULT_COMPACTION_KEEP_RECENT_TOKENS = 20000
+DEFAULT_MYSQL_POOL_OPTIONS: dict[str, int | bool] = {
+    "pool_pre_ping": True,
+    "pool_recycle": 1800,
+    "pool_size": 5,
+    "max_overflow": 10,
+}
 
+_ENV_REF_RE = re.compile(r"\$\$\{|\$\{([^}]*)\}")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-def _bounded_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
-    try:
-        value = int(os.environ.get(name) or default)
-    except ValueError:
-        raise ValueError(f"{name} must be an integer") from None
-    if value < minimum or (maximum is not None and value > maximum):
-        bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
-        raise ValueError(f"{name} must be {bounds}")
-    return value
-
-
-def mysql_pool_options() -> dict[str, int | bool]:
-    """只在创建 MySQL engine 时读取;不允许 0 大小或负 overflow 变成无限连接。"""
-    ping = (os.environ.get("DB_POOL_PRE_PING") or "true").strip().lower()
-    if ping not in {"true", "false", "1", "0"}:
-        raise ValueError("DB_POOL_PRE_PING must be true, false, 1 or 0")
-    return {
-        "pool_pre_ping": ping in {"true", "1"},
-        "pool_recycle": _bounded_int("DB_POOL_RECYCLE", 1800),
-        "pool_size": _bounded_int("DB_POOL_SIZE", 5),
-        "max_overflow": _bounded_int("DB_MAX_OVERFLOW", 10, minimum=0),
-    }
+_TOP_SECTIONS = frozenset({"server", "database", "redis", "auth", "llm", "sandbox", "s3", "a2a", "tools"})
+_SERVER_KEYS = frozenset({"host", "port", "enable_local_mode", "workspace_root"})
+_DATABASE_KEYS = frozenset({"url", "pool_pre_ping", "pool_recycle", "pool_size", "max_overflow"})
+_REDIS_KEYS = frozenset({"url"})
+_AUTH_KEYS = frozenset({"jwt_secret", "token_ttl_secs"})
+_LLM_KEYS = frozenset({"default_model", "compaction_defaults", "providers", "models"})
+_COMPACTION_DEFAULT_KEYS = frozenset({"reserve_tokens", "keep_recent_tokens"})
+_PROVIDER_KEYS = frozenset({"base_url", "api_key"})
+_MODEL_KEYS = frozenset({"provider", "upstream_model", "context_window", "reserve_tokens", "keep_recent_tokens"})
+_SANDBOX_KEYS = frozenset({
+    "local_simulation", "domain", "api_key", "image", "host_root",
+    "workspace_root", "idle_timeout_seconds", "handle_cache_size", "handle_idle_seconds",
+})
+_S3_KEYS = frozenset({"endpoint_url", "region", "bucket", "prefix", "access_key", "secret_key"})
+_A2A_KEYS = frozenset({"base_url", "max_depth"})
+_TOOLS_KEYS = frozenset({"tavily"})
+_TAVILY_KEYS = frozenset({"api_key"})
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,25 @@ class CompactionProfile:
     context_window: int
     reserve_tokens: int
     keep_recent_tokens: int
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """单个 OpenAI 兼容模型提供商的连接配置。"""
+
+    id: str
+    api_key: str
+    base_url: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """单个模型的声明及其压缩档案。"""
+
+    id: str
+    provider: str
+    upstream_model: str
+    compaction_profile: CompactionProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +81,15 @@ class Settings:
     redis_url: str
     token_ttl_secs: int
     compaction_profile: CompactionProfile | None = None
+    # 多模型配置表(当前运行时先从 default_model 解析 api_key/base_url/model/compaction_profile)
+    default_model: str = ""
+    providers: dict[str, ProviderConfig] = field(default_factory=dict)
+    models: dict[str, ModelConfig] = field(default_factory=dict)
+    # MySQL 连接池(每进程一池)
+    db_pool_pre_ping: bool = True
+    db_pool_recycle: int = 1800
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     # OpenSandbox:session 沙箱连接与固定镜像(见 opensandbox-skills spec §7)
     # 沙箱模拟和直接访问本机项目的 Local 模式分别显式开启。
     sandbox_local_simulation: bool = False
@@ -87,119 +119,280 @@ class Settings:
     def resolved_a2a_base_url(self) -> str:
         return (self.a2a_base_url.strip() or f"http://{self.server_host}:{self.server_port}").rstrip("/")
 
+    @property
+    def mysql_pool_options(self) -> dict[str, int | bool]:
+        return {
+            "pool_pre_ping": self.db_pool_pre_ping,
+            "pool_recycle": self.db_pool_recycle,
+            "pool_size": self.db_pool_size,
+            "max_overflow": self.db_max_overflow,
+        }
+
     def __post_init__(self):
+        if not (1 <= self.server_port <= 65535):
+            raise ValueError("server.port must be 1..65535")
+        if self.token_ttl_secs <= 0:
+            raise ValueError("auth.token_ttl_secs must be >= 1")
+        if self.db_pool_recycle <= 0:
+            raise ValueError("database.pool_recycle must be >= 1")
+        if self.db_pool_size <= 0:
+            raise ValueError("database.pool_size must be >= 1")
+        if self.db_max_overflow < 0:
+            raise ValueError("database.max_overflow must be >= 0")
         if self.a2a_max_depth <= 0:
-            raise ValueError("A2A_MAX_DEPTH must be positive")
+            raise ValueError("a2a.max_depth must be >= 1")
+        if self.sandbox_idle_timeout_seconds <= 0:
+            raise ValueError("sandbox.idle_timeout_seconds must be >= 1")
         if self.sandbox_handle_cache_size <= 0:
-            raise ValueError("SANDBOX_HANDLE_CACHE_SIZE must be positive")
+            raise ValueError("sandbox.handle_cache_size must be >= 1")
         if self.sandbox_handle_idle_seconds <= 0:
-            raise ValueError("SANDBOX_HANDLE_IDLE_SECONDS must be positive")
+            raise ValueError("sandbox.handle_idle_seconds must be >= 1")
         if self.sandbox_local_simulation:
             return
         if not self.open_sandbox_domain.strip():
-            raise ValueError("请配置 OPEN_SANDBOX_DOMAIN；仅在可信开发环境中可设 SANDBOX_LOCAL_SIMULATION=true")
+            raise ValueError("请配置 sandbox.domain；仅在可信开发环境中可设 sandbox.local_simulation = true")
         # 路径属于 OpenSandbox 主机和容器,不能在 Agent 上 resolve、探测或建目录。
         for name, value in (
-            ("SANDBOX_HOST_ROOT", self.sandbox_host_root),
-            ("SANDBOX_WORKSPACE_ROOT", self.sandbox_workspace_root),
+            ("sandbox.host_root", self.sandbox_host_root),
+            ("sandbox.workspace_root", self.sandbox_workspace_root),
         ):
             path = PurePosixPath(value)
             if path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts or any(c in value for c in "\\:\x00"):
                 raise ValueError(f"{name} 必须是非根的 POSIX 绝对路径，不能包含 ..、反斜杠、冒号或空字符")
 
 
-def _env_bool(name: str) -> bool:
-    match os.environ.get(name, "false").strip().lower():
-        case "true" | "1" | "yes" | "on":
-            return True
-        case "false" | "0" | "no" | "off":
-            return False
-        case _:
-            raise ValueError(f"{name} must be true or false")
+def _expand_str(text: str, key_path: str) -> str:
+    """在 TOML 解析后的字符串值中展开 ${VAR} / ${VAR:-default},并支持 $${ 转义。"""
+    def replace(match: re.Match[str]) -> str:
+        if match.group(0) == "$${":
+            return "${"
+        expr = match.group(1)
+        if ":-" in expr:
+            name, default = expr.split(":-", 1)
+            has_default = True
+        else:
+            name, default, has_default = expr, "", False
+        if not _ENV_NAME_RE.fullmatch(name):
+            raise ValueError(f"{key_path} has invalid env var reference: {match.group(0)!r}")
+        value = os.environ.get(name)
+        if value:
+            return value
+        if has_default:
+            return default
+        raise ValueError(f"{key_path} references unset or empty env var {name}")
+
+    return _ENV_REF_RE.sub(replace, text)
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, default))
-    except ValueError as e:
-        raise ValueError(f"{name} must be an integer") from e
+def _expand_tree(value: Any, path: str = "") -> Any:
+    if isinstance(value, dict):
+        return {k: _expand_tree(v, f"{path}.{k}" if path else str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_tree(v, f"{path}[{i}]") for i, v in enumerate(value)]
+    if isinstance(value, str):
+        return _expand_str(value, path)
+    return value
 
 
-def _positive_int(value) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+def _check_table(value: Any, section: str, *, allowed: frozenset[str] | None = None) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"[{section}] must be a table")
+    if allowed is not None:
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"Unknown config key(s) in [{section}]: {', '.join(sorted(unknown))}")
+    return value
 
 
-def _load_compaction_profile(model: str) -> CompactionProfile | None:
-    """从 TOML 档案按模型名查压缩档案;缺失/非法/未知模型返回 None(关闭压缩)。"""
-    default_path = Path(__file__).resolve().parent.parent / "model_profiles.toml"
-    path = Path(os.environ.get("MODEL_PROFILES_PATH") or default_path)
-    try:
-        with path.open("rb") as f:
-            data = tomllib.load(f)
-        defaults = data.get("defaults") or {}
-        entry = (data.get("models") or {}).get(model)
-        if not isinstance(entry, dict):
-            raise ValueError(f"model {model!r} not in profiles")
-        profile = CompactionProfile(
-            context_window=_positive_int(entry.get("context_window")),
-            reserve_tokens=_positive_int(entry.get("reserve_tokens", defaults.get("reserve_tokens"))),
-            keep_recent_tokens=_positive_int(entry.get("keep_recent_tokens", defaults.get("keep_recent_tokens"))),
+def _table(
+    parent: dict[str, Any],
+    key: str,
+    section: str,
+    *,
+    required: bool = False,
+    allowed: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    if key not in parent:
+        if required:
+            raise ValueError(f"Missing required section [{section}]")
+        return {}
+    return _check_table(parent[key], section, allowed=allowed)
+
+
+def _req_str(table: dict[str, Any], key: str, path: str) -> str:
+    value = table.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{path} must be a non-empty string")
+    return value.strip()
+
+
+def _opt_str(table: dict[str, Any], key: str, path: str, default: str = "") -> str:
+    if key not in table:
+        return default
+    value = table[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{path} must be a string")
+    return value.strip()
+
+
+def _opt_bool(table: dict[str, Any], key: str, path: str, default: bool = False) -> bool:
+    if key not in table:
+        return default
+    value = table[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{path} must be a boolean")
+    return value
+
+
+def _opt_int(
+    table: dict[str, Any],
+    key: str,
+    path: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int:
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{path} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{path} must be {bounds}")
+    return value
+
+
+def _parse_llm(raw: dict[str, Any]) -> tuple[str, dict[str, ProviderConfig], dict[str, ModelConfig]]:
+    llm = _table(raw, "llm", "llm", required=True, allowed=_LLM_KEYS)
+    default_model = _req_str(llm, "default_model", "llm.default_model")
+
+    compaction = _table(llm, "compaction_defaults", "llm.compaction_defaults", allowed=_COMPACTION_DEFAULT_KEYS)
+    default_reserve = _opt_int(
+        compaction, "reserve_tokens", "llm.compaction_defaults.reserve_tokens", DEFAULT_COMPACTION_RESERVE_TOKENS,
+    )
+    default_keep = _opt_int(
+        compaction, "keep_recent_tokens", "llm.compaction_defaults.keep_recent_tokens", DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
+    )
+
+    providers_raw = _table(llm, "providers", "llm.providers", required=True)
+    if not providers_raw:
+        raise ValueError("[llm.providers] must define at least one provider")
+    providers: dict[str, ProviderConfig] = {}
+    for pid, pdata in providers_raw.items():
+        ptable = _check_table(pdata, f"llm.providers.{pid}", allowed=_PROVIDER_KEYS)
+        providers[pid] = ProviderConfig(
+            id=pid,
+            api_key=_req_str(ptable, "api_key", f"llm.providers.{pid}.api_key"),
+            base_url=_opt_str(ptable, "base_url", f"llm.providers.{pid}.base_url") or None,
         )
-        if None in (profile.context_window, profile.reserve_tokens, profile.keep_recent_tokens):
-            raise ValueError("profile values must be positive integers")
-        if profile.reserve_tokens >= profile.context_window:
-            raise ValueError("reserve_tokens must be smaller than context_window")
-        return profile
-    except Exception as e:
-        logger.warning("compaction disabled: cannot load profile for model %r from %s: %s", model, path, e)
-        return None
+
+    models_raw = _table(llm, "models", "llm.models", required=True)
+    if not models_raw:
+        raise ValueError("[llm.models] must define at least one model")
+    models: dict[str, ModelConfig] = {}
+    for mid, mdata in models_raw.items():
+        mtable = _check_table(mdata, f"llm.models.{mid}", allowed=_MODEL_KEYS)
+        provider_id = _req_str(mtable, "provider", f"llm.models.{mid}.provider")
+        if provider_id not in providers:
+            raise ValueError(f"llm.models.{mid}.provider references unknown provider {provider_id!r}")
+        upstream_model = _opt_str(mtable, "upstream_model", f"llm.models.{mid}.upstream_model") or mid
+        if "context_window" in mtable:
+            context_window = _opt_int(mtable, "context_window", f"llm.models.{mid}.context_window", 0, minimum=1)
+            reserve = _opt_int(mtable, "reserve_tokens", f"llm.models.{mid}.reserve_tokens", default_reserve, minimum=1)
+            keep = _opt_int(mtable, "keep_recent_tokens", f"llm.models.{mid}.keep_recent_tokens", default_keep, minimum=1)
+            if reserve >= context_window:
+                raise ValueError(f"llm.models.{mid}.reserve_tokens must be smaller than context_window")
+            profile: CompactionProfile | None = CompactionProfile(context_window, reserve, keep)
+        else:
+            if "reserve_tokens" in mtable or "keep_recent_tokens" in mtable:
+                raise ValueError(f"llm.models.{mid} sets compaction tokens without context_window")
+            profile = None
+        models[mid] = ModelConfig(
+            id=mid, provider=provider_id, upstream_model=upstream_model, compaction_profile=profile,
+        )
+
+    if default_model not in models:
+        raise ValueError(f"llm.default_model {default_model!r} is not defined in [llm.models]")
+    return default_model, providers, models
 
 
-def load_settings() -> Settings:
-    """Load settings from env vars; backend/.env fills in unset ones."""
-    load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OPENAI_API_KEY is not set (put it in backend/.env)")
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        raise ValueError("DATABASE_URL is not set (put it in backend/.env)")
-    jwt_secret = os.environ.get("JWT_SECRET")
-    if not jwt_secret:
-        raise ValueError("JWT_SECRET is not set (put it in backend/.env)")
-    redis_url = os.environ.get("REDIS_URL")
-    if not redis_url:
-        raise ValueError("REDIS_URL is not set (put it in backend/.env)")
-    model = os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL
+def load_settings(config_path: str | Path | None = None) -> Settings:
+    """Load settings from config.toml; backend/.env fills unset env vars for ${VAR} references."""
+    backend_dir = Path(__file__).resolve().parent.parent
+    load_dotenv(backend_dir / ".env")
+    resolved_path = Path(config_path or os.environ.get("AGENT_CONFIG_PATH") or (backend_dir / "config.toml"))
+    if not resolved_path.is_file():
+        raise ValueError(
+            f"Config file not found: {resolved_path} "
+            "(copy backend/config.example.toml to backend/config.toml or set AGENT_CONFIG_PATH)"
+        )
+    try:
+        with resolved_path.open("rb") as f:
+            parsed = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"Invalid TOML in {resolved_path}: {e}") from None
+
+    _check_table(parsed, "root", allowed=_TOP_SECTIONS)
+    data = _expand_tree(parsed)
+
+    server = _table(data, "server", "server", allowed=_SERVER_KEYS)
+    database = _table(data, "database", "database", required=True, allowed=_DATABASE_KEYS)
+    redis = _table(data, "redis", "redis", required=True, allowed=_REDIS_KEYS)
+    auth = _table(data, "auth", "auth", required=True, allowed=_AUTH_KEYS)
+    sandbox = _table(data, "sandbox", "sandbox", allowed=_SANDBOX_KEYS)
+    s3 = _table(data, "s3", "s3", allowed=_S3_KEYS)
+    a2a = _table(data, "a2a", "a2a", allowed=_A2A_KEYS)
+    tools = _table(data, "tools", "tools", allowed=_TOOLS_KEYS)
+    tavily = _table(tools, "tavily", "tools.tavily", allowed=_TAVILY_KEYS)
+
+    default_model_id, providers, models = _parse_llm(data)
+    active_model = models[default_model_id]
+    active_provider = providers[active_model.provider]
+
     return Settings(
-        api_key=api_key,
-        base_url=os.environ.get("OPENAI_BASE_URL") or None,
-        model=model,
-        workspace_root=os.environ.get("WORKSPACE_ROOT") or os.getcwd(),
-        database_url=database_url,
-        jwt_secret=jwt_secret,
-        redis_url=redis_url,
-        token_ttl_secs=int(os.environ.get("TOKEN_TTL_SECS") or DEFAULT_TOKEN_TTL_SECS),
-        compaction_profile=_load_compaction_profile(model),
-        sandbox_local_simulation=_env_bool("SANDBOX_LOCAL_SIMULATION"),
-        local_mode_enabled=_env_bool("ENABLE_LOCAL_MODE"),
-        open_sandbox_domain=os.environ.get("OPEN_SANDBOX_DOMAIN", "").strip(),
-        open_sandbox_api_key=os.environ.get("OPEN_SANDBOX_API_KEY") or "",
-        sandbox_image=os.environ.get("SANDBOX_IMAGE") or "python:3.13-slim",
-        sandbox_host_root=os.environ.get("SANDBOX_HOST_ROOT", Settings.sandbox_host_root),
-        sandbox_workspace_root=os.environ.get("SANDBOX_WORKSPACE_ROOT", Settings.sandbox_workspace_root),
-        sandbox_idle_timeout_seconds=int(os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS") or 1800),
-        sandbox_handle_cache_size=_env_int("SANDBOX_HANDLE_CACHE_SIZE", Settings.sandbox_handle_cache_size),
-        sandbox_handle_idle_seconds=_env_int("SANDBOX_HANDLE_IDLE_SECONDS", Settings.sandbox_handle_idle_seconds),
-        s3_endpoint_url=os.environ.get("S3_ENDPOINT_URL") or "",
-        s3_region=os.environ.get("S3_REGION") or "",
-        s3_access_key=os.environ.get("S3_ACCESS_KEY") or "",
-        s3_secret_key=os.environ.get("S3_SECRET_KEY") or "",
-        s3_bucket=os.environ.get("S3_BUCKET") or "",
-        s3_prefix=os.environ.get("S3_PREFIX") or "agent/",
-        server_host=os.environ.get("SERVER_HOST", "").strip() or Settings.server_host,
-        server_port=_bounded_int("SERVER_PORT", Settings.server_port, maximum=65535),
-        a2a_base_url=os.environ.get("A2A_BASE_URL", "").strip(),
-        a2a_max_depth=_bounded_int("A2A_MAX_DEPTH", Settings.a2a_max_depth),
-        tavily_api_key=os.environ.get("TAVILY_API_KEY", "").strip(),
+        api_key=active_provider.api_key,
+        base_url=active_provider.base_url,
+        model=active_model.upstream_model,
+        workspace_root=_opt_str(server, "workspace_root", "server.workspace_root") or os.getcwd(),
+        database_url=_req_str(database, "url", "database.url"),
+        jwt_secret=_req_str(auth, "jwt_secret", "auth.jwt_secret"),
+        redis_url=_req_str(redis, "url", "redis.url"),
+        token_ttl_secs=_opt_int(auth, "token_ttl_secs", "auth.token_ttl_secs", DEFAULT_TOKEN_TTL_SECS),
+        compaction_profile=active_model.compaction_profile,
+        default_model=default_model_id,
+        providers=providers,
+        models=models,
+        db_pool_pre_ping=_opt_bool(database, "pool_pre_ping", "database.pool_pre_ping", True),
+        db_pool_recycle=_opt_int(database, "pool_recycle", "database.pool_recycle", 1800),
+        db_pool_size=_opt_int(database, "pool_size", "database.pool_size", 5),
+        db_max_overflow=_opt_int(database, "max_overflow", "database.max_overflow", 10, minimum=0),
+        sandbox_local_simulation=_opt_bool(sandbox, "local_simulation", "sandbox.local_simulation", False),
+        local_mode_enabled=_opt_bool(server, "enable_local_mode", "server.enable_local_mode", False),
+        open_sandbox_domain=_opt_str(sandbox, "domain", "sandbox.domain"),
+        open_sandbox_api_key=_opt_str(sandbox, "api_key", "sandbox.api_key"),
+        sandbox_image=_opt_str(sandbox, "image", "sandbox.image") or "python:3.13-slim",
+        sandbox_host_root=_opt_str(sandbox, "host_root", "sandbox.host_root", Settings.sandbox_host_root),
+        sandbox_workspace_root=_opt_str(sandbox, "workspace_root", "sandbox.workspace_root", Settings.sandbox_workspace_root),
+        sandbox_idle_timeout_seconds=_opt_int(
+            sandbox, "idle_timeout_seconds", "sandbox.idle_timeout_seconds", Settings.sandbox_idle_timeout_seconds,
+        ),
+        sandbox_handle_cache_size=_opt_int(
+            sandbox, "handle_cache_size", "sandbox.handle_cache_size", Settings.sandbox_handle_cache_size,
+        ),
+        sandbox_handle_idle_seconds=_opt_int(
+            sandbox, "handle_idle_seconds", "sandbox.handle_idle_seconds", Settings.sandbox_handle_idle_seconds,
+        ),
+        s3_endpoint_url=_opt_str(s3, "endpoint_url", "s3.endpoint_url"),
+        s3_region=_opt_str(s3, "region", "s3.region"),
+        s3_access_key=_opt_str(s3, "access_key", "s3.access_key"),
+        s3_secret_key=_opt_str(s3, "secret_key", "s3.secret_key"),
+        s3_bucket=_opt_str(s3, "bucket", "s3.bucket"),
+        s3_prefix=_opt_str(s3, "prefix", "s3.prefix", "agent/") or "agent/",
+        server_host=_opt_str(server, "host", "server.host") or Settings.server_host,
+        server_port=_opt_int(server, "port", "server.port", Settings.server_port, minimum=1, maximum=65535),
+        a2a_base_url=_opt_str(a2a, "base_url", "a2a.base_url"),
+        a2a_max_depth=_opt_int(a2a, "max_depth", "a2a.max_depth", Settings.a2a_max_depth),
+        tavily_api_key=_opt_str(tavily, "api_key", "tools.tavily.api_key"),
     )

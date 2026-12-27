@@ -1,0 +1,99 @@
+# Agent 后端结构化配置模板。
+# 使用方式：复制为 backend/config.toml（或通过环境变量 AGENT_CONFIG_PATH 指定路径）。
+# 敏感凭据放在环境变量或本地 backend/.env 中，通过 ${VAR}（必填）或 ${VAR:-default}（可选）引用。
+
+[server]
+# 仅 uv run server 使用；生产直接跑 uvicorn 时由 CLI 参数控制。
+host = "127.0.0.1"
+port = 8000
+# Local 项目模式允许直接访问 Agent 主机项目目录，独立于沙箱模拟开关。
+enable_local_mode = false
+# 可选：未设时取进程 cwd
+# workspace_root = "/path/to/workspace"
+
+[database]
+# MySQL 异步连接串；启动前需先创建目标库。
+url = "${DATABASE_URL}"
+# 每进程 MySQL 连接池；max_overflow = 0 禁用额外溢出连接。
+pool_pre_ping = true
+pool_recycle = 1800
+pool_size = 5
+max_overflow = 10
+
+[redis]
+url = "${REDIS_URL}"
+
+[auth]
+# JWT 签名密钥（可用 openssl rand -hex 32 生成）
+jwt_secret = "${JWT_SECRET}"
+# 登录态有效期（秒）
+token_ttl_secs = 7200
+
+# ---------------- LLM & 多模型 ----------------
+[llm]
+# 当前默认模型（必须在下方 [llm.models] 中声明）
+default_model = "gpt-4o-mini"
+
+[llm.compaction_defaults]
+reserve_tokens = 16384
+keep_recent_tokens = 20000
+
+[llm.providers.openai]
+# 官方端点可省略 base_url；兼容网关示例：https://opencode.ai/zen/v1
+# base_url = "https://api.openai.com/v1"
+api_key = "${OPENAI_API_KEY}"
+
+# 多 provider 示例（按需取消注释，并在 .env / 环境变量提供对应 API key）：
+# [llm.providers.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key = "${OPENROUTER_API_KEY}"
+
+[llm.models."gpt-4o-mini"]
+provider = "openai"
+# 可选：发给上游网关的实际模型名，默认与当前键名一致
+# upstream_model = "gpt-4o-mini"
+# 可选：声明 context_window 即开启上下文压缩；未写则该模型关闭压缩
+context_window = 128000
+# 可选：覆盖 [llm.compaction_defaults]
+# reserve_tokens = 16384
+# keep_recent_tokens = 20000
+
+# [llm.models."nvidia/nemotron-3-ultra-550b-a55b:free"]
+# provider = "openrouter"
+# context_window = 1000000
+
+# ---------------- 沙箱 (OpenSandbox) ----------------
+[sandbox]
+# 默认连接真实 OpenSandbox，localhost 也是真实服务。仅可信开发环境可开启模拟（命令在 Agent 主机执行）。
+local_simulation = false
+domain = "localhost:8080"
+api_key = "${OPEN_SANDBOX_API_KEY:-}"
+image = "python:3.13-slim"
+# OpenSandbox 主机上的绝对路径，须匹配其 storage.allowed_host_paths。Agent 不需要挂载。
+# macOS 示例：/Users/yourname/.opensandbox-data（不要使用 ~）
+host_root = "/data/opensandbox"
+workspace_root = "/workspace"
+idle_timeout_seconds = 1800
+handle_cache_size = 128
+handle_idle_seconds = 300
+
+# ---------------- S3 兼容对象存储（私有空间，可选） ----------------
+[s3]
+# 例如七牛华南：endpoint_url = "https://s3.cn-south-1.qiniucs.com"  region = "cn-south-1"
+endpoint_url = ""
+region = ""
+bucket = ""
+prefix = "agent/"
+access_key = "${S3_ACCESS_KEY:-}"
+secret_key = "${S3_SECRET_KEY:-}"
+
+# ---------------- A2A 编排 ----------------
+[a2a]
+# 可选：未设时默认 http://<server.host>:<server.port>
+base_url = ""
+max_depth = 3
+
+# ---------------- 工具集成（可选） ----------------
+[tools.tavily]
+# 非空时自动注册 web_search 工具，仅后端持有
+api_key = "${TAVILY_API_KEY:-}"

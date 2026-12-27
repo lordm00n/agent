@@ -23,7 +23,7 @@ def _client(app):
 
 
 # 本地缺省只监听环回;容器显式设地址端口,并为无限 SSE 设置 HTTP 排空上限。
-def test_server_bind_and_drain(monkeypatch):
+def test_server_bind_and_drain(monkeypatch, patch_config):
     run = Mock()
     monkeypatch.setattr(entry.uvicorn, "run", run)
     monkeypatch.setattr(entry, "create_app", Mock())
@@ -31,8 +31,7 @@ def test_server_bind_and_drain(monkeypatch):
     entry.main()
     assert run.call_args.kwargs["host"] == "127.0.0.1"
     assert run.call_args.kwargs["port"] == 8000
-    monkeypatch.setenv("SERVER_HOST", "0.0.0.0")
-    monkeypatch.setenv("SERVER_PORT", "8080")
+    patch_config({"server": {"host": "0.0.0.0", "port": 8080}})
     entry.main()
     assert run.call_args.kwargs["host"] == "0.0.0.0"
     assert run.call_args.kwargs["port"] == 8080
@@ -64,41 +63,38 @@ def test_init_only(monkeypatch, tmp_path):
 def test_init_error_releases_engine(monkeypatch):
     engine = AsyncMock()
     monkeypatch.setattr(sys, "argv", ["server"])
-    monkeypatch.setattr(entry, "make_engine", lambda url: engine)
+    monkeypatch.setattr(entry, "make_engine", lambda url, **kw: engine)
     monkeypatch.setattr(entry, "init_db", AsyncMock(side_effect=RuntimeError("init failed")))
     with pytest.raises(RuntimeError, match="init failed"):
         entry.main()
     engine.dispose.assert_awaited_once()
 
 
-@pytest.mark.parametrize(("key", "value"), [
-    ("SERVER_PORT", "0"), ("SERVER_PORT", "65536"), ("SERVER_PORT", "bad"),
-    ("DB_POOL_SIZE", "0"), ("DB_MAX_OVERFLOW", "-1"), ("DB_POOL_RECYCLE", "-1"),
-    ("DB_POOL_PRE_PING", "sometimes"),
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("server", "port", 0), ("server", "port", 65536), ("server", "port", "bad"),
+    ("database", "pool_size", 0), ("database", "max_overflow", -1), ("database", "pool_recycle", -1),
+    ("database", "pool_pre_ping", "sometimes"),
 ])
-# 非法端口和可能放开连接上限的配置要在启动时报出变量名。
-def test_invalid_deployment_settings(monkeypatch, key, value):
-    monkeypatch.setenv(key, value)
+# 非法端口和可能放开连接上限的配置要在启动时报出配置键名。
+def test_invalid_deployment_settings(monkeypatch, patch_config, section, key, value):
+    patch_config({section: {key: value}})
     monkeypatch.setenv("DATABASE_URL", "mysql+asyncmy://localhost/agent")
-    with pytest.raises(ValueError, match=key):
-        make_engine(load_settings().database_url)
+    with pytest.raises(ValueError, match=f"{section}\\.{key}"):
+        load_settings()
 
 
 # MySQL 默认检查失效连接,可覆盖四项参数;SQLite 内存库不接收 QueuePool 专属选项。
-async def test_mysql_pool_settings_and_sqlite(monkeypatch):
+async def test_mysql_pool_settings_and_sqlite(patch_config):
     url = "mysql+asyncmy://localhost/agent"
-    engine = make_engine(url)
+    engine = make_engine(url, pool_options=load_settings().mysql_pool_options)
     assert engine.pool._pre_ping and engine.pool._recycle > 0
     await engine.dispose()
-    monkeypatch.setenv("DB_POOL_PRE_PING", "false")
-    monkeypatch.setenv("DB_POOL_SIZE", "7")
-    monkeypatch.setenv("DB_POOL_RECYCLE", "120")
-    monkeypatch.setenv("DB_MAX_OVERFLOW", "0")
-    engine = make_engine(url)
+    patch_config({"database": {"pool_pre_ping": False, "pool_size": 7, "pool_recycle": 120, "max_overflow": 0}})
+    engine = make_engine(url, pool_options=load_settings().mysql_pool_options)
     assert not engine.pool._pre_ping and engine.pool._recycle == 120
     assert engine.pool.size() == 7 and engine.pool._max_overflow == 0
     await engine.dispose()
-    sqlite = make_engine("sqlite+aiosqlite://")
+    sqlite = make_engine("sqlite+aiosqlite://", pool_options=load_settings().mysql_pool_options)
     async with sqlite.connect() as conn:
         assert (await conn.exec_driver_sql("SELECT 1")).scalar() == 1
     await sqlite.dispose()
@@ -211,7 +207,7 @@ async def test_lifespan_failure_still_cleans_up(monkeypatch, failure):
 
     engine = Mock(dispose=step("engine"))
     redis = Mock(aclose=step("redis"))
-    monkeypatch.setattr("server.api.app.make_engine", lambda url: engine)
+    monkeypatch.setattr("server.api.app.make_engine", lambda url, **kw: engine)
     monkeypatch.setattr("server.api.app.redis_from_url", lambda *a, **kw: redis)
     app = create_app(llm=object())
     app.state.liveness = Mock(start=step("start"), stop_reaper=step("reaper"), stop=step("heartbeat"))
@@ -245,11 +241,15 @@ async def test_lifespan_deadline_and_external_ownership(monkeypatch, session_fac
 
 
 # 服务创建的模型与对象存储客户端随应用关闭,调用方注入的由调用方释放。
-async def test_lifespan_owns_only_default_clients(monkeypatch, session_factory):
-    monkeypatch.setenv("S3_ENDPOINT_URL", "https://storage.example")
-    monkeypatch.setenv("S3_ACCESS_KEY", "test")
-    monkeypatch.setenv("S3_SECRET_KEY", "test")
-    monkeypatch.setenv("S3_BUCKET", "bucket")
+async def test_lifespan_owns_only_default_clients(monkeypatch, patch_config, session_factory):
+    patch_config({
+        "s3": {
+            "endpoint_url": "https://storage.example",
+            "access_key": "test",
+            "secret_key": "test",
+            "bucket": "bucket",
+        },
+    })
     llm_client = AsyncMock()
     s3_client = Mock()
     monkeypatch.setattr("server.llm.openai_client.AsyncOpenAI", lambda **kw: llm_client)

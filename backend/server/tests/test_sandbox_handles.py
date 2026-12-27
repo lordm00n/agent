@@ -21,9 +21,8 @@ from server.tools.dispatcher import Tool
 
 
 @pytest.fixture(autouse=True)
-def _remote(monkeypatch):
-    monkeypatch.setenv("SANDBOX_LOCAL_SIMULATION", "false")
-    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "sandbox.example")
+def _remote(patch_config):
+    patch_config({"sandbox": {"local_simulation": False, "domain": "sandbox.example"}})
 
 
 def _manager(tmp_path, capacity=1):
@@ -238,8 +237,8 @@ async def _pending_session(session_factory):
 @pytest.mark.parametrize("wakeup", [False, True])
 @pytest.mark.parametrize("source_changed", [False, True])
 # 挂载源或目标改变后,续聊和后台唤醒都必须新建挂载,不能重连或复用仍健康的旧客户端。
-async def test_mount_migration_forces_new_provider(session_factory, tmp_path, wakeup, source_changed, monkeypatch):
-    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", "/workspace/")
+async def test_mount_migration_forces_new_provider(session_factory, tmp_path, wakeup, source_changed, patch_config):
+    patch_config({"sandbox": {"workspace_root": "/workspace/"}})
     sess = await _pending_session(session_factory)
     manager = _manager(tmp_path)
     host = f"/previous/sessions/{sess.id}" if source_changed else manager.host_path_for(sess.id)

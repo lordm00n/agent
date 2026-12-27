@@ -6,16 +6,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import StaticPool
 
-from server.settings import mysql_pool_options
+from server.settings import DEFAULT_MYSQL_POOL_OPTIONS
 
 
 class Base(DeclarativeBase):
     pass
 
 
-def make_engine(database_url: str) -> AsyncEngine:
+def make_engine(database_url: str, *, pool_options: dict[str, int | bool] | None = None) -> AsyncEngine:
     """MySQL 复用有界连接池;SQLite 保留方言默认池(内存库使用 StaticPool)。"""
-    options = mysql_pool_options() if make_url(database_url).get_backend_name() == "mysql" else {}
+    is_mysql = make_url(database_url).get_backend_name() == "mysql"
+    options = dict(pool_options if pool_options is not None else DEFAULT_MYSQL_POOL_OPTIONS) if is_mysql else {}
     return create_async_engine(database_url, **options)
 
 

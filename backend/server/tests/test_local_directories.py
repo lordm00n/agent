@@ -66,13 +66,13 @@ def test_list_directories_root_parent_and_validation(tmp_path):
 
 
 # API GET /api/v1/local/directories:默认返回 Home,支持 path 与 show_hidden,非法路径返 400,未登录返 401
-async def test_api_list_local_directories(session_factory, tmp_path, monkeypatch):
+async def test_api_list_local_directories(session_factory, tmp_path, monkeypatch, patch_config):
     fake_home = tmp_path / "home"
     (fake_home / "repo-b").mkdir(parents=True)
     (fake_home / "repo-a").mkdir()
     (fake_home / ".hidden").mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
-    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
+    patch_config({"server": {"enable_local_mode": True}})
 
     app = create_app(session_factory=session_factory)
     transport = httpx.ASGITransport(app=app)

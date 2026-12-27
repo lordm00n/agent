@@ -16,50 +16,47 @@ from server.tests.helpers import auth_bypass
 
 
 @pytest.fixture(autouse=True)
-def _real_defaults(monkeypatch):
-    monkeypatch.delenv("SANDBOX_LOCAL_SIMULATION", raising=False)
-    monkeypatch.delenv("ENABLE_LOCAL_MODE", raising=False)
-    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "localhost:8080")
+def _real_defaults(patch_config):
+    patch_config({
+        "server": {"enable_local_mode": False},
+        "sandbox": {"local_simulation": False, "domain": "localhost:8080"},
+    })
 
 
 @pytest.mark.parametrize("domain", [None, "  "])
 # 未显式选择模拟时必须配置真实服务;允许 Local 项目也不能触发模拟。
-def test_requires_opensandbox_by_default(monkeypatch, domain):
-    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
-    if domain is None:
-        monkeypatch.delenv("OPEN_SANDBOX_DOMAIN")
-    else:
-        monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", domain)
-    with pytest.raises(ValueError, match="OPEN_SANDBOX_DOMAIN"):
+def test_requires_opensandbox_by_default(patch_config, domain):
+    patch_config({"server": {"enable_local_mode": True}, "sandbox": {"domain": domain}})
+    with pytest.raises(ValueError, match="sandbox\\.domain"):
         load_settings()
 
 
-@pytest.mark.parametrize("key", ["SANDBOX_HOST_ROOT", "SANDBOX_WORKSPACE_ROOT"])
+@pytest.mark.parametrize("key", ["host_root", "workspace_root"])
 # 挂载路径只做字符串校验,不能挂根目录或接受相对路径和父目录跳转。
-def test_invalid_mount_paths(monkeypatch, key):
+def test_invalid_mount_paths(patch_config, key):
     for path in ("", "relative", "/", "//", "/data/../other", "/data:other", "/data\\other"):
-        monkeypatch.setenv(key, path)
-        with pytest.raises(ValueError, match=key):
+        patch_config({"sandbox": {key: path}})
+        with pytest.raises(ValueError, match=f"sandbox\\.{key}"):
             load_settings()
 
 
 # Local 项目和沙箱模拟是两个独立的开关,默认都关。
-def test_independent_local_switches(monkeypatch):
+def test_independent_local_switches(patch_config):
     settings = load_settings()
     assert settings.sandbox_host_root == "/data/opensandbox"
     assert not settings.sandbox_local_simulation and not settings.local_mode_enabled
-    monkeypatch.setenv("ENABLE_LOCAL_MODE", "true")
+    patch_config({"server": {"enable_local_mode": True}})
     settings = load_settings()
     assert settings.local_mode_enabled and not settings.sandbox_local_simulation
 
 
 @pytest.mark.parametrize("domain", ["", "localhost:8080"])
 # 显式模拟优先于域名,仅写 WORKSPACE_ROOT 且既不调用 SDK 也不开启 Local 项目。
-async def test_explicit_simulation(monkeypatch, tmp_path, session_factory, domain):
-    monkeypatch.setenv("SANDBOX_LOCAL_SIMULATION", "true")
-    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", domain)
-    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("SANDBOX_HOST_ROOT", str(tmp_path / "remote"))
+async def test_explicit_simulation(monkeypatch, patch_config, tmp_path, session_factory, domain):
+    patch_config({
+        "server": {"workspace_root": str(tmp_path)},
+        "sandbox": {"local_simulation": True, "domain": domain, "host_root": str(tmp_path / "remote")},
+    })
     create = AsyncMock()
     monkeypatch.setattr(Sandbox, "create", create)
     settings = load_settings()
@@ -72,25 +69,23 @@ async def test_explicit_simulation(monkeypatch, tmp_path, session_factory, domai
     create.assert_not_called()
 
 
-@pytest.mark.parametrize(("key", "value"), [
-    ("SANDBOX_LOCAL_SIMULATION", "typo"), ("ENABLE_LOCAL_MODE", "typo"),
-    ("SANDBOX_HANDLE_CACHE_SIZE", "0"), ("SANDBOX_HANDLE_IDLE_SECONDS", "0"),
-    ("SANDBOX_HANDLE_CACHE_SIZE", "typo"), ("SANDBOX_HANDLE_IDLE_SECONDS", "typo"),
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("sandbox", "local_simulation", "typo"), ("server", "enable_local_mode", "typo"),
+    ("sandbox", "handle_cache_size", 0), ("sandbox", "handle_idle_seconds", 0),
+    ("sandbox", "handle_cache_size", "typo"), ("sandbox", "handle_idle_seconds", "typo"),
 ])
 # 开关拼错或缓存上限无效要带配置名报错,不能静默按开发环境运行。
-def test_invalid_settings_fail_closed(monkeypatch, key, value):
-    monkeypatch.setenv(key, value)
-    with pytest.raises(ValueError, match=key):
+def test_invalid_settings_fail_closed(patch_config, section, key, value):
+    patch_config({section: {key: value}})
+    with pytest.raises(ValueError, match=f"{section}\\.{key}"):
         load_settings()
 
 
 @pytest.mark.parametrize("domain", ["localhost:8080", "sandbox.example:8080"])
 # 本机和异机的真实服务均收到同一根与独立 subPath;Agent 不检查或创建远端路径,DB 仍用完整路径。
-async def test_remote_mount_is_only_an_api_parameter(monkeypatch, tmp_path, session_factory, domain):
+async def test_remote_mount_is_only_an_api_parameter(monkeypatch, patch_config, tmp_path, session_factory, domain):
     root = tmp_path / "remote"
-    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", domain)
-    monkeypatch.setenv("SANDBOX_HOST_ROOT", str(root))
-    monkeypatch.setenv("SANDBOX_WORKSPACE_ROOT", "/project")
+    patch_config({"sandbox": {"domain": domain, "host_root": str(root), "workspace_root": "/project"}})
     create = AsyncMock(side_effect=[AsyncMock(id="a"), AsyncMock(id="b")])
     monkeypatch.setattr(Sandbox, "create", create)
     stat = Path.stat
@@ -117,8 +112,8 @@ async def test_remote_mount_is_only_an_api_parameter(monkeypatch, tmp_path, sess
 
 
 # 非法会话 ID 在发送挂载请求前就应被拒绝,防止挂载父目录或其他会话。
-async def test_reject_unsafe_mount(monkeypatch, tmp_path):
-    monkeypatch.setenv("SANDBOX_HOST_ROOT", str(tmp_path))
+async def test_reject_unsafe_mount(monkeypatch, patch_config, tmp_path):
+    patch_config({"sandbox": {"host_root": str(tmp_path)}})
     manager = SandboxManager(load_settings())
     create = AsyncMock()
     monkeypatch.setattr(Sandbox, "create", create)
@@ -130,9 +125,8 @@ async def test_reject_unsafe_mount(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("stage", ["config", "create"])
 # 沙箱配置/创建异常应给用户可行动的提示,不回传 SDK 报错细节,也不创建本地模拟目录。
-async def test_sandbox_setup_error_is_actionable(monkeypatch, tmp_path, session_factory, stage):
-    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("SANDBOX_HOST_ROOT", str(tmp_path / "remote"))
+async def test_sandbox_setup_error_is_actionable(monkeypatch, patch_config, tmp_path, session_factory, stage):
+    patch_config({"server": {"workspace_root": str(tmp_path)}, "sandbox": {"host_root": str(tmp_path / "remote")}})
     app = create_app(session_factory=session_factory, llm=object())
     await auth_bypass(app, session_factory)
     if stage == "config":
