@@ -342,3 +342,141 @@ async def test_deliver_subagent_results_in_tx_only_claims_completed_and_failed(s
         assert (await task_store.get_task(s, t_ok.id)).wakeup_run_id == run.id
         assert (await task_store.get_task(s, t_cancel.id)).notice_delivered is False
         assert (await task_store.get_task(s, t_bash.id)).notice_delivered is False
+
+
+# 场景 5:新建不传 skills/tools 时 sessions.meta 为 NULL;传入(含 [])时写入 sessions.meta(不写 background_tasks.meta),追问不传复用、显式传新值覆盖并沿用
+async def test_subagent_tools_and_skills_meta_persistence_and_followup_reuse(session_factory):
+    user, agent, sess, run = await _seed_run(session_factory, username="u_scope")
+
+    # 1) 新建不传 tools/skills:子会话 sessions.meta 为 None,任务 meta 也不含 tools/skills
+    async with session_factory() as s:
+        r_plain = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-plain-1",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-p1",
+            args={"name": "默认助手", "task": "首轮"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            max_per_run=20,
+        )
+        plain_sess = await session_store.get_owned_session(s, user.id, r_plain.subagent_id)
+    assert plain_sess is not None and plain_sess.meta is None
+    assert "tools" not in r_plain.task.meta and "skills" not in r_plain.task.meta
+    assert r_plain.tools is None and r_plain.skills is None
+
+    async with session_factory() as s:
+        await session_store.finish_run(s, r_plain.sub_run_id, "completed")
+        await task_store.finish_task(s, r_plain.task.id, status="completed")
+        r_plain_fu = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-plain-2",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-p2",
+            args={"task": "追问"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            subagent_id=r_plain.subagent_id,
+            max_per_run=20,
+        )
+        plain_sess = await session_store.get_owned_session(s, user.id, r_plain.subagent_id)
+    assert plain_sess is not None and plain_sess.meta is None
+    assert "tools" not in r_plain_fu.task.meta and "skills" not in r_plain_fu.task.meta
+    assert r_plain_fu.tools is None and r_plain_fu.skills is None
+    async with session_factory() as s:
+        await session_store.finish_run(s, r_plain_fu.sub_run_id, "completed")
+        await task_store.finish_task(s, r_plain_fu.task.id, status="completed")
+
+    # 2) 新建传 tools=["read"], skills=[]:写入 sessions.meta(不写 task.meta);追问不传自动复用;追问显式传新值覆盖并更新 sessions.meta
+    async with session_factory() as s:
+        r1 = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-scoped-1",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-s1",
+            args={"name": "只读调研", "task": "首轮"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            tools=["read"],
+            skills=[],
+            max_per_run=20,
+        )
+        sub_sess = await session_store.get_owned_session(s, user.id, r1.subagent_id)
+    assert sub_sess is not None and sub_sess.meta == {"tools": ["read"], "skills": []}
+    assert "tools" not in r1.task.meta and "skills" not in r1.task.meta
+    assert r1.tools == ("read",) and r1.skills == ()
+
+    # 同 ID 幂等重试返回一致的 tools/skills
+    async with session_factory() as s:
+        r1_dup = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-scoped-1",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-s1",
+            args={"name": "只读调研", "task": "首轮"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            tools=["read"],
+            skills=[],
+            max_per_run=20,
+        )
+    assert r1_dup.tools == ("read",) and r1_dup.skills == ()
+
+    async with session_factory() as s:
+        await session_store.finish_run(s, r1.sub_run_id, "completed")
+        await task_store.finish_task(s, r1.task.id, status="completed")
+        r2 = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-scoped-2",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-s2",
+            args={"task": "二轮追问不传参数"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            subagent_id=r1.subagent_id,
+            max_per_run=20,
+        )
+        sub_sess = await session_store.get_owned_session(s, user.id, r1.subagent_id)
+    assert sub_sess is not None and sub_sess.meta == {"tools": ["read"], "skills": []}
+    assert "tools" not in r2.task.meta and "skills" not in r2.task.meta
+    assert r2.tools == ("read",) and r2.skills == ()
+
+    # 三轮仅显式覆盖 skills,tools 继续沿用,并同步写回 sessions.meta
+    async with session_factory() as s:
+        await session_store.finish_run(s, r2.sub_run_id, "completed")
+        await task_store.finish_task(s, r2.task.id, status="completed")
+        r3 = await task_store.create_subagent_task_locked(
+            s,
+            task_id="sub-scoped-3",
+            session_id=sess.id,
+            user_id=user.id,
+            agent_id=agent.id,
+            origin_run_id=run.id,
+            tool_call_id="tc-s3",
+            args={"task": "三轮追加技能"},
+            meta={"last_action": "已派发", "last_action_seq": 0},
+            owner_instance_id="inst-1",
+            subagent_id=r1.subagent_id,
+            skills=["pdf"],
+            max_per_run=20,
+        )
+        sub_sess = await session_store.get_owned_session(s, user.id, r1.subagent_id)
+    assert sub_sess is not None and sub_sess.meta == {"tools": ["read"], "skills": ["pdf"]}
+    assert "tools" not in r3.task.meta and "skills" not in r3.task.meta
+    assert r3.tools == ("read",) and r3.skills == ("pdf",)
+

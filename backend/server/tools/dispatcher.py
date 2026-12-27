@@ -83,6 +83,7 @@ _TYPE_CHECKS = {
     "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
     "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
     "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
 }
 
 
@@ -93,10 +94,16 @@ def validate_args(args: dict, schema: dict) -> str | None:
         if key not in args:
             return f"missing required argument: {key}"
     for key, value in args.items():
-        expected = props.get(key, {}).get("type")
+        prop = props.get(key, {})
+        expected = prop.get("type")
         check = _TYPE_CHECKS.get(expected)
         if check and not check(value):
             return f"argument {key} must be of type {expected}"
+        if expected == "array":
+            item_type = (prop.get("items") or {}).get("type")
+            item_check = _TYPE_CHECKS.get(item_type)
+            if item_check and not all(item_check(item) for item in value):
+                return f"argument {key} items must be of type {item_type}"
     return None
 
 

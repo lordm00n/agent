@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext
 
 from server.agent.context import system_message
@@ -23,7 +24,7 @@ from server.db.messages import RunInactive
 from server.db.session_lock import SessionGone
 from server.skills.loader import SkillCatalog
 from server.skills.prompt import render_skills_section
-from server.tools.builtin import build_registry
+from server.tools.builtin import available_subagent_tool_names, build_registry
 from server.tools.dispatcher import ExecutionContext
 from server.tools.file_versions import FileVersionTracker
 
@@ -111,6 +112,8 @@ async def run_subagent(
     owner_instance_id: str,
     model: str = "",
     compaction_profile=None,
+    allowed_tools: Sequence[str] | None = None,
+    allowed_skills: Sequence[str] | None = None,
     register_state=None,
     unregister_state=None,
     is_cancelled=None,
@@ -133,8 +136,26 @@ async def run_subagent(
         redis_client=redis_client,
         file_tracker=FileVersionTracker(),
     )
-    child_registry = build_registry(workspace, catalog, child_ctx)
-    sys_prompt = _build_subagent_system_prompt(name, agents_md_text, catalog)
+    effective_tools: set[str] | None = set(allowed_tools) if allowed_tools is not None else None
+    if allowed_skills is not None:
+        allowed_skill_set = set(allowed_skills)
+        effective_catalog: SkillCatalog | None = (
+            SkillCatalog(skills=[s for s in catalog.skills if s.name in allowed_skill_set])
+            if catalog is not None
+            else SkillCatalog(skills=[])
+        )
+        if allowed_skills:
+            if effective_tools is not None:
+                effective_tools.add("skill")
+        elif effective_tools is None:
+            effective_tools = set(available_subagent_tool_names(settings)) - {"skill"}
+    elif effective_tools is not None and "skill" not in effective_tools:
+        effective_catalog = SkillCatalog(skills=[])
+    else:
+        effective_catalog = catalog
+
+    child_registry = build_registry(workspace, effective_catalog, child_ctx, allowed_tools=effective_tools)
+    sys_prompt = _build_subagent_system_prompt(name, agents_md_text, effective_catalog)
 
     async with session_factory() as s:
         history, history_seqs, latest = await history_view(s, subagent_id)

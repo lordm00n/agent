@@ -33,6 +33,13 @@ class SubagentRegistration:
     sub_run_id: str
     name: str
     turn: int
+    tools: tuple[str, ...] | None = None
+    skills: tuple[str, ...] | None = None
+
+
+def _meta_str_tuple(meta: dict, key: str) -> tuple[str, ...] | None:
+    val = meta.get(key)
+    return tuple(val) if isinstance(val, list) else None
 
 
 async def create_subagent_task_locked(
@@ -49,6 +56,8 @@ async def create_subagent_task_locked(
     owner_instance_id: str = "",
     subagent_id: str | None = None,
     sub_run_id: str | None = None,
+    tools: list[str] | None = None,
+    skills: list[str] | None = None,
     max_concurrent: int = 4,
     max_per_run: int = 8,
     max_followups: int = SUBAGENT_MAX_FOLLOWUPS,
@@ -63,12 +72,17 @@ async def create_subagent_task_locked(
                 and existing.tool_call_id == tool_call_id
             ):
                 ex_meta = existing.meta or {}
+                ex_subagent_id = str(ex_meta.get("subagent_id") or existing.id)
+                ex_sub_sess = await session.get(ChatSession, ex_subagent_id)
+                ex_sess_meta = (ex_sub_sess.meta or {}) if ex_sub_sess is not None else {}
                 return SubagentRegistration(
                     task=existing,
-                    subagent_id=str(ex_meta.get("subagent_id") or existing.id),
+                    subagent_id=ex_subagent_id,
                     sub_run_id=str(ex_meta.get("subagent_run_id") or ""),
                     name=str(existing.args.get("name") or ex_meta.get("name") or "SubAgent"),
                     turn=int(ex_meta.get("turn") or 1),
+                    tools=_meta_str_tuple(ex_sess_meta, "tools"),
+                    skills=_meta_str_tuple(ex_sess_meta, "skills"),
                 )
             raise SessionBusy("subagent task id conflict")
 
@@ -153,6 +167,19 @@ async def create_subagent_task_locked(
             resolved_subagent_id = subagent_id
             resolved_name = sub_sess.title or "SubAgent"
             turn = last_run_seq + 1
+            prev_meta = dict(sub_sess.meta or {})
+            resolved_tools = list(tools) if tools is not None else (
+                list(prev_meta["tools"]) if isinstance(prev_meta.get("tools"), list) else None
+            )
+            resolved_skills = list(skills) if skills is not None else (
+                list(prev_meta["skills"]) if isinstance(prev_meta.get("skills"), list) else None
+            )
+            if tools is not None or skills is not None:
+                if tools is not None:
+                    prev_meta["tools"] = list(tools)
+                if skills is not None:
+                    prev_meta["skills"] = list(skills)
+                sub_sess.meta = prev_meta
             last_msg_seq = int(
                 await session.scalar(
                     select(Message.seq)
@@ -170,6 +197,13 @@ async def create_subagent_task_locked(
             resolved_name = str(args["name"])
             turn = 1
             next_msg_seq = 1
+            resolved_tools = list(tools) if tools is not None else None
+            resolved_skills = list(skills) if skills is not None else None
+            session_meta: dict = {}
+            if resolved_tools is not None:
+                session_meta["tools"] = resolved_tools
+            if resolved_skills is not None:
+                session_meta["skills"] = resolved_skills
             session.add(
                 ChatSession(
                     id=resolved_subagent_id,
@@ -181,6 +215,7 @@ async def create_subagent_task_locked(
                     trigger="subagent",
                     parent_session_id=session_id,
                     parent_agent_id=agent_id,
+                    meta=session_meta or None,
                 )
             )
             await session.flush()
@@ -211,6 +246,10 @@ async def create_subagent_task_locked(
         stored_args: dict = {"name": resolved_name, "task": task_prompt}
         if subagent_id:
             stored_args["subagent_id"] = resolved_subagent_id
+        if tools is not None:
+            stored_args["tools"] = list(tools)
+        if skills is not None:
+            stored_args["skills"] = list(skills)
         stored_meta = {
             **meta,
             "task_id": task_id,
@@ -242,6 +281,8 @@ async def create_subagent_task_locked(
         sub_run_id=resolved_sub_run_id,
         name=resolved_name,
         turn=turn,
+        tools=tuple(resolved_tools) if resolved_tools is not None else None,
+        skills=tuple(resolved_skills) if resolved_skills is not None else None,
     )
 
 

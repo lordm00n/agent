@@ -839,3 +839,173 @@ async def test_subagent_compaction_and_concurrent_followup_mutex(session_factory
         async with session_factory() as s:
             comp = await comp_store.latest_compaction(s, tasks[0].meta["subagent_id"])
         assert comp is not None and "完成子任务压缩测试" in comp.summary
+
+
+# 场景 11:build_registry(allowed_tools) 收窄工具与 codemode 声明,sub_agent 校验拒绝非法/越权 tools 与 skills
+async def test_subagent_allowed_tools_and_skills_validation(tmp_path):
+    from server.skills.loader import Skill, SkillCatalog
+
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
+    catalog = SkillCatalog(skills=[Skill(name="pdf", description="read pdf", body="pdf body", root="/workspace/.agents/skills/pdf")])
+
+    # allowed_tools 收窄工具集,同时联动 codemode 声明,且子实例即使传入 sub_agent/a2a_call_agent 也无法突破
+    child_reg = build_registry(
+        ws,
+        catalog,
+        context=ExecutionContext(
+            user_id="u1", agent_id="a1", session_id="s1", run_id="r1",
+            mode="sandbox", trigger="subagent", is_subagent=True,
+            orchestration_targets=[{"id": "a2", "name": "B", "skills": []}],
+        ),
+        allowed_tools=["read", "codemode", "sub_agent", "a2a_call_agent"],
+    )
+    assert set(child_reg._tools.keys()) == {"read", "codemode"}
+    cm_desc = child_reg._tools["codemode"].description
+    assert "def read(" in cm_desc
+    assert "def bash(" not in cm_desc
+    assert "def write(" not in cm_desc
+
+    # 主工具参数校验:非法工具名、禁止的 sub_agent、未知 skill、非数组/非字符串元素均返回 error
+    tm = BackgroundTaskManager(None)
+    parent_reg = build_registry(
+        ws,
+        catalog,
+        context=ExecutionContext(
+            user_id="u1", agent_id="a1", session_id="s1", run_id="r1",
+            mode="sandbox", trigger="user", task_manager=tm, llm=object(),
+            catalog=catalog, settings=_settings(tmp_path),
+        ),
+    )
+    for bad_args, expected_substr in [
+        ({"name": "A", "task": "t", "tools": "read"}, "must be of type array"),
+        ({"name": "A", "task": "t", "tools": [123]}, "items must be of type string"),
+        ({"name": "A", "task": "t", "tools": ["sub_agent"]}, "不支持工具"),
+        ({"name": "A", "task": "t", "tools": ["web_search"]}, "不支持工具"),
+        ({"name": "A", "task": "t", "skills": ["nonexistent"]}, "skill 不存在"),
+    ]:
+        res = json.loads(await parent_reg.execute("sub_agent", bad_args))
+        assert "error" in res and expected_substr in res["error"]
+
+
+# 场景 12:端到端软隔离 —— 指定 tools/skills 收窄子工具与提示词、动作刷新保留 meta、追问不传自动复用,未传时 meta 不写入对应字段,skills=[] 隐藏技能与 skill 工具
+async def test_subagent_soft_isolation_runtime_and_followup_reuse(session_factory, tmp_path):
+    from server.skills.loader import Skill, SkillCatalog
+
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    redis = FakeAsyncRedis()
+    tm = BackgroundTaskManager(session_factory, instance_id="inst-1", redis_client=redis)
+    observed: list[dict] = []
+
+    class ScopedSubLLM:
+        def __init__(self):
+            self.sub_read_done = False
+
+        async def stream(self, messages, tools):
+            tool_names = sorted(t["function"]["name"] for t in tools)
+            sys_text = messages[0]["content"]
+            last_user = messages[-1]["content"]
+            observed.append({"task": last_user, "tools": tool_names, "sys": sys_text})
+            # 首轮调用一次 read 触发 _update_action 写 meta,验证 tools/skills 不被覆盖丢失
+            if "首轮带限制" in last_user and not self.sub_read_done:
+                self.sub_read_done = True
+                yield ToolCallDelta(0, "sub_r1", "read", '{"path": "a.txt"}')
+                yield Finish("tool_calls")
+                return
+            yield TextDelta(f"完成：{last_user}")
+            yield Finish("stop")
+
+    catalog = SkillCatalog(skills=[
+        Skill(name="alpha", description="alpha desc", body="alpha body", root="/workspace/.agents/skills/alpha"),
+        Skill(name="beta", description="beta desc", body="beta body", root="/workspace/.agents/skills/beta"),
+    ])
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
+    llm = ScopedSubLLM()
+    rm = RunManager(
+        session_factory=session_factory, llm=llm, workspace_root=str(tmp_path),
+        settings=_settings(tmp_path), task_manager=tm, instance_id="inst-1", redis_client=redis,
+    )
+    try:
+        async with session_factory() as s:
+            user = await user_store.create_user(s, "u_scoped_rt", hash_password("password123"))
+            agent = await agent_store.create_agent(s, name="主助手")
+            sess, run = await session_store.create_session_and_run(
+                s, user_id=user.id, agent_id=agent.id, title="t", prompt="go",
+                initial_messages=[{"role": "user", "content": "go"}], owner_instance_id="inst-1",
+            )
+
+        parent_reg = build_registry(
+            ws,
+            catalog,
+            context=ExecutionContext(
+                user_id=user.id, agent_id=agent.id, session_id=sess.id, run_id=run.id,
+                mode="sandbox", trigger="user", workspace=ws, task_manager=tm, llm=llm,
+                catalog=catalog, settings=_settings(tmp_path), redis_client=redis,
+            ),
+        )
+        r_scoped = json.loads(await parent_reg.execute(
+            "sub_agent", {"name": "限权助手", "task": "首轮带限制", "tools": ["read"], "skills": ["alpha"]}
+        ))
+        r_plain = json.loads(await parent_reg.execute(
+            "sub_agent", {"name": "全权助手", "task": "默认全继承"}
+        ))
+        r_read_only = json.loads(await parent_reg.execute(
+            "sub_agent", {"name": "纯读无技能", "task": "只读测试", "tools": ["read"]}
+        ))
+        r_no_skills = json.loads(await parent_reg.execute(
+            "sub_agent", {"name": "禁技能助手", "task": "禁用技能", "skills": []}
+        ))
+        await tm.wait_all_idle(timeout=5.0)
+
+        # 首轮结束后检查 DB:配置落在子会话 sessions.meta(未传为 None),不写入 background_tasks.meta
+        async with session_factory() as s:
+            t_scoped = await task_store.get_task(s, r_scoped["task_id"])
+            t_plain = await task_store.get_task(s, r_plain["task_id"])
+            t_ro = await task_store.get_task(s, r_read_only["task_id"])
+            t_ns = await task_store.get_task(s, r_no_skills["task_id"])
+            s_scoped = await session_store.get_owned_session(s, user.id, r_scoped["subagent_id"])
+            s_plain = await session_store.get_owned_session(s, user.id, r_plain["subagent_id"])
+            s_ro = await session_store.get_owned_session(s, user.id, r_read_only["subagent_id"])
+            s_ns = await session_store.get_owned_session(s, user.id, r_no_skills["subagent_id"])
+        assert t_scoped.status == "completed"
+        assert t_scoped.meta["last_action"] == "正在读取 a.txt"
+        assert "tools" not in t_scoped.meta and "skills" not in t_scoped.meta
+        assert s_scoped.meta == {"tools": ["read"], "skills": ["alpha"]}
+        assert s_plain.meta is None
+        assert s_ro.meta == {"tools": ["read"]}
+        assert s_ns.meta == {"skills": []}
+
+        # 对「限权助手」不传 tools/skills 发起追问:自动复用子会话 sessions.meta 里的 tools=["read"], skills=["alpha"]
+        r_fu = json.loads(await parent_reg.execute(
+            "sub_agent", {"subagent_id": r_scoped["subagent_id"], "task": "追问复用限制"}
+        ))
+        await tm.wait_all_idle(timeout=5.0)
+        async with session_factory() as s:
+            t_fu = await task_store.get_task(s, r_fu["task_id"])
+            s_scoped_after = await session_store.get_owned_session(s, user.id, r_scoped["subagent_id"])
+            await session_store.finish_run(s, run.id, "completed")
+        assert t_fu.status == "completed"
+        assert "tools" not in t_fu.meta and "skills" not in t_fu.meta
+        assert s_scoped_after.meta == {"tools": ["read"], "skills": ["alpha"]}
+
+        # 核对各子模型实际收到的 tools 与 <skills> 提示词
+        by_task = {item["task"]: item for item in observed}
+        # 1) 限权助手首轮 & 追问:自动补齐 skill 工具以加载 alpha,不含 beta / bash / write
+        for key in ("首轮带限制", "追问复用限制"):
+            assert by_task[key]["tools"] == ["read", "skill"]
+            assert "- alpha: alpha desc" in by_task[key]["sys"]
+            assert "- beta: beta desc" not in by_task[key]["sys"]
+        # 2) 默认全继承:含全部子工具及 alpha + beta
+        assert {"read", "write", "edit", "bash", "skill", "codemode", "web_fetch"} <= set(by_task["默认全继承"]["tools"])
+        assert "- alpha: alpha desc" in by_task["默认全继承"]["sys"]
+        assert "- beta: beta desc" in by_task["默认全继承"]["sys"]
+        # 3) 只传 tools=["read"] 未传 skills:仅 read,且不注入 <skills> 段落
+        assert by_task["只读测试"]["tools"] == ["read"]
+        assert "<skills>" not in by_task["只读测试"]["sys"]
+        # 4) 仅传 skills=[]:禁用 skill 工具且不注入 <skills> 段落,其余子工具保留
+        assert "skill" not in by_task["禁用技能"]["tools"]
+        assert {"read", "write", "edit", "bash", "codemode", "web_fetch"} <= set(by_task["禁用技能"]["tools"])
+        assert "<skills>" not in by_task["禁用技能"]["sys"]
+    finally:
+        await rm.shutdown()
+        await tm.shutdown()
+

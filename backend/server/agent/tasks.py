@@ -185,6 +185,8 @@ class BackgroundTaskManager:
         catalog,
         settings,
         subagent_id: str | None = None,
+        tools: list[str] | None = None,
+        skills: list[str] | None = None,
     ) -> tuple[str, dict]:
         """专用立即后台登记:父→子会话行锁校验额度与状态 → 同事务建子会话/子 Run/首条消息与任务 → 开闸异步执行。"""
         task_id = BackgroundTask.new_id()
@@ -221,6 +223,8 @@ class BackgroundTaskManager:
                 owner_instance_id=self._instance_id,
                 model=self._subagent_model or getattr(settings, "model", ""),
                 compaction_profile=self._subagent_compaction_profile,
+                allowed_tools=reg.tools,
+                allowed_skills=reg.skills,
                 register_state=self._register_subagent_state,
                 unregister_state=self._unregister_subagent_state,
                 is_cancelled=lambda: handle.cancel_requested,
@@ -254,6 +258,8 @@ class BackgroundTaskManager:
                     owner_instance_id=self._instance_id,
                     subagent_id=subagent_id,
                     sub_run_id=sub_run_id,
+                    tools=tools,
+                    skills=skills,
                     max_concurrent=SUBAGENT_MAX_CONCURRENT,
                     max_per_run=SUBAGENT_MAX_PER_RUN,
                 )

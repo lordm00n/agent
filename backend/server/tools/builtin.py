@@ -1,5 +1,6 @@
 """Built-in tools 组装:per-run 把工具绑到该 session 的 SandboxWorkspace。"""
 
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,7 +24,32 @@ from .web_fetch import make_web_fetch_tool
 from .web_search import make_web_search_tool
 
 
-def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, context: ExecutionContext | None = None) -> ToolRegistry:
+_SUBAGENT_BASE_TOOLS: tuple[str, ...] = (
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "skill",
+    "web_fetch",
+    "codemode",
+)
+
+
+def available_subagent_tool_names(settings=None) -> tuple[str, ...]:
+    """返回当前环境允许 SubAgent 使用的内置工具名集合(单一事实源,不含 sub_agent / a2a_call_agent)。"""
+    names = list(_SUBAGENT_BASE_TOOLS)
+    if settings is not None and getattr(settings, "tavily_api_key", ""):
+        names.insert(names.index("codemode"), "web_search")
+    return tuple(names)
+
+
+def build_registry(
+    workspace: Workspace,
+    catalog: SkillCatalog | None = None,
+    context: ExecutionContext | None = None,
+    *,
+    allowed_tools: Collection[str] | None = None,
+) -> ToolRegistry:
     """组装一个 run 或子实例的 registry:内置工具绑定到该执行者的 workspace 与独立文件版本基线。"""
     base_ctx = context or ExecutionContext(workspace=workspace)
     tracker = base_ctx.file_tracker if isinstance(base_ctx.file_tracker, FileVersionTracker) else FileVersionTracker()
@@ -31,20 +57,27 @@ def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, co
     lock_scope = ctx.session_id or (ctx.sandbox_handle.host_path if ctx.sandbox_handle is not None else "")
     file_guard = FileGuard(workspace, tracker, redis_client=ctx.redis_client, lock_scope=lock_scope)
 
+    allowed = set(allowed_tools) if allowed_tools is not None else None
     dispatcher = ToolDispatcher(ctx)
     reg = ToolRegistry(dispatcher)
-    reg.register(make_read_tool(workspace, file_guard=file_guard))
-    reg.register(make_bash_tool(workspace))
-    reg.register(make_edit_tool(workspace, file_guard=file_guard))
-    reg.register(make_write_tool(workspace, file_guard=file_guard))
-    reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
-    reg.register(make_web_fetch_tool())
+    if allowed is None or "read" in allowed:
+        reg.register(make_read_tool(workspace, file_guard=file_guard))
+    if allowed is None or "bash" in allowed:
+        reg.register(make_bash_tool(workspace))
+    if allowed is None or "edit" in allowed:
+        reg.register(make_edit_tool(workspace, file_guard=file_guard))
+    if allowed is None or "write" in allowed:
+        reg.register(make_write_tool(workspace, file_guard=file_guard))
+    if allowed is None or "skill" in allowed:
+        reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
+    if allowed is None or "web_fetch" in allowed:
+        reg.register(make_web_fetch_tool())
     # 仅配置了 TAVILY_API_KEY 时注入 web_search(Key 仅留后端,沙箱不可见)
     tavily_key = getattr(ctx.settings, "tavily_api_key", "") if ctx.settings is not None else ""
-    if tavily_key:
+    if tavily_key and (allowed is None or "web_search" in allowed):
         reg.register(make_web_search_tool(tavily_key))
     # 仅 Sandbox 模式且非子实例且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
-    if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets:
+    if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets and (allowed is None or "a2a_call_agent" in allowed):
         reg.register(make_a2a_call_agent_tool(ctx))
     # Local 与 Sandbox 主 Run 及 task_wakeup 均注入 sub_agent;子实例与 a2a 禁止
     if (
@@ -53,11 +86,13 @@ def build_registry(workspace: Workspace, catalog: SkillCatalog | None = None, co
         and ctx.task_manager is not None
         and ctx.llm is not None
         and bool(ctx.session_id)
+        and (allowed is None or "sub_agent" in allowed)
     ):
-        reg.register(make_sub_agent_tool(ctx))
+        reg.register(make_sub_agent_tool(ctx, available_tools=available_subagent_tool_names(ctx.settings)))
     # codemode 最后注册:快照含允许嵌套调用的工具(排除自身与 sub_agent,防递归与越权)
-    callable_tools = [t for t in dispatcher.tools.values() if t.name != "sub_agent"]
-    reg.register(make_codemode_tool(workspace, dispatcher, callable_tools))
+    if allowed is None or "codemode" in allowed:
+        callable_tools = [t for t in dispatcher.tools.values() if t.name != "sub_agent"]
+        reg.register(make_codemode_tool(workspace, dispatcher, callable_tools))
     return reg
 
 
