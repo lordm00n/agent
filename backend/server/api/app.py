@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
 from server.agent.tasks import BackgroundTaskManager, TaskUnavailable
-from server.api.routes import a2a, agents, auth, health, local, sessions, skills, tasks
+from server.api.routes import a2a, agents, auth, health, local, models, sessions, skills, tasks
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.deadline import bounded
@@ -140,6 +140,7 @@ def create_app(
     app.state.workspace_root = settings.workspace_root
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(models.router)
     app.include_router(agents.router)
     app.include_router(sessions.router)
     app.include_router(tasks.router)

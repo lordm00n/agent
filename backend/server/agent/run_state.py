@@ -51,3 +51,6 @@ class RunState:
     agents_md_base_hash: str = ""  # run 开始同步后的本地基线 hash
     agents_md_remote_hash: str = ""  # run 开始时的 DB 指针(CAS 期望值)
     suppress_idle_wakeup: bool = False  # 删 session 取消时置 True,防终局回调误触唤醒
+    model: str = ""
+    compaction_profile: object = None
+    llm: object = None

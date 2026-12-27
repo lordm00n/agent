@@ -30,16 +30,57 @@ class Finish:
 StreamEvent = TextDelta | ToolCallDelta | Finish
 
 
+class _BoundModelClient:
+    """绑定单个模型 ID 的轻量视图,复用所属 OpenAIClient 的 provider 连接池。"""
+
+    def __init__(self, parent: "OpenAIClient", client: AsyncOpenAI, upstream_model: str):
+        self._parent = parent
+        self._client = client
+        self._upstream_model = upstream_model
+
+    async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
+        async for event in self._parent._stream_with(self._client, self._upstream_model, messages, tools):
+            yield event
+
+
 class OpenAIClient:
     def __init__(self, settings: Settings):
         self._settings = settings
         self._client = AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url)
+        self._clients_by_provider: dict[str, AsyncOpenAI] = {}
+        default_model = settings.models.get(settings.default_model)
+        if default_model is not None:
+            self._clients_by_provider[default_model.provider] = self._client
+
+    def for_model(self, model_id: str) -> "_BoundModelClient | OpenAIClient":
+        """返回指定模型的可流式客户端;同 provider 复用一个 AsyncOpenAI 连接池。"""
+        cfg = self._settings.models.get(model_id)
+        if cfg is None:
+            return self
+        provider = self._settings.providers.get(cfg.provider)
+        if provider is None:
+            return self
+        client = self._clients_by_provider.get(cfg.provider)
+        if client is None:
+            client = AsyncOpenAI(api_key=provider.api_key, base_url=provider.base_url)
+            self._clients_by_provider[cfg.provider] = client
+        return _BoundModelClient(self, client, cfg.upstream_model)
 
     async def aclose(self) -> None:
-        await self._client.close()
+        closed: set[int] = set()
+        for client in (self._client, *self._clients_by_provider.values()):
+            if id(client) not in closed:
+                closed.add(id(client))
+                await client.close()
 
     async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
+        async for event in self._stream_with(self._client, self._settings.model, messages, tools):
+            yield event
+
+    async def _stream_with(
+        self, client: AsyncOpenAI, model: str, messages: list, tools: list,
+    ) -> AsyncIterator[StreamEvent]:
         # wire 拷贝:剥内部 subtype,context/task_result 加前缀;不改内部列表(重加载不重复包)
         wire = []
         for m in messages:
@@ -49,14 +90,14 @@ class OpenAIClient:
             elif m.get("subtype") == "task_result":
                 w["content"] = f"[后台任务结果回传，非用户本轮发言]\n{m.get('content') or ''}"
             wire.append(w)
-        kwargs = dict(model=self._settings.model, messages=wire, tools=tools or None, stream=True)
+        kwargs = dict(model=model, messages=wire, tools=tools or None, stream=True)
         try:
-            response = await self._client.chat.completions.create(
+            response = await client.chat.completions.create(
                 **kwargs, stream_options={"include_usage": True}
             )
         except Exception:
             # 个别兼容厂商在产出事件前拒绝 include_usage:去掉该参数重试一次
-            response = await self._client.chat.completions.create(**kwargs)
+            response = await client.chat.completions.create(**kwargs)
         finish_reason = None
         total_tokens = None
         async for chunk in response:

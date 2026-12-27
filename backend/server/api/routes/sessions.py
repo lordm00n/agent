@@ -131,6 +131,7 @@ async def start_run(
             content=req.content,
             mode=req.mode,
             workspace_dir=req.workspace_dir,
+            model=req.model,
         )
     )
     disconnect_task = asyncio.create_task(_wait_disconnect(request))
@@ -198,6 +199,7 @@ async def list_sessions(
         SessionSummaryOut(
             id=sess.id, agent_id=sess.agent_id, title=sess.title,
             mode=sess.mode, workspace_dir=sess.workspace_dir,
+            model=(sess.meta or {}).get("model"),
             trigger=sess.trigger,
             parent_session_id=sess.parent_session_id,
             parent_agent_id=sess.parent_agent_id,
@@ -228,6 +230,7 @@ async def get_session_detail(
     return SessionDetailOut(
         id=sess.id, agent_id=sess.agent_id, title=sess.title,
         mode=sess.mode, workspace_dir=sess.workspace_dir,
+        model=(sess.meta or {}).get("model"),
         trigger=sess.trigger,
         parent_session_id=sess.parent_session_id,
         parent_agent_id=sess.parent_agent_id,

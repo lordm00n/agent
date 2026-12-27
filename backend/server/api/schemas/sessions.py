@@ -15,6 +15,7 @@ class CreateRunIn(BaseModel):
     content: str
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
+    model: str | None = None
 
     @field_validator("content")
     @classmethod
@@ -22,6 +23,14 @@ class CreateRunIn(BaseModel):
         if not v.strip():
             raise ValueError("content must not be blank")
         return v
+
+    @field_validator("model")
+    @classmethod
+    def _normalize_model(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        trimmed = v.strip()
+        return trimmed or None
 
 
 class SessionSummaryOut(BaseModel):
@@ -32,6 +41,7 @@ class SessionSummaryOut(BaseModel):
     title: str
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
+    model: str | None = None
     trigger: str = "user"
     parent_session_id: str | None = None
     parent_agent_id: str | None = None
@@ -68,6 +78,7 @@ class SessionDetailOut(BaseModel):
     title: str
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
+    model: str | None = None
     trigger: str = "user"
     parent_session_id: str | None = None
     parent_agent_id: str | None = None

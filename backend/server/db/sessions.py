@@ -21,6 +21,7 @@ async def create_session_and_run(
     mode: str = "sandbox",
     workspace_dir: str | None = None,
     *,
+    model: str | None = None,
     trigger: str = "user",
     parent_session_id: str | None = None,
     parent_agent_id: str | None = None,
@@ -42,6 +43,7 @@ async def create_session_and_run(
         title=title,
         mode=mode,
         workspace_dir=workspace_dir,
+        meta={"model": model} if model else None,
         trigger=trigger,
         parent_session_id=parent_session_id,
         parent_agent_id=parent_agent_id,
@@ -70,6 +72,7 @@ async def create_run(
     prompt: str,
     initial_messages: list,
     *,
+    model: str | None = None,
     trigger: str = "user",
     deliver_task_ids: list[str] | None = None,
     run_id: str | None = None,
@@ -81,6 +84,14 @@ async def create_run(
         # 预检与待投递任务查询可能早已建立旧快照;锁后用当前读复核并取号。
         if await has_running_run(session, sess.id, for_update=True):
             raise SessionBusy("Session already has a running run; wait for it to finish and retry.")
+        if model:
+            locked_sess = await session.get(ChatSession, sess.id)
+            if locked_sess is not None:
+                prev_meta = dict(locked_sess.meta or {})
+                if prev_meta.get("model") != model:
+                    prev_meta["model"] = model
+                    locked_sess.meta = prev_meta
+                    sess.meta = prev_meta
         last = await session.scalar(
             select(Run.seq).where(Run.session_id == sess.id)
             .order_by(Run.seq.desc()).limit(1).with_for_update()

@@ -205,12 +205,16 @@ class RunManager:
         mode: str = "sandbox",
         workspace_dir: str | None = None,
         *,
+        model: str | None = None,
         trigger: str = "user",
         parent_session_id: str | None = None,
         parent_agent_id: str | None = None,
         call_depth: int = 0,
     ):
         """校验归属/串行 → 准备工作区 → 建 run → 后台 task。返回 (session_id, run_id)。"""
+        # 显式传入未知模型在拿锁/准备沙箱前即快速失败(400)。
+        if model is not None:
+            self._resolve_model(model)
         out_session_id = session_id if session_id is not None else ChatSession.new_id()
         started = None
         try:
@@ -226,12 +230,38 @@ class RunManager:
                         call_depth=call_depth,
                     )
                 async with setup.workspace_lease:
-                    started = await self._start_run_locked(setup, content, lease)
+                    started = await self._start_run_locked(setup, content, lease, requested_model=model)
             return started
         except asyncio.CancelledError:
             if started is not None:  # 注册后等待 Redis 解锁时断连,路由还拿不到 ID
                 await self.discard_start(user_id, *started, draft=session_id is None)
             raise
+
+    def _resolve_model(self, requested: str | None, *, session_model: str | None = None):
+        """解析本轮实际使用的 (model_id, upstream_model, compaction_profile, llm)。"""
+        models = self._settings.models if self._settings is not None else {}
+        default_id = (self._settings.default_model if self._settings is not None and self._settings.default_model else self._model)
+
+        def _for_id(model_id: str):
+            llm = self._llm.for_model(model_id) if hasattr(self._llm, "for_model") else self._llm
+            if model_id == default_id:
+                return default_id, self._model, self._compaction_profile, llm
+            cfg = models[model_id]
+            return cfg.id, cfg.upstream_model, cfg.compaction_profile, llm
+
+        if requested is not None:
+            if models:
+                if requested not in models:
+                    raise RunBadRequest(f"模型 {requested!r} 不可用，请刷新模型列表后重新选择。")
+                return _for_id(requested)
+            if requested != default_id:
+                raise RunBadRequest(f"模型 {requested!r} 不可用，请刷新模型列表后重新选择。")
+            return default_id, self._model, self._compaction_profile, self._llm
+
+        if session_model and session_model in models:
+            return _for_id(session_model)
+
+        return default_id, self._model, self._compaction_profile, self._llm
 
     async def _prepare_workspace(self, setup: RunSetup) -> PreparedWorkspace:
         return await prepare_workspace(
@@ -239,7 +269,7 @@ class RunManager:
             local_enabled=self._local_enabled,
         )
 
-    def _registry_for(self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str):
+    def _registry_for(self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str, *, llm=None):
         async def _publish_tool_meta(tool_call_id: str, meta: dict) -> None:
             state = self._runs.get(run_id)
             if state is not None and not state.finished:
@@ -256,15 +286,21 @@ class RunManager:
                 settings=self._settings,
                 a2a_http_client_factory=self._a2a_http_client_factory,
                 redis_client=self._redis,
-                llm=self._llm,
+                llm=llm if llm is not None else self._llm,
                 agents_md_text=prepared.agents_md_text,
                 catalog=prepared.catalog,
                 session_factory=self._factory,
             ),
         )
 
-    async def _start_run_locked(self, setup: RunSetup, content: str, lease) -> tuple[str, str]:
+    async def _start_run_locked(
+        self, setup: RunSetup, content: str, lease, *, requested_model: str | None = None,
+    ) -> tuple[str, str]:
         sid = setup.session_id
+        session_model = (setup.session.meta or {}).get("model") if setup.session is not None else None
+        model_id, upstream_model, compaction_profile, run_llm = self._resolve_model(
+            requested_model, session_model=session_model,
+        )
         prepared = await self._prepare_workspace(setup)
         expanded = expand_skill_commands(content, prepared.catalog)
         prefix = prepared.system_prefix()
@@ -276,7 +312,7 @@ class RunManager:
             await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
                 user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid, prompt=content, messages=messages,
             ))
-        registry = self._registry_for(setup, prepared, run_id)
+        registry = self._registry_for(setup, prepared, run_id, llm=run_llm)
         await self._check_lease(lease)
         self._preparing.discard(asyncio.current_task())
         try:
@@ -288,6 +324,7 @@ class RunManager:
                     initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
                     run = await store.create_run(
                         s, setup.session, prompt=content, initial_messages=initial_msgs,
+                        model=model_id,
                         trigger=setup.trigger, deliver_task_ids=[t.id for t in undelivered] or None,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
                     )
@@ -297,6 +334,7 @@ class RunManager:
                         s, user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid,
                         title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
                         mode=setup.mode, workspace_dir=setup.workspace_dir,
+                        model=model_id,
                         trigger=setup.trigger, parent_session_id=setup.parent_session_id,
                         parent_agent_id=setup.parent_agent_id,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
@@ -305,6 +343,7 @@ class RunManager:
             self._register_and_launch(
                 setup=setup, prepared=prepared, run_id=run.id, prompt=content, registry=registry,
                 messages=messages, seqs=[None] * len(prefix) + setup.history_seqs + initial_seqs,
+                model=upstream_model, compaction_profile=compaction_profile, llm=run_llm,
             )
         except store.SessionGone as exc:
             raise RunNotFound(str(exc)) from exc
@@ -332,6 +371,10 @@ class RunManager:
 
     async def _start_wakeup_run_locked(self, setup: RunSetup, lease) -> str | None:
         sid = setup.session_id
+        session_model = (setup.session.meta or {}).get("model") if setup.session is not None else None
+        _model_id, upstream_model, compaction_profile, run_llm = self._resolve_model(
+            None, session_model=session_model,
+        )
         prepared = await self._prepare_workspace(setup)
         prefix = prepared.system_prefix()
         await self._check_lease(lease)
@@ -348,7 +391,7 @@ class RunManager:
                 if not any(t.status in ("completed", "failed") for t in undelivered):
                     return None
                 tr_msg = task_result_message(undelivered)
-                registry = self._registry_for(setup, prepared, run_id)
+                registry = self._registry_for(setup, prepared, run_id, llm=run_llm)
                 run = await store.create_run(
                     s, setup.session, prompt="", initial_messages=[tr_msg],
                     trigger="task_wakeup", deliver_task_ids=[t.id for t in undelivered],
@@ -357,6 +400,7 @@ class RunManager:
             self._register_and_launch(
                 setup=setup, prepared=prepared, run_id=run.id, prompt="", registry=registry,
                 messages=prefix + setup.history + [tr_msg], seqs=[None] * len(prefix) + setup.history_seqs + initial_seqs,
+                model=upstream_model, compaction_profile=compaction_profile, llm=run_llm,
             )
         except SessionLockConflict:
             raise  # 重新读取会话与未投递任务;重试耗尽由 BackgroundTaskManager 记录异常
@@ -370,7 +414,7 @@ class RunManager:
 
     def _register_and_launch(
         self, *, setup: RunSetup, prepared: PreparedWorkspace, run_id: str, prompt: str, messages: list,
-        seqs: list, registry,
+        seqs: list, registry, model: str | None = None, compaction_profile=None, llm=None,
     ) -> RunState:
         """同步注册 RunState 并拉起后台 _execute task(无 await,紧贴 commit 调用)。"""
         if self._control.shutting_down:
@@ -380,6 +424,9 @@ class RunManager:
             agent_id=setup.agent_id, trigger=setup.trigger, prompt=prompt, messages=messages, seqs=seqs,
             agents_md_workspace=prepared.workspace if prepared.sandbox_handle else None, agents_md_agent_id=setup.agent_id,
             agents_md_base_hash=prepared.agents_md_base, agents_md_remote_hash=prepared.agents_md_remote,
+            model=model or self._model,
+            compaction_profile=compaction_profile if model is not None else self._compaction_profile,
+            llm=llm if llm is not None else self._llm,
         )
         if setup.latest is not None:
             state.boundary_seq = setup.latest.boundary_seq
@@ -470,16 +517,18 @@ class RunManager:
     async def _execute(self, state: RunState) -> None:
         """消费 agent_loop;仅在终局落库后广播终局事件。"""
         registry = state.registry or self._registry
+        run_llm = state.llm if state.llm is not None else self._llm
+        run_model = state.model or self._model
         context = RunContext(
-            state, session_factory=self._factory, llm=self._llm, model=self._model, registry=registry,
-            profile=self._compaction_profile, run_write=self._run_write, publish=self._stream.publish,
+            state, session_factory=self._factory, llm=run_llm, model=run_model, registry=registry,
+            profile=state.compaction_profile, run_write=self._run_write, publish=self._stream.publish,
             owner_instance_id=self._instance_id if self._redis is not None else None,
             task_manager=self._task_manager,
         )
         try:
             async with aclosing(
                 agent_loop(
-                    state.messages, self._llm, registry,
+                    state.messages, run_llm, registry,
                     on_message=context.persist_message, before_request=context.before_request,
                 )
             ) as stream:
