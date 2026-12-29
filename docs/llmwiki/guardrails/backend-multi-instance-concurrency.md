@@ -32,7 +32,7 @@ last_updated: 2026-12-20
 ### 4. 统一数据库时钟与连接池生命周期
 1. **落库业务时间统一用 DB 时钟**:`finished_at`、`updated_at`、`last_used_at`、`applied_at` 等持久化时间必须使用 `func.now()`（或复用同事务 DB 时间）,禁止混用应用本地 `datetime.now()`;SQL 表达式写入会使已加载列过期,脱离异步会话前须按需 `refresh`。
 2. **长连接与等待不占 DB 连接**:鉴权与归属校验后,必须在进入 SSE 推流或等待跨实例取消前释放 DB 连接;所有 SSE 响应必须带 `Cache-Control: no-cache, no-store, no-transform` 与 `X-Accel-Buffering: no`。
-3. **MySQL 连接池与探针有界**:MySQL engine 必须启用有界连接池（`pool_pre_ping`、`pool_recycle`、`pool_size`、`max_overflow`）,`/readyz` 检查 DB/Redis 必须限时且不得把驱动异常或连接串暴露给调用方（运维细节见 `backend/DEPLOYMENT.md`、`docs/arch/sandbox-multi-instance.md`）。
+3. **MySQL 连接池与探针有界**:MySQL engine 必须启用有界连接池（`pool_pre_ping`、`pool_recycle`、`pool_size`、`max_overflow`）,`/readyz` 检查 DB/Redis 必须限时且不得把驱动异常或连接串暴露给调用方（运维细节见 `backend/DEPLOYMENT.md`、`docs/arch/workspace-and-assets.md`）。
 
 ## Context
 
