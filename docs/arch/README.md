@@ -87,7 +87,7 @@ flowchart TB
 
 ### 2.1 后端装配（`server/api/app.py:create_app`）
 
-`create_app` 将以下进程内单例挂在 `app.state`，由 `lifespan` 管理启动与**逆序优雅停机**（先停 Reaper → 依次收尾 `RunManager` 和 `BackgroundTaskManager`（各限时 12s）→ 撤心跳 → 关 storage / llm / redis / engine，各限时 2s）：
+`create_app` 将以下进程内单例挂在 `app.state`，由 `lifespan` 管理启动与**逆序优雅停机**（先停 Reaper → 依次收尾 `RunManager` 和 `BackgroundTaskManager`（各限时 12s）→ 撤心跳 → 刷盘关闭 `telemetry` → 关 storage / llm / redis / engine，各限时 2s）：
 
 | `app.state` 组件 | 位置 | 职责 |
 |---|---|---|
@@ -129,6 +129,7 @@ flowchart TB
 - `[s3]`：`endpoint_url`、`region`、`bucket`、`prefix`、`access_key`、`secret_key`
 - `[a2a]`：`base_url`、`max_depth`（默认 3）
 - `[tools.tavily]`：`api_key`（非空自动注册 `web_search`）
+- `[telemetry]`（可选，默认关闭）：`enabled`、`otlp_endpoint`、`api_key`、`workspace`、`project_name`、`environment`、`service_name`、`service_namespace`、`service_version`、`attribute_mode`（`"opik"` / `"otel"`）、`capture_content`、`max_attr_chars`、`export_batch_size`、`a2a_trust_incoming_trace`；由 `server/telemetry.py` 单点收口 OTel OTLP/HTTP 导出（兼容 Opik）
 
 ## 3. 数据模型与存储分工
 
@@ -198,7 +199,7 @@ erDiagram
 
 | 变更涉及的代码目录 / 主题 | 同步更新的文档与章节 |
 |---|---|
-| `api/app.py`, `settings.py`, `config.example.toml`, `db/models.py`, `auth/`, `llm/`, 新增路由或 Redis/S3 键 | **[README.md](README.md)** §1–§4 |
+| `api/app.py`, `settings.py`, `config.example.toml`, `telemetry.py`, `db/models.py`, `auth/`, `llm/`, 新增路由或 Redis/S3 键 | **[README.md](README.md)** §1–§4 |
 | `agent/runner.py`, `run_start.py`, `run_context.py`, `loop.py`, `compaction.py`, `hooks.py`, `events.py` | **[runtime.md](runtime.md)** §1–§2 |
 | `tools/*`, `tools/codemode/*`, `tools/file_versions.py` | **[runtime.md](runtime.md)** §3 |
 | `agent/tasks.py`, `agent/subagent.py`, `tools/sub_agent.py`, `a2a/*`, `api/routes/{tasks,a2a}.py` | **[runtime.md](runtime.md)** §4 |

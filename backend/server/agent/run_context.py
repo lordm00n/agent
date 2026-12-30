@@ -11,6 +11,7 @@ from server.db import compactions as comp_store
 from server.db import messages as msg_store
 from server.db import sessions as store
 from server.llm.openai_client import Finish, TextDelta
+from server.telemetry import trace_compaction
 
 logger = logging.getLogger(__name__)
 
@@ -137,15 +138,18 @@ class RunContext:
             return
         await self._publish(state, CompactionStartEvent())
         try:
-            segment = [
-                msg_store.message_to_dict(r) for r in rows if state.boundary_seq < r.seq <= candidate
-            ]
-            summary = await self._generate_summary(state.summary, segment)
-            async with self._run_write(state) as s:
-                row = await comp_store.append_compaction(
-                    s, state.session_id, boundary_seq=candidate, summary=summary,
-                    tokens_before=tokens, model=self._model,
-                )
+            with trace_compaction(
+                session_id=state.session_id, run_id=state.run_id, tokens_before=tokens, boundary_seq=candidate,
+            ):
+                segment = [
+                    msg_store.message_to_dict(r) for r in rows if state.boundary_seq < r.seq <= candidate
+                ]
+                summary = await self._generate_summary(state.summary, segment)
+                async with self._run_write(state) as s:
+                    row = await comp_store.append_compaction(
+                        s, state.session_id, boundary_seq=candidate, summary=summary,
+                        tokens_before=tokens, model=self._model,
+                    )
         except Exception as e:
             logger.exception("compaction failed for run %s", state.run_id)
             raise RuntimeError(f"compaction failed: {e}") from e

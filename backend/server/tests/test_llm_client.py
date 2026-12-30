@@ -152,3 +152,57 @@ async def test_create_receives_messages_and_tools(monkeypatch):
     assert captured["tools"] == tools
     assert captured["stream"] is True
     assert captured["stream_options"] == {"include_usage": True}
+
+
+# 细分 usage 与 response_model:解析 prompt/completion/cached/reasoning token 并透传到 Finish 与 LLM Span
+async def test_stream_extracts_detailed_usage_and_emits_llm_span(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from server.settings import TelemetryConfig
+    from server.telemetry import configure_telemetry, shutdown_telemetry
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handle = configure_telemetry(
+        TelemetryConfig(enabled=True, otlp_endpoint="http://opik.test/v1/traces"),
+        tracer_provider=provider,
+    )
+    try:
+        client = OpenAIClient(SETTINGS)
+        usage = NS(
+            total_tokens=150,
+            prompt_tokens=100,
+            completion_tokens=50,
+            prompt_tokens_details=NS(cached_tokens=30),
+            completion_tokens_details=NS(reasoning_tokens=12),
+        )
+        chunks = [
+            NS(model="gpt-4o-mini-2026", choices=[NS(delta=NS(content="ok", tool_calls=None), finish_reason=None)], usage=None),
+            NS(model="gpt-4o-mini-2026", choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason="stop")], usage=None),
+            NS(model="gpt-4o-mini-2026", choices=[], usage=usage),
+        ]
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake_create(chunks))
+        events = [e async for e in client.stream([{"role": "user", "content": "hi"}], [])]
+    finally:
+        shutdown_telemetry(handle)
+
+    assert events[-1] == Finish(
+        reason="stop",
+        total_tokens=150,
+        input_tokens=100,
+        output_tokens=50,
+        cache_read_tokens=30,
+        reasoning_tokens=12,
+        response_model="gpt-4o-mini-2026",
+    )
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].name == "chat gpt-4o-mini"
+    assert spans[0].attributes["gen_ai.usage.input_tokens"] == 100
+    assert spans[0].attributes["gen_ai.usage.output_tokens"] == 50
+    assert spans[0].attributes["gen_ai.usage.cache_read.input_tokens"] == 30
+    assert spans[0].attributes["gen_ai.usage.reasoning.output_tokens"] == 12
+    assert spans[0].attributes["gen_ai.response.model"] == "gpt-4o-mini-2026"
+    assert spans[0].attributes["gen_ai.response.time_to_first_chunk"] >= 0.0

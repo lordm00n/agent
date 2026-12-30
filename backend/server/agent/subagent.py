@@ -24,6 +24,7 @@ from server.db.messages import RunInactive
 from server.db.session_lock import SessionGone
 from server.skills.loader import SkillCatalog
 from server.skills.prompt import render_skills_section
+from server.telemetry import trace_subagent
 from server.tools.builtin import available_subagent_tool_names, build_registry
 from server.tools.dispatcher import ExecutionContext
 from server.tools.file_versions import FileVersionTracker
@@ -255,62 +256,72 @@ async def run_subagent(
     if register_state is not None:
         register_state(state)
     lease_cm = sandbox_handle.lease() if sandbox_handle is not None else nullcontext()
-    try:
-        async with lease_cm:
-            async with aclosing(
-                agent_loop(
-                    state.messages,
-                    llm,
-                    child_registry,
-                    max_turns=SUBAGENT_MAX_TURNS,
-                    on_message=sub_ctx.persist_message,
-                    before_request=sub_ctx.before_request,
-                )
-            ) as stream:
-                async for ev in stream:
-                    if isinstance(ev, TextDeltaEvent):
-                        await run_stream.publish(state, ev)
-                        if ev.content and last_action == "已派发":
-                            await _update_action("正在生成回复")
-                    elif isinstance(ev, ToolStartEvent):
-                        await run_stream.publish(state, ev)
-                        await _update_action(_format_last_action(ev.name, ev.args))
-                    elif isinstance(ev, ToolEndEvent):
-                        await run_stream.publish(state, ev)
-                    elif isinstance(ev, ErrorEvent):
-                        await _finish_sub_run("failed", ev, error=ev.message)
-                        raise RuntimeError(ev.message)
-                    elif isinstance(ev, DoneEvent):
-                        raw_output = _extract_final_output(state.messages)
-                        if not raw_output:
-                            msg = "子任务结束时未返回有效答复"
-                            await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
-                            raise RuntimeError(msg)
-                        await _finish_sub_run("completed", ev)
-                        output, truncated = _truncate_text(raw_output, SUBAGENT_MAX_OUTPUT_CHARS)
-                        return {
-                            "subagent_id": subagent_id,
-                            "output": output,
-                            "truncated": truncated,
-                        }
-                    else:
-                        await run_stream.publish(state, ev)
-        msg = "子任务异常提前终止"
-        await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
-        raise RuntimeError(msg)
-    except _SubRunRevoked:
-        state.finished = True
-        raise RuntimeError("subagent run revoked") from None
-    except asyncio.CancelledError:
-        if is_cancelled is not None and is_cancelled():
-            await _finish_sub_run("cancelled", CancelledEvent())
-        else:
-            await _finish_sub_run("interrupted", ErrorEvent(message="server shutdown"), error="server shutdown")
-        raise
-    except Exception as exc:
-        if not state.finished:
-            await _finish_sub_run("failed", ErrorEvent(message=str(exc)), error=str(exc))
-        raise
-    finally:
-        if unregister_state is not None:
-            unregister_state(sub_run_id)
+    with trace_subagent(
+        name=name, subagent_id=subagent_id, sub_run_id=sub_run_id,
+        task_id=task_id, turn=turn, agent_id=agent_id,
+    ) as sub_trace:
+        try:
+            async with lease_cm:
+                async with aclosing(
+                    agent_loop(
+                        state.messages,
+                        llm,
+                        child_registry,
+                        max_turns=SUBAGENT_MAX_TURNS,
+                        on_message=sub_ctx.persist_message,
+                        before_request=sub_ctx.before_request,
+                    )
+                ) as stream:
+                    async for ev in stream:
+                        if isinstance(ev, TextDeltaEvent):
+                            await run_stream.publish(state, ev)
+                            if ev.content and last_action == "已派发":
+                                await _update_action("正在生成回复")
+                        elif isinstance(ev, ToolStartEvent):
+                            await run_stream.publish(state, ev)
+                            await _update_action(_format_last_action(ev.name, ev.args))
+                        elif isinstance(ev, ToolEndEvent):
+                            await run_stream.publish(state, ev)
+                        elif isinstance(ev, ErrorEvent):
+                            sub_trace.finish(error=ev.message)
+                            await _finish_sub_run("failed", ev, error=ev.message)
+                            raise RuntimeError(ev.message)
+                        elif isinstance(ev, DoneEvent):
+                            raw_output = _extract_final_output(state.messages)
+                            if not raw_output:
+                                msg = "子任务结束时未返回有效答复"
+                                sub_trace.finish(error=msg)
+                                await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
+                                raise RuntimeError(msg)
+                            await _finish_sub_run("completed", ev)
+                            output, truncated = _truncate_text(raw_output, SUBAGENT_MAX_OUTPUT_CHARS)
+                            sub_trace.finish(output)
+                            return {
+                                "subagent_id": subagent_id,
+                                "output": output,
+                                "truncated": truncated,
+                            }
+                        else:
+                            await run_stream.publish(state, ev)
+            msg = "子任务异常提前终止"
+            sub_trace.finish(error=msg)
+            await _finish_sub_run("failed", ErrorEvent(message=msg), error=msg)
+            raise RuntimeError(msg)
+        except _SubRunRevoked:
+            state.finished = True
+            sub_trace.finish(error="subagent run revoked")
+            raise RuntimeError("subagent run revoked") from None
+        except asyncio.CancelledError:
+            if is_cancelled is not None and is_cancelled():
+                await _finish_sub_run("cancelled", CancelledEvent())
+            else:
+                await _finish_sub_run("interrupted", ErrorEvent(message="server shutdown"), error="server shutdown")
+            raise
+        except Exception as exc:
+            sub_trace.finish(error=str(exc))
+            if not state.finished:
+                await _finish_sub_run("failed", ErrorEvent(message=str(exc)), error=str(exc))
+            raise
+        finally:
+            if unregister_state is not None:
+                unregister_state(sub_run_id)

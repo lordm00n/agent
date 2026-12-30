@@ -30,6 +30,7 @@ from server.db.session_lock import SessionLockConflict, locked_session, retry_lo
 from server.sandbox.manager import SandboxManager, local_sandbox_manager
 from server.settings import load_settings
 from server.skills.expand import expand_skill_commands
+from server.telemetry import trace_run
 from server.tools.builtin import build_registry
 from server.tools.dispatcher import ExecutionContext
 
@@ -210,6 +211,7 @@ class RunManager:
         parent_session_id: str | None = None,
         parent_agent_id: str | None = None,
         call_depth: int = 0,
+        parent_trace_ctx: object = None,
     ):
         """校验归属/串行 → 准备工作区 → 建 run → 后台 task。返回 (session_id, run_id)。"""
         # 显式传入未知模型在拿锁/准备沙箱前即快速失败(400)。
@@ -230,7 +232,9 @@ class RunManager:
                         call_depth=call_depth,
                     )
                 async with setup.workspace_lease:
-                    started = await self._start_run_locked(setup, content, lease, requested_model=model)
+                    started = await self._start_run_locked(
+                        setup, content, lease, requested_model=model, parent_trace_ctx=parent_trace_ctx,
+                    )
             return started
         except asyncio.CancelledError:
             if started is not None:  # 注册后等待 Redis 解锁时断连,路由还拿不到 ID
@@ -294,7 +298,7 @@ class RunManager:
         )
 
     async def _start_run_locked(
-        self, setup: RunSetup, content: str, lease, *, requested_model: str | None = None,
+        self, setup: RunSetup, content: str, lease, *, requested_model: str | None = None, parent_trace_ctx=None,
     ) -> tuple[str, str]:
         sid = setup.session_id
         session_model = (setup.session.meta or {}).get("model") if setup.session is not None else None
@@ -344,6 +348,7 @@ class RunManager:
                 setup=setup, prepared=prepared, run_id=run.id, prompt=content, registry=registry,
                 messages=messages, seqs=[None] * len(prefix) + setup.history_seqs + initial_seqs,
                 model=upstream_model, compaction_profile=compaction_profile, llm=run_llm,
+                parent_trace_ctx=parent_trace_ctx,
             )
         except store.SessionGone as exc:
             raise RunNotFound(str(exc)) from exc
@@ -414,7 +419,7 @@ class RunManager:
 
     def _register_and_launch(
         self, *, setup: RunSetup, prepared: PreparedWorkspace, run_id: str, prompt: str, messages: list,
-        seqs: list, registry, model: str | None = None, compaction_profile=None, llm=None,
+        seqs: list, registry, model: str | None = None, compaction_profile=None, llm=None, parent_trace_ctx=None,
     ) -> RunState:
         """同步注册 RunState 并拉起后台 _execute task(无 await,紧贴 commit 调用)。"""
         if self._control.shutting_down:
@@ -427,6 +432,8 @@ class RunManager:
             model=model or self._model,
             compaction_profile=compaction_profile if model is not None else self._compaction_profile,
             llm=llm if llm is not None else self._llm,
+            mode=setup.mode,
+            parent_trace_ctx=parent_trace_ctx,
         )
         if setup.latest is not None:
             state.boundary_seq = setup.latest.boundary_seq
@@ -525,36 +532,56 @@ class RunManager:
             owner_instance_id=self._instance_id if self._redis is not None else None,
             task_manager=self._task_manager,
         )
-        try:
-            async with aclosing(
-                agent_loop(
-                    state.messages, run_llm, registry,
-                    on_message=context.persist_message, before_request=context.before_request,
-                )
-            ) as stream:
-                async for event in stream:
-                    if isinstance(event, DoneEvent):
-                        await self._finish_and_publish(state, "completed", event)
-                        return
-                    if isinstance(event, ErrorEvent):
-                        await self._finish_and_publish(state, "failed", event, error=event.message)
-                        return
-                    await self._stream.publish(state, event)
-        except _RunRevoked:
-            # 终局由 DB 的胜方决定,缺帧由订阅方按 Stream 尾号补,旧属主不得再发一帧。
-            state.finished = True
-            await self._unregister(state)
-        except asyncio.CancelledError:
-            if state.shutdown_requested:
+        run_error: str | None = None
+        with trace_run(state, mode=state.mode, parent_context=state.parent_trace_ctx) as run_trace:
+            try:
+                async with aclosing(
+                    agent_loop(
+                        state.messages, run_llm, registry,
+                        on_message=context.persist_message, before_request=context.before_request,
+                    )
+                ) as stream:
+                    async for event in stream:
+                        if isinstance(event, DoneEvent):
+                            await self._finish_and_publish(state, "completed", event)
+                            return
+                        if isinstance(event, ErrorEvent):
+                            run_error = event.message
+                            await self._finish_and_publish(state, "failed", event, error=event.message)
+                            return
+                        await self._stream.publish(state, event)
+            except _RunRevoked:
+                # 终局由 DB 的胜方决定,缺帧由订阅方按 Stream 尾号补,旧属主不得再发一帧。
+                state.finished = True
+                await self._unregister(state)
+            except asyncio.CancelledError:
+                if state.shutdown_requested:
+                    run_error = "server shutdown"
+                    await self._finish_and_publish(
+                        state, "interrupted", ErrorEvent(message="server shutdown"), error="server shutdown"
+                    )
+                else:
+                    await self._finish_and_publish(state, "cancelled", CancelledEvent())
+            except Exception as e:  # agent_loop 通常已把异常转 ErrorEvent,这里是最后防线
+                run_error = str(e)
                 await self._finish_and_publish(
-                    state, "interrupted", ErrorEvent(message="server shutdown"), error="server shutdown"
+                    state, "failed", ErrorEvent(message=f"agent loop failed: {e}"), error=str(e)
                 )
-            else:
-                await self._finish_and_publish(state, "cancelled", CancelledEvent())
-        except Exception as e:  # agent_loop 通常已把异常转 ErrorEvent,这里是最后防线
-            await self._finish_and_publish(
-                state, "failed", ErrorEvent(message=f"agent loop failed: {e}"), error=str(e)
-            )
+            finally:
+                last_output = next(
+                    (
+                        m["content"]
+                        for m in reversed(state.messages)
+                        if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip()
+                    ),
+                    None,
+                )
+                run_trace.finish(
+                    state.final_status or ("failed" if run_error else "completed"),
+                    error=run_error,
+                    output=last_output,
+                    max_turns_exceeded=is_max_turns_error(run_error),
+                )
 
     async def _finish_and_publish(self, state: RunState, status: str, event: AgentEvent, error=None) -> None:
         """终局入口:同一 run 只创建一次独立收尾 task 并 shield 等待(第一终局者胜)。"""

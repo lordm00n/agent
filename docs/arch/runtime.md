@@ -71,6 +71,7 @@ sequenceDiagram
 - **上下文压缩**（`agent/compaction.py`）：仅当模型配置了 `context_window` 时启用。估算以保留段内最新带 `usage_tokens` 且晚于最新检查点的 assistant 为锚点，后续用本地估算（ASCII 4 字/token，非 ASCII 1 字/token）；切点按完整片段回累 `keep_recent_tokens`，**绝不拆分 `tool_calls` 与其 `tool` 结果**；摘要请求直调 `llm.stream` 不经过 `agent_loop`。
 - **进程内 Hook**（`agent/hooks.py`）：支持 `before_session_start`（新会话首次运行，可按 `BEFORE_USER` / `AFTER_USER` 注入 `subtype="context"` 消息）和 `run_done`（终局落库后、终局事件发出前）；串行分发、单 handler 默认 5s 超时、fail-open（不吞 `CancelledError`）。
 - **失控与截断保护**（`agent/loop.py`）：`finish_reason == "length"` 时绝不执行可能截断的工具参数，统一回填 `TRUNCATED_ERROR` 让模型重发；超过 `max_turns=30` 触发失败终局，同时取消本会话运行中的后台任务并抑制空闲唤醒。
+- **OTel 观测与运行时评测**（`server/telemetry.py`）：默认关闭（no-op）；开启后按 4 个 `InstrumentationScope`（`agent.runtime` / `agent.llm` / `agent.tools` / `agent.a2a`）经 OTLP/HTTP 上报至 Opik 或 Collector。`RunManager._execute` 显式用空 `Context()` 建 Root Span 并按 `thread_id=session_id` 聚合多轮与 `task_wakeup`；`OpenAIClient._stream_with`、`ToolDispatcher._invoke`（含 `codemode` 嵌套与 5s `adopt` 转后台真实耗时）、`run_subagent` 与 A2A W3C `traceparent` 自动串联同一 Trace，终局上报 `gen_ai.evaluation.result` 事件。
 
 ## 3. 工具分发、CodeMode 与共享文件写保护
 

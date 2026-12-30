@@ -18,6 +18,7 @@ from server.api.deps import get_a2a_user
 from server.db import agents as agent_store
 from server.db import skills as skill_store
 from server.db.models import User
+from server.telemetry import extract_trace_context
 
 router = APIRouter(prefix="/a2a/agents")
 
@@ -57,6 +58,7 @@ async def handle_jsonrpc(
     session_factory = request.app.state.session_factory
     run_manager = request.app.state.run_manager
 
+    parent_trace_ctx = extract_trace_context(request.headers)
     try:
         if method == "message/stream":
             stream = await start_message_stream(
@@ -66,6 +68,7 @@ async def handle_jsonrpc(
                 agent_id=agent_id,
                 params=params,
                 max_depth=settings.a2a_max_depth,
+                parent_trace_ctx=parent_trace_ctx,
             )
             return StreamingResponse(
                 stream,
@@ -84,6 +87,7 @@ async def handle_jsonrpc(
                 agent_id=agent_id,
                 params=params,
                 max_depth=settings.a2a_max_depth,
+                parent_trace_ctx=parent_trace_ctx,
             )
             return JSONResponse(content=payload)
         if method == "tasks/get":

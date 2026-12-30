@@ -246,6 +246,71 @@ def test_load_settings_tavily_api_key(monkeypatch, patch_config):
     assert load_settings().tavily_api_key == "tvly-dev-secret"
 
 
+# 遥测 [telemetry] 配置:缺省关闭且具合理默认值,完整配置与环境变量插值正确解析,非法枚举/阈值报错
+def test_load_settings_telemetry_config(monkeypatch, patch_config):
+    s = load_settings()
+    assert s.telemetry.enabled is False
+    assert s.telemetry.otlp_endpoint == ""
+    assert s.telemetry.project_name == "agent"
+    assert s.telemetry.environment == "dev"
+    assert s.telemetry.service_name == "agent-backend"
+    assert s.telemetry.service_namespace == "agent"
+    assert s.telemetry.attribute_mode == "opik"
+    assert s.telemetry.capture_content is True
+    assert s.telemetry.max_attr_chars == 32768
+    assert s.telemetry.export_batch_size == 128
+    assert s.telemetry.a2a_trust_incoming_trace is True
+
+    monkeypatch.setenv("OPIK_OTLP_ENDPOINT", "https://www.comet.com/opik/api/v1/private/otel/v1/traces")
+    monkeypatch.setenv("OPIK_API_KEY", "opik-secret-key")
+    monkeypatch.setenv("OPIK_WORKSPACE", "my-ws")
+    patch_config({
+        "telemetry": {
+            "enabled": True,
+            "otlp_endpoint": "${OPIK_OTLP_ENDPOINT}",
+            "api_key": "${OPIK_API_KEY}",
+            "workspace": "${OPIK_WORKSPACE}",
+            "project_name": "superagent",
+            "environment": "prod",
+            "service_name": "agent-api",
+            "service_namespace": "dsh",
+            "service_version": "1.2.3",
+            "attribute_mode": "otel",
+            "capture_content": False,
+            "max_attr_chars": 4096,
+            "export_batch_size": 64,
+            "a2a_trust_incoming_trace": False,
+        }
+    })
+    s2 = load_settings()
+    assert s2.telemetry.enabled is True
+    assert s2.telemetry.otlp_endpoint == "https://www.comet.com/opik/api/v1/private/otel/v1/traces"
+    assert s2.telemetry.api_key == "opik-secret-key"
+    assert s2.telemetry.workspace == "my-ws"
+    assert s2.telemetry.project_name == "superagent"
+    assert s2.telemetry.environment == "prod"
+    assert s2.telemetry.service_name == "agent-api"
+    assert s2.telemetry.service_namespace == "dsh"
+    assert s2.telemetry.service_version == "1.2.3"
+    assert s2.telemetry.attribute_mode == "otel"
+    assert s2.telemetry.capture_content is False
+    assert s2.telemetry.max_attr_chars == 4096
+    assert s2.telemetry.export_batch_size == 64
+    assert s2.telemetry.a2a_trust_incoming_trace is False
+
+    patch_config({"telemetry": {"attribute_mode": "invalid"}})
+    with pytest.raises(ValueError, match="telemetry.attribute_mode"):
+        load_settings()
+
+    patch_config({"telemetry": {"attribute_mode": "opik", "max_attr_chars": 10}})
+    with pytest.raises(ValueError, match="telemetry.max_attr_chars"):
+        load_settings()
+
+    patch_config({"telemetry": {"max_attr_chars": 1024, "export_batch_size": 0}})
+    with pytest.raises(ValueError, match="telemetry.export_batch_size"):
+        load_settings()
+
+
 # 仓库自带的 config.example.toml 模板本身必须能配合 4 个必填环境变量直接通过加载校验
 def test_config_example_toml_is_valid():
     example = Path(__file__).resolve().parents[2] / "config.example.toml"
@@ -254,3 +319,4 @@ def test_config_example_toml_is_valid():
     assert s.compaction_profile == CompactionProfile(128000, 16384, 20000)
     assert s.open_sandbox_domain == "localhost:8080"
     assert s.tavily_api_key == ""
+    assert s.telemetry.enabled is False

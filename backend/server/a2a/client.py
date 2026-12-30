@@ -11,6 +11,8 @@ from a2a.compat.v0_3.jsonrpc_transport import CompatJsonRpcTransport
 from a2a.types import CancelTaskRequest, Message, Part, Role, SendMessageRequest, TaskState
 from google.protobuf.struct_pb2 import Struct
 
+from server.telemetry import inject_trace_headers, record_a2a_attrs
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
@@ -53,7 +55,13 @@ async def stream_agent_task(
         metadata=meta_struct if metadata else None,
     )
     req = SendMessageRequest(message=msg)
-    call_ctx = ClientCallContext(service_parameters={"Authorization": f"Bearer {bearer_token}"})
+    call_headers = inject_trace_headers({"Authorization": f"Bearer {bearer_token}"})
+    call_ctx = ClientCallContext(service_parameters=call_headers)
+    record_a2a_attrs(
+        method="message/stream",
+        message_id=msg.message_id,
+        call_depth=(metadata or {}).get("call_depth"),
+    )
 
     client = httpx_client_factory() if httpx_client_factory is not None else httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT)
     transport = CompatJsonRpcTransport(client, agent_card=None, url=endpoint_url, is_shared_httpx=True)
@@ -122,6 +130,7 @@ async def stream_agent_task(
                 logger.warning("A2A tasks/cancel failed for task %s", resolved_task_id, exc_info=True)
         raise
     finally:
+        record_a2a_attrs(task_id=resolved_task_id or None, state=final_status)
         await client.aclose()
 
     return {

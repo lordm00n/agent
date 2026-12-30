@@ -136,6 +136,7 @@ async def _start_a2a_run(
     agent_id: str,
     params: dict,
     max_depth: int,
+    parent_trace_ctx: object = None,
 ) -> tuple[str, str]:
     prompt, context_id, call_depth, parent_session_id, parent_agent_id = parse_send_params(params, max_depth=max_depth)
     try:
@@ -149,6 +150,7 @@ async def _start_a2a_run(
             parent_session_id=parent_session_id,
             parent_agent_id=parent_agent_id,
             call_depth=call_depth,
+            parent_trace_ctx=parent_trace_ctx,
         )
     except RunBadRequest as exc:
         raise A2AProtocolError(ERR_INVALID_PARAMS, str(exc)) from None
@@ -180,9 +182,11 @@ async def handle_message_send(
     agent_id: str,
     params: dict,
     max_depth: int,
+    parent_trace_ctx: object = None,
 ) -> dict:
     session_id, run_id = await _start_a2a_run(
         run_manager, user_id=user_id, agent_id=agent_id, params=params, max_depth=max_depth,
+        parent_trace_ctx=parent_trace_ctx,
     )
     chunks: list[str] = []
     async for _seq, event in run_manager.subscribe(run_id, 0):
@@ -204,10 +208,12 @@ async def start_message_stream(
     agent_id: str,
     params: dict,
     max_depth: int,
+    parent_trace_ctx: object = None,
 ) -> AsyncIterator[str]:
     """鉴权与建 run 完成后立刻释放 DB 连接,再返回 SSE 异步生成器;首帧固定下发 Task(working, contextId)。"""
     session_id, run_id = await _start_a2a_run(
         run_manager, user_id=user_id, agent_id=agent_id, params=params, max_depth=max_depth,
+        parent_trace_ctx=parent_trace_ctx,
     )
 
     def _sse(result: Any) -> str:

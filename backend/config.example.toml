@@ -97,3 +97,25 @@ max_depth = 3
 [tools.tavily]
 # 非空时自动注册 web_search 工具，仅后端持有
 api_key = "${TAVILY_API_KEY:-}"
+
+# ---------------- 观测与评测 (OpenTelemetry / Opik，可选) ----------------
+[telemetry]
+enabled = false
+# OTLP/HTTP Traces 端点（Opik Cloud: https://www.comet.com/opik/api/v1/private/otel/v1/traces；自托管: http://localhost:5173/api/v1/private/otel/v1/traces）
+otlp_endpoint = "${OPIK_OTLP_ENDPOINT:-}"
+# Opik API Key（直放 Authorization header，无 Bearer 前缀；自托管可留空）
+api_key = "${OPIK_API_KEY:-}"
+# Comet Cloud 工作区名（自托管可留空）
+workspace = "${OPIK_WORKSPACE:-}"
+project_name = "agent"
+environment = "dev"
+service_name = "agent-backend"
+service_namespace = "agent"
+# "opik": 业务属性写 opik.metadata.app.* 防污染 Input；"otel": 写原生 app.*（配合 Collector transform）
+attribute_mode = "opik"
+# false 时不记录对话正文与工具参数/结果，仅留元数据与 token 用量
+capture_content = true
+max_attr_chars = 32768
+export_batch_size = 128
+# true: A2A 服务端续接父 Trace；false: 新起 Root Span 并用 Span Link 关联
+a2a_trust_incoming_trace = true

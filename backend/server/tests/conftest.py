@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session
 
 from server.db.base import init_db
 
-_OPTIONAL_SECRET_ENVS = ("OPEN_SANDBOX_API_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY", "TAVILY_API_KEY")
+_OPTIONAL_SECRET_ENVS = (
+    "OPEN_SANDBOX_API_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY", "TAVILY_API_KEY",
+    "OPIK_OTLP_ENDPOINT", "OPIK_API_KEY", "OPIK_WORKSPACE",
+)
 
 
 def _toml_key(key: str) -> str:

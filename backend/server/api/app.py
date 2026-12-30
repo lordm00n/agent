@@ -1,5 +1,6 @@
 """App factory:装配路由与依赖,不含业务逻辑。"""
 
+import asyncio
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -19,6 +20,7 @@ from server.liveness import InstanceLiveness, generate_instance_id
 from server.llm.openai_client import OpenAIClient
 from server.settings import Settings, load_settings
 from server.storage.s3 import S3ObjectStorage
+from server.telemetry import configure_telemetry, shutdown_telemetry
 
 logger = logging.getLogger(__name__)
 MANAGER_SHUTDOWN_SECONDS = 12  # manager 内部默认等 10 秒,另给 DB 兜底收尾时间
@@ -58,6 +60,7 @@ def create_app(
     redis_client=None,
     instance_id: str | None = None,
     a2a_http_client_factory=None,
+    tracer_provider=None,
 ) -> FastAPI:
     """Wire the app; llm/registry/session_factory/sessions_store/sandbox_manager/storage/hook_registry/redis_client injectable for tests."""
     settings = settings or load_settings()
@@ -68,11 +71,14 @@ def create_app(
     owns_redis = redis_client is None
     shared_redis = redis_client if redis_client is not None else redis_from_url(settings.redis_url, socket_connect_timeout=2)
     resolved_instance_id = instance_id or generate_instance_id()
+    telemetry_handle = configure_telemetry(
+        settings.telemetry, instance_id=resolved_instance_id, tracer_provider=tracer_provider,
+    )
 
     @asynccontextmanager
     async def _lifespan(app_inst: FastAPI):
         state = app_inst.state
-        # 逆序清理:先停巡检,两类工作收尾后再撤心跳、关连接。启动或某步清理失败也继续。
+        # 逆序清理:先停巡检,两类工作收尾后再撤心跳、刷 telemetry、关连接。启动或某步清理失败也继续。
         async with AsyncExitStack() as stack:
             if owned_engine is not None:
                 stack.push_async_callback(_shutdown_step, "engine", owned_engine.dispose)
@@ -82,6 +88,9 @@ def create_app(
                 stack.push_async_callback(_shutdown_step, "llm", state.llm.aclose)
             if storage is None and state.storage is not None:
                 stack.push_async_callback(_shutdown_step, "storage", state.storage.aclose)
+            stack.push_async_callback(
+                _shutdown_step, "telemetry", lambda: asyncio.to_thread(shutdown_telemetry, telemetry_handle),
+            )
             stack.push_async_callback(_shutdown_step, "heartbeat", state.liveness.stop)
             stack.push_async_callback(_shutdown_step, "task_manager", state.task_manager.shutdown, MANAGER_SHUTDOWN_SECONDS)
             stack.push_async_callback(_shutdown_step, "run_manager", state.run_manager.shutdown, MANAGER_SHUTDOWN_SECONDS)

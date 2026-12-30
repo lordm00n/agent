@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from server.agent.context import backgrounded_placeholder
 from server.sandbox.manager import SandboxHandle
+from server.telemetry import trace_tool
 
 ExecutionMode = Literal["parallel", "sequential"]
 
@@ -158,14 +159,17 @@ class ToolDispatcher:
         try:
             if tool.execution_mode == "sequential":
                 async with self._sequential_lock:
-                    return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id)
-            return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id)
+                    return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id, source=effective_source)
+            return await self._invoke(tool, args, should_bg=should_bg, tool_call_id=tool_call_id, source=effective_source)
         except Exception as e:
             return ToolOutcome(ok=False, error=f"tool {name} failed: {e}")
 
-    async def _invoke(self, tool: Tool, args: dict, *, should_bg: bool, tool_call_id: str | None) -> ToolOutcome:
+    async def _invoke(
+        self, tool: Tool, args: dict, *, should_bg: bool, tool_call_id: str | None, source: str = "llm",
+    ) -> ToolOutcome:
         latest_meta: dict | None = None
         adopted_task_id: str | None = None
+        active_trace: list = []
 
         async def _report_meta(meta: dict) -> None:
             nonlocal latest_meta
@@ -178,11 +182,18 @@ class ToolDispatcher:
         async def _run(handle: SandboxHandle | None = None):
             token = current_tool_meta_cb.set(_report_meta)
             call_token = current_tool_call_id.set(tool_call_id)
-            try:
-                return await _call(tool, args, handle)
-            finally:
-                current_tool_call_id.reset(call_token)
-                current_tool_meta_cb.reset(token)
+            with trace_tool(tool.name, args, tool_call_id=tool_call_id, source=source) as tt:
+                active_trace.append(tt)
+                try:
+                    val = await _call(tool, args, handle)
+                    tt.record_result(True, value=getattr(val, "payload", val))
+                    return val
+                except Exception as exc:
+                    tt.record_result(False, error=str(exc))
+                    raise
+                finally:
+                    current_tool_call_id.reset(call_token)
+                    current_tool_meta_cb.reset(token)
 
         if not should_bg:
             try:
@@ -224,6 +235,8 @@ class ToolDispatcher:
                 meta=meta_snapshot,
             )
             adopted_task_id = task_id
+            if active_trace:
+                active_trace[0].mark_backgrounded(task_id)
             if latest_meta is not None and latest_meta != meta_snapshot:
                 await self.context.task_manager.update_meta(task_id, latest_meta)
         except BaseException:

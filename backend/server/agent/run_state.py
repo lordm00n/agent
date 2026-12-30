@@ -54,3 +54,5 @@ class RunState:
     model: str = ""
     compaction_profile: object = None
     llm: object = None
+    mode: str = "sandbox"
+    parent_trace_ctx: object = None  # 入站 W3C 上下文(仅进程内临时传递,不落库)

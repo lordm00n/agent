@@ -23,7 +23,7 @@ DEFAULT_MYSQL_POOL_OPTIONS: dict[str, int | bool] = {
 _ENV_REF_RE = re.compile(r"\$\$\{|\$\{([^}]*)\}")
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-_TOP_SECTIONS = frozenset({"server", "database", "redis", "auth", "llm", "sandbox", "s3", "a2a", "tools"})
+_TOP_SECTIONS = frozenset({"server", "database", "redis", "auth", "llm", "sandbox", "s3", "a2a", "tools", "telemetry"})
 _SERVER_KEYS = frozenset({"host", "port", "enable_local_mode", "workspace_root"})
 _DATABASE_KEYS = frozenset({"url", "pool_pre_ping", "pool_recycle", "pool_size", "max_overflow"})
 _REDIS_KEYS = frozenset({"url"})
@@ -40,6 +40,11 @@ _S3_KEYS = frozenset({"endpoint_url", "region", "bucket", "prefix", "access_key"
 _A2A_KEYS = frozenset({"base_url", "max_depth"})
 _TOOLS_KEYS = frozenset({"tavily"})
 _TAVILY_KEYS = frozenset({"api_key"})
+_TELEMETRY_KEYS = frozenset({
+    "enabled", "otlp_endpoint", "api_key", "workspace", "project_name", "environment",
+    "service_name", "service_namespace", "service_version", "attribute_mode",
+    "capture_content", "max_attr_chars", "export_batch_size", "a2a_trust_incoming_trace",
+})
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,34 @@ class ModelConfig:
     provider: str
     upstream_model: str
     compaction_profile: CompactionProfile | None = None
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """OpenTelemetry / Opik 导出配置;默认关闭(no-op)。"""
+
+    enabled: bool = False
+    otlp_endpoint: str = ""
+    api_key: str = ""
+    workspace: str = ""
+    project_name: str = "agent"
+    environment: str = "dev"
+    service_name: str = "agent-backend"
+    service_namespace: str = "agent"
+    service_version: str = ""
+    attribute_mode: str = "opik"
+    capture_content: bool = True
+    max_attr_chars: int = 32768
+    export_batch_size: int = 128
+    a2a_trust_incoming_trace: bool = True
+
+    def __post_init__(self):
+        if self.attribute_mode not in ("opik", "otel"):
+            raise ValueError("telemetry.attribute_mode must be 'opik' or 'otel'")
+        if self.max_attr_chars < 64:
+            raise ValueError("telemetry.max_attr_chars must be >= 64")
+        if self.export_batch_size < 1:
+            raise ValueError("telemetry.export_batch_size must be >= 1")
 
 
 @dataclass(frozen=True)
@@ -114,6 +147,7 @@ class Settings:
     a2a_base_url: str = ""
     a2a_max_depth: int = 3
     tavily_api_key: str = ""
+    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
 
     @property
     def resolved_a2a_base_url(self) -> str:
@@ -346,10 +380,30 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     a2a = _table(data, "a2a", "a2a", allowed=_A2A_KEYS)
     tools = _table(data, "tools", "tools", allowed=_TOOLS_KEYS)
     tavily = _table(tools, "tavily", "tools.tavily", allowed=_TAVILY_KEYS)
+    tel = _table(data, "telemetry", "telemetry", allowed=_TELEMETRY_KEYS)
 
     default_model_id, providers, models = _parse_llm(data)
     active_model = models[default_model_id]
     active_provider = providers[active_model.provider]
+
+    telemetry = TelemetryConfig(
+        enabled=_opt_bool(tel, "enabled", "telemetry.enabled", False),
+        otlp_endpoint=_opt_str(tel, "otlp_endpoint", "telemetry.otlp_endpoint"),
+        api_key=_opt_str(tel, "api_key", "telemetry.api_key"),
+        workspace=_opt_str(tel, "workspace", "telemetry.workspace"),
+        project_name=_opt_str(tel, "project_name", "telemetry.project_name", "agent") or "agent",
+        environment=_opt_str(tel, "environment", "telemetry.environment", "dev") or "dev",
+        service_name=_opt_str(tel, "service_name", "telemetry.service_name", "agent-backend") or "agent-backend",
+        service_namespace=_opt_str(tel, "service_namespace", "telemetry.service_namespace", "agent") or "agent",
+        service_version=_opt_str(tel, "service_version", "telemetry.service_version"),
+        attribute_mode=_opt_str(tel, "attribute_mode", "telemetry.attribute_mode", "opik") or "opik",
+        capture_content=_opt_bool(tel, "capture_content", "telemetry.capture_content", True),
+        max_attr_chars=_opt_int(tel, "max_attr_chars", "telemetry.max_attr_chars", 32768, minimum=64),
+        export_batch_size=_opt_int(tel, "export_batch_size", "telemetry.export_batch_size", 128, minimum=1),
+        a2a_trust_incoming_trace=_opt_bool(
+            tel, "a2a_trust_incoming_trace", "telemetry.a2a_trust_incoming_trace", True,
+        ),
+    )
 
     return Settings(
         api_key=active_provider.api_key,
@@ -395,4 +449,5 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         a2a_base_url=_opt_str(a2a, "base_url", "a2a.base_url"),
         a2a_max_depth=_opt_int(a2a, "max_depth", "a2a.max_depth", Settings.a2a_max_depth),
         tavily_api_key=_opt_str(tavily, "api_key", "tools.tavily.api_key"),
+        telemetry=telemetry,
     )
