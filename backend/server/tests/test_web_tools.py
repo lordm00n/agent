@@ -1,4 +1,4 @@
-"""web_search / web_extract(Tavily)与 web_fetch 工具测试:通过 httpx.MockTransport 与自定义解析器隔离外网。"""
+"""web_search / web_extract(Tavily + HTML 媒体探测)与 URL 安全校验测试:通过 httpx.MockTransport 与自定义解析器隔离外网。"""
 
 import json
 
@@ -6,13 +6,13 @@ import httpx
 import pytest
 
 from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
-from server.settings import Settings
+from server.settings import ModelConfig, ProviderConfig, Settings
 from server.tools.builtin import available_subagent_tool_names, build_registry
 from server.tools.dispatcher import ExecutionContext
 from server.tools.registry import ToolRegistry
 from server.tools.web_extract import make_web_extract_tool
-from server.tools.web_fetch import MAX_RAW_BYTES, is_blocked_url, make_web_fetch_tool
 from server.tools.web_search import MAX_SNIPPET_CHARS, make_web_search_tool
+from server.tools.web_url import is_blocked_url
 
 
 def _registry(*tools) -> ToolRegistry:
@@ -48,7 +48,10 @@ async def test_web_search_calls_tavily_and_normalizes_results():
             ],
         })
 
-    reg = _registry(make_web_search_tool("tvly-test-key", client_factory=_mock_client(handler)))
+    tool = make_web_search_tool("tvly-test-key", client_factory=_mock_client(handler))
+    assert "web_extract" in tool.description
+    assert "web_fetch" not in tool.description
+    reg = _registry(tool)
     out = json.loads(await reg.execute("web_search", {
         "query": "  python 3.14  ", "max_results": 20, "topic": "news", "search_depth": "advanced",
     }))
@@ -159,7 +162,7 @@ async def test_web_search_upstream_errors_hide_api_key(status_code, expected):
     assert secret not in out["error"]
 
 
-# 注册开关:仅当 settings.tavily_api_key 非空时注入 web_search 与 web_extract(并行、不转后台、暴露给 codemode 与 SubAgent)
+# 注册开关:已彻底移除 web_fetch;仅当 settings.tavily_api_key 非空时注入 web_search 与 web_extract(并行、不转后台、暴露给 codemode 与 SubAgent)
 def test_build_registry_registers_tavily_tools_only_when_key_configured(tmp_path):
     ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
     base = dict(
@@ -169,243 +172,55 @@ def test_build_registry_registers_tavily_tools_only_when_key_configured(tmp_path
     )
     settings_off = Settings(**base, tavily_api_key="")
     reg_off = build_registry(ws, context=ExecutionContext(workspace=ws, settings=settings_off))
+    assert "web_fetch" not in reg_off.dispatcher.tools
     assert "web_search" not in reg_off.dispatcher.tools
     assert "web_extract" not in reg_off.dispatcher.tools
-    assert "web_fetch" in reg_off.dispatcher.tools
-    assert "web_extract" not in reg_off.dispatcher.tools["web_fetch"].description
+    assert "web_fetch" not in available_subagent_tool_names(settings_off)
     assert "web_extract" not in available_subagent_tool_names(settings_off)
 
     settings_on = Settings(**base, tavily_api_key="tvly-ok")
     reg_on = build_registry(ws, context=ExecutionContext(workspace=ws, settings=settings_on))
+    assert "web_fetch" not in reg_on.dispatcher.tools
     for name in ("web_search", "web_extract"):
         tool = reg_on.dispatcher.tools[name]
         assert tool.execution_mode == "parallel"
         assert tool.backgroundable is False
         assert f"async def {name}(" in reg_on.dispatcher.tools["codemode"].description
         assert name in available_subagent_tool_names(settings_on)
-    assert "web_extract" in reg_on.dispatcher.tools["web_fetch"].description
-    assert "async def web_fetch(" in reg_on.dispatcher.tools["codemode"].description
+    assert "web_fetch" not in reg_on.dispatcher.tools["codemode"].description
+    assert "view_image" not in reg_on.dispatcher.tools["web_extract"].description
 
-    # 子白名单只开放 web_fetch 时,web_fetch 不得提示未开放的 web_extract
-    reg_fetch_only = build_registry(
-        ws, context=ExecutionContext(workspace=ws, settings=settings_on), allowed_tools=["web_fetch"],
+    # 主模型支持视觉时 web_extract 描述包含 view_image 引导
+    vision_settings = Settings(
+        **base,
+        tavily_api_key="tvly-ok",
+        providers={"p": ProviderConfig("p", "sk", None)},
+        models={"m": ModelConfig("m", "p", "m", input_modalities=("text", "image"))},
+        default_model="m",
+        input_modalities=("text", "image"),
     )
-    assert "web_extract" not in reg_fetch_only.dispatcher.tools["web_fetch"].description
-
-
-# --- web_fetch ---
-
-
-# HTML 转 Markdown:保留标题/链接(相对路径补全)/行内样式/代码块/列表/引用/表格,并剔除脚本与隐藏注入节点
-async def test_web_fetch_converts_html_to_markdown_and_strips_hidden_content():
-    html = (
-        "<html><head><title>  Hello &amp; World </title><style>body{color:red}</style></head>"
-        "<body>"
-        "<h1>Heading</h1>"
-        "<script>alert(1)</script><noscript>enable js</noscript><svg><text>ignored</text></svg>"
-        "<div hidden>secret hidden</div>"
-        "<span aria-hidden='true'>aria secret</span>"
-        "<p style='display: none !important'>css secret</p>"
-        "<p>Visit <a href='/guide'>the <strong>Guide</strong></a> and <code>run()</code>.</p>"
-        "<pre><code>def hi():\n    return 1\n</code></pre>"
-        "<ul><li>Item A</li><li>Item B<ol><li>Sub 1</li><li>Sub 2</li></ol></li></ul>"
-        "<blockquote><p>Quoted line</p></blockquote>"
-        "<table><thead><tr><th>Name</th><th>Value</th></tr></thead>"
-        "<tbody><tr><td>A|B</td><td>42</td></tr></tbody></table>"
-        "</body></html>"
+    reg_vision = build_registry(
+        ws,
+        context=ExecutionContext(workspace=ws, settings=vision_settings, model_supports_image=True),
     )
-    reg = _registry(make_web_fetch_tool(
-        client_factory=_mock_client(lambda _r: httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})),
-        resolver=_public_resolver,
-    ))
-    out = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/docs/index.html"}))
-    res = out["result"]
-    md = res["content"]
-    assert res["status_code"] == 200
-    assert res["content_type"] == "text/html"
-    assert res["title"] == "Hello & World"
-    assert "# Heading" in md
-    assert "[the **Guide**](https://example.com/guide)" in md
-    assert "`run()`" in md
-    assert "```\ndef hi():\n    return 1\n```" in md
-    assert "- Item A" in md and "  1. Sub 1" in md and "  2. Sub 2" in md
-    assert "> Quoted line" in md
-    assert "| Name | Value |" in md and "| --- | --- |" in md and "| A\\|B | 42 |" in md
-    for forbidden in ("alert(1)", "color:red", "ignored", "enable js", "secret hidden", "aria secret", "css secret"):
-        assert forbidden not in md
-    assert res["truncated"] is False
+    assert "view_image" in reg_vision.dispatcher.tools["web_extract"].description
 
 
-# 纯文本/JSON 响应:不走 HTML 转换,直接保留正文且 title 为空
-async def test_web_fetch_returns_json_and_plain_text():
-    reg = _registry(make_web_fetch_tool(
-        client_factory=_mock_client(lambda _r: httpx.Response(200, text='{"ok": true}', headers={"content-type": "application/json"})),
-        resolver=_public_resolver,
-    ))
-    out = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/api.json"}))
-    assert out["result"]["title"] == ""
-    assert out["result"]["content"] == '{"ok": true}'
-    assert out["result"]["truncated"] is False
+# --- web_extract (Tavily Extract + 媒体资源提取) ---
 
 
-# 长度截断与字节上限:超过 max_chars 或 MAX_RAW_BYTES 时安全截断并置 truncated=True
-async def test_web_fetch_truncates_long_text_and_large_body():
-    reg = _registry(make_web_fetch_tool(
-        client_factory=_mock_client(lambda _r: httpx.Response(200, content=b"a" * (MAX_RAW_BYTES + 1024), headers={"content-type": "text/plain"})),
-        resolver=_public_resolver,
-    ))
-    out = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/big.txt", "max_chars": 600}))
-    assert len(out["result"]["content"]) == 600
-    assert out["result"]["truncated"] is True
-
-
-# 非文本二进制响应(PDF/图片):直接拒绝,避免把二进制乱码塞进模型上下文
-async def test_web_fetch_rejects_binary_content_type():
-    reg = _registry(make_web_fetch_tool(
-        client_factory=_mock_client(lambda _r: httpx.Response(200, content=b"%PDF-1.7", headers={"content-type": "application/pdf"})),
-        resolver=_public_resolver,
-    ))
-    out = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/a.pdf"}))
-    assert "unsupported content type" in out["error"]
-
-
-# SSRF 防护:拦截非 http(s) 协议、带凭据 URL、以及全部回环/私网/链路本地/CGNAT/组播地址
-@pytest.mark.parametrize("url,ips", [
-    ("file:///etc/passwd", []),
-    ("ftp://example.com/a", ["93.184.216.34"]),
-    ("https://user:pass@example.com/", ["93.184.216.34"]),
-    ("http://127.0.0.1:8080/v1/sandboxes", []),
-    ("http://[::1]:6379/", []),
-    ("http://[::ffff:127.0.0.1]/", []),
-    ("http://10.0.0.1/", []),
-    ("http://192.168.1.1/", []),
-    ("http://169.254.169.254/latest/meta-data/", []),
-    ("http://100.64.0.1/", []),
-    ("http://224.0.0.1/", []),
-    ("http://internal.local/", ["127.0.0.1"]),
-    ("http://dual.example/", ["93.184.216.34", "10.0.0.5"]),
-])
-async def test_web_fetch_blocks_ssrf_targets(url, ips):
-    called = False
-
-    def handler(_req: httpx.Request) -> httpx.Response:
-        nonlocal called
-        called = True
-        return httpx.Response(200, text="should not run")
-
-    async def resolver(_host: str, _port: int) -> list[str]:
-        return ips
-
-    reg = _registry(make_web_fetch_tool(client_factory=_mock_client(handler), resolver=resolver))
-    out = json.loads(await reg.execute("web_fetch", {"url": url}))
-    assert "error" in out
-    assert called is False
-
-
-# 重定向安全:公网相对重定向正常跟随;一旦跳转到私网/回环地址立刻拦截
-async def test_web_fetch_validates_every_redirect_hop():
-    def handler(req: httpx.Request) -> httpx.Response:
-        if str(req.url) == "https://example.com/start":
-            return httpx.Response(302, headers={"location": "/final"})
-        if str(req.url) == "https://example.com/final":
-            return httpx.Response(200, text="arrived", headers={"content-type": "text/plain"})
-        if str(req.url) == "https://example.com/evil":
-            return httpx.Response(302, headers={"location": "http://127.0.0.1:8080/secret"})
-        return httpx.Response(500, text="unexpected")
-
-    reg = _registry(make_web_fetch_tool(client_factory=_mock_client(handler), resolver=_public_resolver))
-
-    ok = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/start"}))
-    assert ok["result"]["url"] == "https://example.com/final"
-    assert ok["result"]["content"] == "arrived"
-
-    blocked = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/evil"}))
-    assert "blocked non-public host" in blocked["error"]
-
-
-# 重定向环路:超过最大跳数后报错收敛,不无限循环
-async def test_web_fetch_stops_redirect_loop():
-    reg = _registry(make_web_fetch_tool(
-        client_factory=_mock_client(lambda r: httpx.Response(302, headers={"location": str(r.url)})),
-        resolver=_public_resolver,
-    ))
-    out = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/loop"}))
-    assert "too many redirects" in out["error"]
-
-
-# 请求头伪装与确定性直抓:携带常规浏览器头,403 或短 HTML 直接如实返回,不做任何隐藏启发式外调
-async def test_web_fetch_sends_browser_headers_without_heuristics():
-    seen = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen.append((req.method, str(req.url), req.headers.get("user-agent", ""), req.headers.get("accept-language", "")))
-        if req.url.path == "/blocked":
-            return httpx.Response(403, text="forbidden")
-        return httpx.Response(200, text="<html><body><div id='root'></div></body></html>", headers={"content-type": "text/html"})
-
-    reg = _registry(make_web_fetch_tool(client_factory=_mock_client(handler), resolver=_public_resolver))
-    shell = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/spa"}))
-    assert shell["result"]["content"] == ""
-    blocked = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/blocked"}))
-    assert "HTTP 403" in blocked["error"]
-    assert len(seen) == 2
-    assert all(m == "GET" and "Mozilla/5.0" in ua and "Chrome/" in ua and "en-US" in lang for m, _, ua, lang in seen)
-
-
-# 反爬/5xx/传输异常行动提示:仅在 web_extract 可用时于 403/429/5xx、超时与连接/协议错误附带提示,400/404 不附加,且空消息连接错误补全类型与 URL
-@pytest.mark.parametrize("case,expect_hint", [
-    (403, True),
-    (429, True),
-    (500, True),
-    (502, True),
-    (503, True),
-    (504, True),
-    ("timeout", True),
-    ("connect", True),
-    ("protocol", True),
-    (400, False),
-    (404, False),
-])
-async def test_web_fetch_suggests_web_extract_on_block_or_timeout_only_when_available(case, expect_hint):
-    def handler(req: httpx.Request) -> httpx.Response:
-        if case == "timeout":
-            raise httpx.ReadTimeout("timed out", request=req)
-        if case == "connect":
-            raise httpx.ConnectError("", request=req)
-        if case == "protocol":
-            raise httpx.RemoteProtocolError("peer closed", request=req)
-        return httpx.Response(case, text="err")
-
-    reg_hint = _registry(make_web_fetch_tool(
-        suggest_web_extract=True, client_factory=_mock_client(handler), resolver=_public_resolver,
-    ))
-    err_hint = json.loads(await reg_hint.execute("web_fetch", {"url": "https://example.com/p"}))["error"]
-    assert ("retry this URL with web_extract" in err_hint) is expect_hint
-    if case == "connect":
-        assert "ConnectError fetching https://example.com/p" in err_hint
-
-    reg_plain = _registry(make_web_fetch_tool(
-        suggest_web_extract=False, client_factory=_mock_client(handler), resolver=_public_resolver,
-    ))
-    err_plain = json.loads(await reg_plain.execute("web_fetch", {"url": "https://example.com/p"}))["error"]
-    assert "web_extract" not in err_plain
-    if case == "connect":
-        assert "ConnectError fetching https://example.com/p" in err_plain
-
-
-# --- web_extract (Tavily Extract) ---
-
-
-# 正常路径:默认 extract_depth=advanced,支持 query/chunks_per_source 与 max_chars 截断
+# 正常路径:默认 extract_depth=advanced 且开启 include_images=True,支持 query/chunks_per_source 与 max_chars 截断
 async def test_web_extract_calls_tavily_and_supports_query_and_truncation():
     captured = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        captured.append((req.headers.get("authorization"), json.loads(req.content)))
-        return httpx.Response(200, json={
-            "results": [{"url": "https://example.com/spa", "raw_content": "M" * 800}],
-            "failed_results": [],
-        })
+        if req.url.host == "api.tavily.com":
+            captured.append((req.headers.get("authorization"), json.loads(req.content)))
+            return httpx.Response(200, json={
+                "results": [{"url": "https://example.com/spa", "raw_content": "M" * 800, "images": []}],
+                "failed_results": [],
+            })
+        return httpx.Response(403, text="blocked")
 
     reg = _registry(make_web_extract_tool("tvly-ext-key", client_factory=_mock_client(handler), resolver=_public_resolver))
     out1 = json.loads(await reg.execute("web_extract", {"url": "https://example.com/spa", "max_chars": 500}))
@@ -413,9 +228,16 @@ async def test_web_extract_calls_tavily_and_supports_query_and_truncation():
         "urls": ["https://example.com/spa"],
         "extract_depth": "advanced",
         "format": "markdown",
-        "include_images": False,
+        "include_images": True,
     })
-    assert out1["result"] == {"url": "https://example.com/spa", "content": "M" * 500, "truncated": True}
+    assert out1["result"] == {
+        "url": "https://example.com/spa",
+        "content": "M" * 500,
+        "truncated": True,
+        "images": [],
+        "gifs": [],
+        "videos": [],
+    }
 
     out2 = json.loads(await reg.execute("web_extract", {
         "url": "https://example.com/spa", "extract_depth": "basic", "query": "  pricing  ", "chunks_per_source": 9,
@@ -424,15 +246,127 @@ async def test_web_extract_calls_tavily_and_supports_query_and_truncation():
         "urls": ["https://example.com/spa"],
         "extract_depth": "basic",
         "format": "markdown",
-        "include_images": False,
+        "include_images": True,
         "query": "pricing",
         "chunks_per_source": 5,  # 超过上限自动钳位到 5
     }
     assert out2["result"]["truncated"] is False
 
 
-# 安全与参数边界:非公网/非法 URL 或未知 extract_depth 均在发请求前拒绝,不调用 Tavily
-async def test_web_extract_validates_ssrf_and_arguments():
+# 媒体资源聚合与分类:合并 Tavily images、Markdown 正文(含截断之后)与页面 HTML 标签,拆分 images/gifs/videos 并解析相对路径、去重、过滤 data: 与屏蔽域名
+async def test_web_extract_returns_markdown_and_media_urls():
+    html = (
+        "<html><head>"
+        "<meta property='og:image' content='https://cdn.example.com/og.jpg'>"
+        "<meta property='og:video' content='https://cdn.example.com/stream/intro'>"
+        "</head><body>"
+        "<img src='/assets/diagram.png'>"
+        "<img data-src='anim/formatting.gif'>"
+        "<img src='data:image/png;base64,AAAA'>"
+        "<picture><source srcset='https://cdn.example.com/hero.webp 1x, https://cdn.example.com/hero@2x.webp 2x'></picture>"
+        "<video poster='/assets/poster.jpg'><source src='/media/demo.mp4' type='video/mp4'></video>"
+        "<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>"
+        "<iframe src='https://ads.example.com/widget'></iframe>"
+        "<a href='/downloads/clip.webm'>Download</a>"
+        "<a href='/about'>About</a>"
+        "<img src='https://huggingface.co/datasets/leaked/img.png'>"
+        "</body></html>"
+    )
+    markdown = (
+        "# Zero Setup VSCode\n\n"
+        + ("A" * 600)
+        + "\n![demo](https://cdn.example.com/md-demo.gif)\n"
+        + "[Watch](https://vimeo.com/123456)\n"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.tavily.com":
+            return httpx.Response(200, json={
+                "results": [{
+                    "url": "https://example.com/blog/intel",
+                    "raw_content": markdown,
+                    "images": [
+                        "https://cdn.example.com/cover.png",
+                        "https://cdn.example.com/md-demo.gif",
+                        "https://huggingface.co/datasets/leaked/tavily.jpg",
+                    ],
+                }],
+                "failed_results": [],
+            })
+        return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+    reg = _registry(make_web_extract_tool(
+        "tvly-k",
+        blocked_urls=("huggingface.co/datasets",),
+        client_factory=_mock_client(handler),
+        resolver=_public_resolver,
+    ))
+    out = json.loads(await reg.execute("web_extract", {"url": "https://example.com/blog/intel", "max_chars": 500}))
+    res = out["result"]
+    assert res["truncated"] is True
+    assert res["content"].startswith("# Zero Setup VSCode")
+    assert res["images"] == [
+        "https://cdn.example.com/cover.png",
+        "https://cdn.example.com/og.jpg",
+        "https://example.com/assets/diagram.png",
+        "https://cdn.example.com/hero.webp",
+        "https://example.com/assets/poster.jpg",
+    ]
+    assert res["gifs"] == [
+        "https://cdn.example.com/md-demo.gif",
+        "https://example.com/blog/anim/formatting.gif",
+    ]
+    assert res["videos"] == [
+        "https://vimeo.com/123456",
+        "https://cdn.example.com/stream/intro",
+        "https://example.com/media/demo.mp4",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "https://example.com/downloads/clip.webm",
+    ]
+
+
+# HTML 媒体探测重定向安全与 fail-open:探测遇到私网跳转时自动中止且绝不请求私网,同时不影响 Tavily 主提取成功返回
+async def test_web_extract_media_probe_guards_redirects_and_fails_open():
+    seen_hosts = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_hosts.append(req.url.host)
+        if req.url.host == "api.tavily.com":
+            return httpx.Response(200, json={
+                "results": [{
+                    "url": "https://example.com/evil",
+                    "raw_content": "# Safe Markdown",
+                    "images": ["https://cdn.example.com/pic.png"],
+                }],
+                "failed_results": [],
+            })
+        return httpx.Response(302, headers={"location": "http://127.0.0.1:8080/secret"})
+
+    reg = _registry(make_web_extract_tool("tvly-k", client_factory=_mock_client(handler), resolver=_public_resolver))
+    out = json.loads(await reg.execute("web_extract", {"url": "https://example.com/evil"}))
+    assert out["result"]["content"] == "# Safe Markdown"
+    assert out["result"]["images"] == ["https://cdn.example.com/pic.png"]
+    assert "127.0.0.1" not in seen_hosts
+
+
+# SSRF 与参数边界:非 http(s)、带凭据、私网/回环/CGNAT/组播 IP 及未知 extract_depth 均在发请求前拒绝,不调用 Tavily
+@pytest.mark.parametrize("args,ips", [
+    ({"url": "file:///etc/passwd"}, []),
+    ({"url": "ftp://example.com/a"}, ["93.184.216.34"]),
+    ({"url": "https://user:pass@example.com/"}, ["93.184.216.34"]),
+    ({"url": "http://127.0.0.1:8080/internal"}, []),
+    ({"url": "http://[::1]:6379/"}, []),
+    ({"url": "http://[::ffff:127.0.0.1]/"}, []),
+    ({"url": "http://10.0.0.1/"}, []),
+    ({"url": "http://192.168.1.1/"}, []),
+    ({"url": "http://169.254.169.254/latest/meta-data/"}, []),
+    ({"url": "http://100.64.0.1/"}, []),
+    ({"url": "http://224.0.0.1/"}, []),
+    ({"url": "http://internal.local/"}, ["127.0.0.1"]),
+    ({"url": "http://dual.example/"}, ["93.184.216.34", "10.0.0.5"]),
+    ({"url": "https://example.com/a", "extract_depth": "deep"}, ["93.184.216.34"]),
+])
+async def test_web_extract_validates_ssrf_and_arguments(args, ips):
     called = False
 
     def handler(_req: httpx.Request) -> httpx.Response:
@@ -440,14 +374,12 @@ async def test_web_extract_validates_ssrf_and_arguments():
         called = True
         return httpx.Response(200, json={"results": []})
 
-    reg = _registry(make_web_extract_tool("tvly-k", client_factory=_mock_client(handler), resolver=_public_resolver))
-    for args in (
-        {"url": "http://127.0.0.1:8080/internal"},
-        {"url": "file:///etc/passwd"},
-        {"url": "https://example.com/a", "extract_depth": "deep"},
-    ):
-        out = json.loads(await reg.execute("web_extract", args))
-        assert "error" in out
+    async def resolver(_host: str, _port: int) -> list[str]:
+        return ips
+
+    reg = _registry(make_web_extract_tool("tvly-k", client_factory=_mock_client(handler), resolver=resolver))
+    out = json.loads(await reg.execute("web_extract", args))
+    assert "error" in out
     assert called is False
 
 
@@ -466,7 +398,7 @@ async def test_web_extract_errors_hide_api_key(resp, expected):
     assert secret not in out["error"]
 
 
-# --- URL 屏蔽规则(web_fetch / web_extract / web_search) ---
+# --- URL 屏蔽规则(web_extract / web_search) ---
 
 
 # 屏蔽规则匹配:支持纯域名(含子域、防后缀误匹配)与路径段前缀(忽略大小写/百分号编码/点段/多余斜杠,防前缀粘连误伤)
@@ -489,40 +421,22 @@ def test_is_blocked_url_matches_domains_and_path_boundaries(url, expected):
     assert is_blocked_url(url, rules) is expected
 
 
-# web_fetch 与 web_extract 屏蔽拦截:直连命中不发请求;302 跳转及 Tavily 返回跳转目标同样拦截
-async def test_web_fetch_and_extract_enforce_blocked_urls_including_redirects():
+# web_extract 屏蔽拦截:直连命中不发请求;Tavily 返回跳转目标命中同样拦截
+async def test_web_extract_enforces_blocked_urls_including_redirects():
     rules = ("datasets-server.huggingface.co", "huggingface.co/datasets")
-    fetch_calls = []
-
-    def fetch_handler(req: httpx.Request) -> httpx.Response:
-        fetch_calls.append(str(req.url))
-        if str(req.url) == "https://example.com/go":
-            return httpx.Response(302, headers={"location": "https://huggingface.co/datasets/gaia/x"})
-        return httpx.Response(200, text="ok", headers={"content-type": "text/plain"})
-
     extract_calls = []
 
     def extract_handler(req: httpx.Request) -> httpx.Response:
-        extract_calls.append(json.loads(req.content))
-        return httpx.Response(200, json={
-            "results": [{"url": "https://huggingface.co/datasets/mirror/row", "raw_content": "leaked"}],
-        })
+        if req.url.host == "api.tavily.com":
+            extract_calls.append(json.loads(req.content))
+            return httpx.Response(200, json={
+                "results": [{"url": "https://huggingface.co/datasets/mirror/row", "raw_content": "leaked"}],
+            })
+        return httpx.Response(404)
 
     reg = _registry(
-        make_web_fetch_tool(blocked_urls=rules, client_factory=_mock_client(fetch_handler), resolver=_public_resolver),
         make_web_extract_tool("tvly-k", blocked_urls=rules, client_factory=_mock_client(extract_handler), resolver=_public_resolver),
     )
-
-    direct_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://huggingface.co/datasets/a"}))
-    assert "blocked url" in direct_fetch["error"]
-    assert fetch_calls == []
-
-    redirect_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/go"}))
-    assert "blocked url" in redirect_fetch["error"]
-    assert fetch_calls == ["https://example.com/go"]
-
-    allowed_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://huggingface.co/models/demo"}))
-    assert allowed_fetch["result"]["content"] == "ok"
 
     direct_extract = json.loads(await reg.execute("web_extract", {"url": "https://datasets-server.huggingface.co/search"}))
     assert "blocked url" in direct_extract["error"]
@@ -596,7 +510,7 @@ async def test_web_search_domain_filters_cannot_bypass_blocked_urls():
     assert [r["url"] for r in ok["result"]["results"]] == ["https://huggingface.co/models/demo"]
 
 
-# build_registry 将 Settings.web_blocked_urls 透传给 web_fetch 与 web_extract
+# build_registry 将 Settings.web_blocked_urls 透传给 web_extract 与 web_search
 async def test_build_registry_wires_web_blocked_urls(tmp_path):
     ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
     settings = Settings(
@@ -607,9 +521,10 @@ async def test_build_registry_wires_web_blocked_urls(tmp_path):
         web_blocked_urls=("datasets-server.huggingface.co", "huggingface.co/datasets"),
     )
     reg = build_registry(ws, context=ExecutionContext(workspace=ws, settings=settings))
-    for tool_name, url in (
-        ("web_fetch", "https://huggingface.co/datasets/gaia-benchmark/GAIA"),
-        ("web_extract", "https://datasets-server.huggingface.co/search"),
-    ):
-        out = json.loads(await reg.execute(tool_name, {"url": url}))
-        assert "blocked url" in out["error"]
+    out_extract = json.loads(await reg.execute("web_extract", {"url": "https://datasets-server.huggingface.co/search"}))
+    assert "blocked url" in out_extract["error"]
+    out_search = json.loads(await reg.execute("web_search", {
+        "query": "gaia",
+        "include_domains": ["huggingface.co/datasets"],
+    }))
+    assert "blocked url" in out_search["error"]

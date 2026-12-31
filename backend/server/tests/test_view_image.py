@@ -1,4 +1,4 @@
-"""view_image 工具、web_fetch 图片提示、双轨路由与 agent_loop 附件透传测试。"""
+"""view_image 工具、web_extract 图片提示、双轨路由与 agent_loop 附件透传测试。"""
 
 import io
 import json
@@ -21,7 +21,7 @@ from server.tools.builtin import build_registry
 from server.tools.dispatcher import ExecutionContext, ToolDispatcher
 from server.tools.registry import ToolRegistry
 from server.tools.view_image import make_view_image_tool
-from server.tools.web_fetch import make_web_fetch_tool
+from server.tools.web_extract import make_web_extract_tool
 
 
 def _png_bytes(size=(160, 120), color=(30, 90, 200)) -> bytes:
@@ -205,8 +205,8 @@ async def test_view_image_attachment_isolation_and_vision_model_fallback(tmp_pat
     assert fake_llm.calls[0][1][-1]["attachments"] == ok.attachments
 
 
-# 注册条件与 web_fetch 提示:主模型无视觉且无 vision_model 时不注册 view_image;web_fetch 遇 image/* 提示切 view_image
-async def test_builtin_registration_and_web_fetch_image_hint(tmp_path):
+# 注册条件与 web_extract 提示:主模型无视觉且无 vision_model 时不注册 view_image;web_extract 遇 image/* 提示切 view_image
+async def test_builtin_registration_and_web_extract_image_hint(tmp_path):
     ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
     reg_none = build_registry(ws, context=ExecutionContext(
         workspace=ws, settings=_settings(main_vision=False, vision_model=""), model_supports_image=False,
@@ -223,17 +223,23 @@ async def test_builtin_registration_and_web_fetch_image_hint(tmp_path):
     ))
     assert "view_image" in reg_fallback.dispatcher.tools
 
-    # web_fetch 遇 image/gif 且启用 view_image 提示时明确引导切换 view_image
-    def handler(_req: httpx.Request) -> httpx.Response:
+    # web_extract 遇 image/gif 且启用 view_image 提示时明确引导切换 view_image
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.tavily.com":
+            return httpx.Response(200, json={
+                "results": [],
+                "failed_results": [{"url": "https://example.com/a.gif", "error": "Failed to fetch url"}],
+            })
         return httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
 
-    fetch_reg = ToolRegistry()
-    fetch_reg.register(make_web_fetch_tool(
+    extract_reg = ToolRegistry()
+    extract_reg.register(make_web_extract_tool(
+        "tvly-k",
         suggest_view_image=True,
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False),
         resolver=_public_resolver,
     ))
-    out = json.loads(await fetch_reg.execute("web_fetch", {"url": "https://example.com/a.gif"}))
+    out = json.loads(await extract_reg.execute("web_extract", {"url": "https://example.com/a.gif"}))
     assert "view_image" in out["error"]
 
 

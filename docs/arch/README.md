@@ -200,7 +200,7 @@ erDiagram
 
 - **常规 API 鉴权**（`api/deps.py:get_current_user`）：`Bearer JWT` 验签与过期校验 → 查 Redis `jwt:session:{jti}`（Redis 不可用 fail-closed 返回 503）→ 查库载入用户并立即归还 DB 连接。
 - **A2A 端点鉴权**（`api/deps.py:get_a2a_user`）：除兼容登录 JWT 外，接受站内编排签发的短时效 `typ="a2a"` JWT（`auth/jwt.py:issue_a2a_token`，600s 有效期，免查 Redis 登录白名单，但仍验签、验 `exp` 与 `sub` 用户存在）。
-- **网络与文件安全**：`web_fetch` 在连接前解析 DNS 拦截私网/环回/多播 IP 并对每次重定向复验、限原始响应 1MB；`SandboxWorkspace` 严格路径围栏 `/workspace`；`LocalWorkspace` 受 `server.enable_local_mode` 与 Agent 白名单目录双门控。
+- **网络与文件安全**：`web_extract` 与 `view_image` 在连接前解析 DNS 拦截私网/环回/多播 IP 并对每次重定向及屏蔽规则复验（HTML 媒体探测限 1MB）；`SandboxWorkspace` 严格路径围栏 `/workspace`；`LocalWorkspace` 受 `server.enable_local_mode` 与 Agent 白名单目录双门控。
 
 ## 5. 架构文档维护约定
 

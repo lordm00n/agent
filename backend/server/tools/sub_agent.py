@@ -8,7 +8,7 @@ from server.tools.dispatcher import ExecutionContext, Tool, current_tool_call_id
 
 MAX_NAME_CHARS = 64
 MAX_TASK_CHARS = 8000
-_FALLBACK_SUBAGENT_TOOLS: tuple[str, ...] = ("read", "bash", "edit", "write", "skill", "web_fetch", "codemode")
+_FALLBACK_SUBAGENT_TOOLS: tuple[str, ...] = ("read", "bash", "edit", "write", "skill", "codemode")
 
 
 @dataclass(frozen=True)

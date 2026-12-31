@@ -19,7 +19,7 @@ from server.db import attachments as att_store
 from server.db.models import Attachment
 from server.llm.openai_client import TextDelta
 from server.tools.dispatcher import ExecutionContext, Tool, ToolResultWithAttachments
-from server.tools.web_fetch import HostResolver, MAX_REDIRECTS, _DEFAULT_TIMEOUT, _USER_AGENT, default_resolve, validate_public_url
+from server.tools.web_url import DEFAULT_TIMEOUT, HostResolver, MAX_REDIRECTS, USER_AGENT, default_resolve, validate_public_url
 
 _DEFAULT_VISION_PROMPT = (
     "Describe the visual content accurately and concisely, including any visible text, UI elements, "
@@ -42,11 +42,11 @@ async def _fetch_public_image_bytes(
     client_factory: Callable[[], httpx.AsyncClient] | None,
 ) -> tuple[bytes, str]:
     current_url = await validate_public_url(url, resolver, blocked_urls=blocked_urls)
-    headers = {"User-Agent": _USER_AGENT, "Accept": "image/*,*/*;q=0.1"}
+    headers = {"User-Agent": USER_AGENT, "Accept": "image/*,*/*;q=0.1"}
     client = (
         client_factory()
         if client_factory is not None
-        else httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT, follow_redirects=False)
+        else httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, follow_redirects=False)
     )
     async with client:
         for _ in range(MAX_REDIRECTS + 1):

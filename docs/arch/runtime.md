@@ -83,7 +83,7 @@ flowchart LR
     DISP --> FS["read / write / edit"]
     DISP --> SH["bash (5s 原地转后台)"]
     DISP --> SK["skill (读 catalog 快照)"]
-    DISP --> WEB["web_fetch (SSRF 校验 · HTML→Markdown)<br/>web_search / web_extract (Tavily Key 留后端)"]
+    DISP --> WEB["web_search / web_extract (Tavily Key 留后端 · SSRF 校验 · Markdown+媒体)"]
     DISP --> SA["sub_agent (立即后台派生)"]
     DISP --> A2A["a2a_call_agent (5s 原地转后台)"]
     DISP --> CM["codemode (5s 原地转后台)"]
@@ -106,10 +106,9 @@ flowchart LR
 | `write` / `edit` | `sequential` | 否 | 经 `FileGuard` 持 Redis 写锁校验全量 SHA-256 与覆盖区间后写入 |
 | `bash` | `sequential` | 15s `adopt` | 在工作区执行命令，默认超时 30s，输出截断 64KB |
 | `skill` | `parallel` | 否 | 读本 Run `SkillCatalog` 快照或该 skill 目录内资源文件 |
-| `web_fetch` | `parallel` | 否 | 宿主侧直抓公开网页并将 HTML 转为 Markdown（常规浏览器头，DNS 拦截非公网 IP，原始响应限 1MB，遇 `image/*` 引导切换 `view_image`） |
 | `view_image` | `parallel` | 否 | 主模型含 `"image"` 模态或配置了 `llm.vision_model` 时注册；支持互斥三参 `path` / `url` / `attachment_id`，静态图缩放至 ≤1280px，GIF 合成去重抽 1–8 帧带时间戳静态 PNG 落 S3 并挂 `role="tool"` 的 `attachments`（视觉主模型 wire 层紧跟合成 `user` `image_url`，纯文本主模型单轮调 `vision_model` 返文字） |
 | `web_search` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Search API |
-| `web_extract` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Extract API（默认 `advanced`），由模型在遇反爬或 JS 空壳时主动调用 |
+| `web_extract` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Extract API（默认 `advanced`、`format="markdown"`、`include_images=True`）并并行探测页面 HTML 媒体标签，返回 Markdown 正文及 `images` / `gifs` / `videos` 资源地址（DNS 拦截非公网 IP，遇 `image/*` 引导切换 `view_image`） |
 | `a2a_call_agent` | `parallel` | 15s `adopt` | 仅 Sandbox 模式 + 非 SubAgent + 配置了非空编排目标时注入 |
 | `sub_agent` | `parallel` | 立即登记 | 仅主 Run / `task_wakeup`（Local 与 Sandbox 均可用）；子实例与 A2A 禁止 |
 | `codemode` | `parallel` | 15s `adopt` | 沙箱/本机跑 Python 异步脚本，经 WebSocket 回调同一 `ToolDispatcher`；per-run 单锁串行 |

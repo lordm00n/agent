@@ -995,7 +995,8 @@ async def test_subagent_soft_isolation_runtime_and_followup_reuse(session_factor
             assert "- alpha: alpha desc" in by_task[key]["sys"]
             assert "- beta: beta desc" not in by_task[key]["sys"]
         # 2) 默认全继承:含全部子工具及 alpha + beta
-        assert {"read", "write", "edit", "bash", "skill", "codemode", "web_fetch"} <= set(by_task["默认全继承"]["tools"])
+        assert {"read", "write", "edit", "bash", "skill", "codemode"} <= set(by_task["默认全继承"]["tools"])
+        assert "web_fetch" not in set(by_task["默认全继承"]["tools"])
         assert "- alpha: alpha desc" in by_task["默认全继承"]["sys"]
         assert "- beta: beta desc" in by_task["默认全继承"]["sys"]
         # 3) 只传 tools=["read"] 未传 skills:仅 read,且不注入 <skills> 段落
@@ -1003,7 +1004,7 @@ async def test_subagent_soft_isolation_runtime_and_followup_reuse(session_factor
         assert "<skills>" not in by_task["只读测试"]["sys"]
         # 4) 仅传 skills=[]:禁用 skill 工具且不注入 <skills> 段落,其余子工具保留
         assert "skill" not in by_task["禁用技能"]["tools"]
-        assert {"read", "write", "edit", "bash", "codemode", "web_fetch"} <= set(by_task["禁用技能"]["tools"])
+        assert {"read", "write", "edit", "bash", "codemode"} <= set(by_task["禁用技能"]["tools"])
         assert "<skills>" not in by_task["禁用技能"]["sys"]
     finally:
         await rm.shutdown()

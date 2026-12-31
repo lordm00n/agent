@@ -7,7 +7,7 @@ import re
 import httpx
 
 from .registry import Tool
-from .web_fetch import is_blocked_url, parse_block_rule
+from .web_url import is_blocked_url, parse_block_rule
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DEFAULT_MAX_RESULTS = 5
@@ -154,7 +154,7 @@ def make_web_search_tool(
             "clues into one long query. Use include_domains to target authoritative primary sources; if results are "
             "dominated by low-quality SEO or aggregator spam pages, add those domains to exclude_domains or reframe "
             "the sub-query rather than repeatedly tweaking the same query. Use topic='news' for recent events, "
-            "time_range or start_date/end_date for date bounds, and web_fetch when you need the full text of a URL."
+            "time_range or start_date/end_date for date bounds, and web_extract when you need the full text or media URLs of a URL."
         ),
         parameters={
             "type": "object",
