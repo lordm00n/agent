@@ -20,7 +20,7 @@ MAX_CHARS_LIMIT = 100_000
 MAX_RAW_BYTES = 1 * 1024 * 1024  # 1MB:防止大文件/流媒体撑爆后端内存
 MAX_REDIRECTS = 5
 _MAX_TAG_DEPTH = 256
-_RETRY_WITH_EXTRACT_STATUSES = frozenset({403, 429, 503})
+_RETRY_WITH_EXTRACT_STATUSES = frozenset({403, 429})
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -425,8 +425,10 @@ def make_web_fetch_tool(
                             continue
                         if resp.status_code >= 400:
                             hint = (
-                                " (blocked or rate-limited; retry this URL with web_extract)"
-                                if suggest_web_extract and resp.status_code in _RETRY_WITH_EXTRACT_STATUSES
+                                " (blocked, rate-limited, or upstream error; retry this URL with web_extract)"
+                                if suggest_web_extract and (
+                                    resp.status_code in _RETRY_WITH_EXTRACT_STATUSES or resp.status_code >= 500
+                                )
                                 else ""
                             )
                             raise RuntimeError(f"HTTP {resp.status_code} fetching {resp.url}{hint}")
@@ -465,11 +467,12 @@ def make_web_fetch_tool(
                         }
                 raise RuntimeError(f"too many redirects (max {MAX_REDIRECTS})")
             except httpx.TimeoutException as e:
-                if suggest_web_extract:
-                    raise RuntimeError(
-                        f"timed out fetching {current_url} (retry this URL with web_extract)"
-                    ) from e
-                raise
+                hint = " (retry this URL with web_extract)" if suggest_web_extract else ""
+                raise RuntimeError(f"timed out fetching {current_url}{hint}") from e
+            except httpx.TransportError as e:
+                detail = f": {e}" if str(e) else ""
+                hint = " (retry this URL with web_extract)" if suggest_web_extract else ""
+                raise RuntimeError(f"{type(e).__name__} fetching {current_url}{detail}{hint}") from e
 
     description = (
         "Fetch a public http(s) URL directly and return its readable content "
@@ -477,7 +480,10 @@ def make_web_fetch_tool(
         "HTML pages are converted to Markdown; binary files and private/localhost addresses are rejected."
     )
     if suggest_web_extract:
-        description += " If blocked or the returned Markdown is an empty JS shell, retry this URL with web_extract."
+        description += (
+            " If blocked (403/429), a request fails with a 5xx/network/timeout error, or the returned Markdown is an "
+            "empty JS shell, switch to web_extract instead of repeatedly retrying web_fetch on the same host."
+        )
 
     return Tool(
         name="web_fetch",

@@ -352,18 +352,28 @@ async def test_web_fetch_sends_browser_headers_without_heuristics():
     assert all(m == "GET" and "Mozilla/5.0" in ua and "Chrome/" in ua and "en-US" in lang for m, _, ua, lang in seen)
 
 
-# 反爬/超时行动提示:仅在 web_extract 可用时于 403/429/503 与超时报错附带 web_extract 提示,404 不附加
+# 反爬/5xx/传输异常行动提示:仅在 web_extract 可用时于 403/429/5xx、超时与连接/协议错误附带提示,400/404 不附加,且空消息连接错误补全类型与 URL
 @pytest.mark.parametrize("case,expect_hint", [
     (403, True),
     (429, True),
+    (500, True),
+    (502, True),
     (503, True),
+    (504, True),
     ("timeout", True),
+    ("connect", True),
+    ("protocol", True),
+    (400, False),
     (404, False),
 ])
 async def test_web_fetch_suggests_web_extract_on_block_or_timeout_only_when_available(case, expect_hint):
     def handler(req: httpx.Request) -> httpx.Response:
         if case == "timeout":
             raise httpx.ReadTimeout("timed out", request=req)
+        if case == "connect":
+            raise httpx.ConnectError("", request=req)
+        if case == "protocol":
+            raise httpx.RemoteProtocolError("peer closed", request=req)
         return httpx.Response(case, text="err")
 
     reg_hint = _registry(make_web_fetch_tool(
@@ -371,12 +381,16 @@ async def test_web_fetch_suggests_web_extract_on_block_or_timeout_only_when_avai
     ))
     err_hint = json.loads(await reg_hint.execute("web_fetch", {"url": "https://example.com/p"}))["error"]
     assert ("retry this URL with web_extract" in err_hint) is expect_hint
+    if case == "connect":
+        assert "ConnectError fetching https://example.com/p" in err_hint
 
     reg_plain = _registry(make_web_fetch_tool(
         suggest_web_extract=False, client_factory=_mock_client(handler), resolver=_public_resolver,
     ))
     err_plain = json.loads(await reg_plain.execute("web_fetch", {"url": "https://example.com/p"}))["error"]
     assert "web_extract" not in err_plain
+    if case == "connect":
+        assert "ConnectError fetching https://example.com/p" in err_plain
 
 
 # --- web_extract (Tavily Extract) ---

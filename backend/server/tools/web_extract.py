@@ -93,7 +93,7 @@ def make_web_extract_tool(
         name="web_extract",
         description=(
             "Extract readable Markdown content from a public http(s) URL via Tavily Extract ({url, content, truncated}). "
-            "Use this when web_fetch is blocked (e.g. 403/429/503) or returns an empty/JS-rendered shell, "
+            "Use this when web_fetch fails (403/429/5xx/network/timeout) or returns an empty/JS-rendered shell, "
             "or pass query to extract only the most relevant chunks from a long page."
         ),
         parameters={
