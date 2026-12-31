@@ -9,6 +9,7 @@ import { authedFetch } from './auth'
 import type {
   Agent,
   BackgroundTask,
+  ImageAttachment,
   LocalDirectoriesResponse,
   ModelsResponse,
   RunStatusResult,
@@ -118,6 +119,7 @@ export async function startRun(
     mode?: SessionMode
     workspaceDir?: string | null
     model?: string
+    attachmentIds?: string[]
     onStart?: (sessionId: string, runId: string) => void
     signal?: AbortSignal
   },
@@ -128,11 +130,13 @@ export async function startRun(
     mode?: SessionMode
     workspace_dir?: string
     model?: string
+    attachment_ids?: string[]
   } = { content }
   if (sessionId !== null) body.session_id = sessionId
   if (opts?.mode) body.mode = opts.mode
   if (opts?.workspaceDir) body.workspace_dir = opts.workspaceDir
   if (opts?.model) body.model = opts.model
+  if (opts?.attachmentIds?.length) body.attachment_ids = opts.attachmentIds
   const res = await authedFetch(`/api/v1/agents/${agentId}/runs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -378,4 +382,61 @@ export async function deleteAgent(id: string, revision?: string): Promise<void> 
   const query = revision ? `?expected_revision=${encodeURIComponent(revision)}` : ''
   const res = await authedFetch(`/api/v1/agents/${id}${query}`, { method: 'DELETE' })
   if (!res.ok) throw new Error(await errorMessage(res))
+}
+
+/** POST /api/v1/attachments/images:上传图片(PNG/JPEG/WebP/GIF,上限 10MB)至 S3 并返回元数据。 */
+export async function uploadImageAttachment(
+  file: File,
+  opts?: { signal?: AbortSignal },
+): Promise<ImageAttachment> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await authedFetch('/api/v1/attachments/images', {
+    method: 'POST',
+    body: form,
+    signal: opts?.signal,
+  })
+  if (!res.ok) throw new Error(await errorMessage(res))
+  const data = (await res.json()) as ImageAttachment & { attachment_id?: string }
+  return {
+    id: data.id ?? data.attachment_id ?? '',
+    media_type: data.media_type,
+    width: data.width,
+    height: data.height,
+    byte_size: data.byte_size,
+    preview_url: data.preview_url,
+    filename: file.name,
+  }
+}
+
+// 按 attachment_id 缓存经 Bearer JWT 拉取的 ObjectURL,避免消息重渲染与灯箱重复请求 S3
+const attachmentUrlCache = new Map<string, Promise<string>>()
+const resolvedObjectUrls = new Map<string, string>()
+
+/** GET /api/v1/attachments/{id}:带 Bearer JWT 拉取图片字节并转 ObjectURL 缓存;失败清缓存支持重试。 */
+export function fetchAttachmentObjectUrl(attachmentId: string): Promise<string> {
+  const existing = attachmentUrlCache.get(attachmentId)
+  if (existing) return existing
+  const promise = (async () => {
+    const res = await authedFetch(`/api/v1/attachments/${attachmentId}`)
+    if (!res.ok) throw new Error(await errorMessage(res))
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    resolvedObjectUrls.set(attachmentId, url)
+    return url
+  })().catch((err) => {
+    attachmentUrlCache.delete(attachmentId)
+    throw err
+  })
+  attachmentUrlCache.set(attachmentId, promise)
+  return promise
+}
+
+/** 清理缓存的 ObjectURL(登出或单测隔离用)。 */
+export function clearAttachmentCache(): void {
+  for (const url of resolvedObjectUrls.values()) {
+    URL.revokeObjectURL(url)
+  }
+  resolvedObjectUrls.clear()
+  attachmentUrlCache.clear()
 }

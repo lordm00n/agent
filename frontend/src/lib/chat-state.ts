@@ -11,6 +11,8 @@ import type {
   CascadeCancelSummary,
   Conversation,
   Entry,
+  ImageAttachment,
+  ModelOption,
   RunRecord,
   RunStatus,
   SessionMode,
@@ -59,6 +61,37 @@ export function createConversation(
     runningTaskCount: 0,
     streamingWakeup: false,
   }
+}
+
+/** 判断模型是否声明支持 image 视觉输入模态。 */
+export function modelSupportsImage(model: ModelOption | null | undefined): boolean {
+  return Boolean(model?.input_modalities?.includes('image'))
+}
+
+export interface ParsedViewImageResult {
+  source?: string
+  url?: string
+  path?: string
+  attachment_id?: string
+  mode?: string
+  vision_model?: string
+  is_gif?: boolean
+  duration_sec?: number
+  selected_frames?: number
+  analysis?: string
+}
+
+/** 解析 view_image 工具结果 JSON(兼容 {result:{...}} 与直接结果对象)。 */
+export function parseViewImageResult(result?: string): ParsedViewImageResult | null {
+  if (!result) return null
+  try {
+    const parsed = JSON.parse(result)
+    const inner = parsed?.result && typeof parsed.result === 'object' ? parsed.result : parsed
+    if (inner && typeof inner === 'object') return inner as ParsedViewImageResult
+  } catch {
+    // 非 JSON 忽略
+  }
+  return null
 }
 
 /** 格式化模型上下文窗口 token 数为简洁人类可读文案(如 1M 上下文 / 128K 上下文)。 */
@@ -461,6 +494,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
             result: event.result,
             status: tool.status === 'running' ? toolStatusFromResult(event.result) : tool.status,
             meta: mergeToolMeta(tool.meta, extractToolMeta(event.result)),
+            ...(event.attachments?.length ? { attachments: event.attachments } : {}),
           }
         }
       }
@@ -571,7 +605,8 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
     const msgs = run.messages ?? []
     let bodyStart = 0
 
-    // 提取 run 开头的 context(跳过)与前置 task_result(画分隔条),用户 run 随后画 prompt 气泡
+    let userAttachments: ImageAttachment[] | undefined
+    // 提取 run 开头的 context(跳过)与前置 task_result(画分隔条),用户 run 随后画 prompt 气泡与用户图片
     while (bodyStart < msgs.length) {
       const m = msgs[bodyStart]
       if (m.role === 'user' && m.subtype === 'context') {
@@ -587,13 +622,21 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
         continue
       }
       if (!isWakeup && m.role === 'user' && !m.subtype) {
+        if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+          userAttachments = m.attachments
+        }
         bodyStart++
       }
       break
     }
 
     if (!isWakeup) {
-      entries.push({ kind: 'user', id: `${run.id}:user`, content: run.prompt })
+      entries.push({
+        kind: 'user',
+        id: `${run.id}:user`,
+        content: run.prompt,
+        ...(userAttachments ? { attachments: userAttachments } : {}),
+      })
     }
 
     const runEntryStart = entries.length
@@ -657,6 +700,9 @@ export function entriesFromRuns(runs: RunRecord[], backgroundTasks: BackgroundTa
                 result,
                 status: toolStatusFromResult(result),
                 meta: mergeToolMeta(tool.meta, extractToolMeta(result)),
+                ...(Array.isArray(msg.attachments) && msg.attachments.length > 0
+                  ? { attachments: msg.attachments }
+                  : {}),
               }
             }
           }

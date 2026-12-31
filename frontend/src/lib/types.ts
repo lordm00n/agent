@@ -18,11 +18,26 @@ export interface ModelOption {
   provider: string
   context_window: number | null
   is_default: boolean
+  input_modalities?: string[]
 }
 
 export interface ModelsResponse {
   default_model: string
+  vision_model?: string | null
   models: ModelOption[]
+}
+
+export interface ImageAttachment {
+  id: string
+  media_type: string
+  width: number
+  height: number
+  byte_size?: number
+  label?: string | null
+  filename?: string | null
+  preview_url?: string
+  /** 本地刚上传完尚未走 S3 拉取时的临时 ObjectURL(仅前端内存态)。 */
+  localPreviewUrl?: string
 }
 
 export interface LocalDirectoryEntry {
@@ -175,7 +190,7 @@ export interface TaskResultItem {
 }
 
 export type Entry =
-  | { kind: 'user'; id: string; content: string }
+  | { kind: 'user'; id: string; content: string; attachments?: ImageAttachment[] }
   | { kind: 'assistant'; id: string; content: string; wakeup?: boolean }
   | {
       kind: 'tool'
@@ -187,6 +202,7 @@ export type Entry =
       background?: boolean
       taskId?: string
       meta?: ToolMeta | null
+      attachments?: ImageAttachment[]
     }
   | { kind: 'task_result'; id: string; tasks: TaskResultItem[]; wakeup: boolean }
   | { kind: 'notice'; id: string; tone: 'error' | 'stopped'; content: string }
@@ -221,6 +237,7 @@ export interface ChatMessage {
   role: string
   subtype?: string
   content?: string | null
+  attachments?: ImageAttachment[] | null
   tool_calls?: {
     id: string
     type: string
@@ -330,7 +347,7 @@ export type SessionSseEvent =
 export type SseEvent =
   | { type: 'text_delta'; seq: number; content: string }
   | { type: 'tool_start'; seq: number; id: string; name: string; args: Record<string, unknown> }
-  | { type: 'tool_end'; seq: number; id: string; result: string }
+  | { type: 'tool_end'; seq: number; id: string; result: string; attachments?: ImageAttachment[] }
   | { type: 'tool_meta'; seq: number; id: string; meta: ToolMeta }
   | { type: 'task_result'; seq: number; tasks: TaskResultItem[]; wakeup: boolean }
   | { type: 'compaction_start'; seq: number }

@@ -412,6 +412,7 @@ export function ChatPage({
           isA2AChild={active?.trigger === 'a2a'}
           models={m.models}
           defaultModel={m.defaultModel}
+          visionModel={m.visionModel}
           selectedModel={m.selectedModel}
           modelsError={m.modelsError}
           retiredModelNotice={m.retiredModelNotice}

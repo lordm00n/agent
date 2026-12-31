@@ -96,7 +96,8 @@ flowchart TB
 | `redis` | `redis.asyncio` | 全实例共享 Redis 客户端 |
 | `sessions` | `server/auth/sessions.py` | `RedisSessionStore`，登录 JWT 白名单 |
 | `llm` | `server/llm/openai_client.py` | `OpenAIClient`，按 provider 复用 `AsyncOpenAI` 连接池，`for_model()` 绑定具体模型 |
-| `storage` | `server/storage/s3.py` | S3 SigV4 对象存储（未配置时为 `None`，Skills/AGENTS.md 显式返回 503） |
+| `storage` | `server/storage/s3.py` | S3 SigV4 对象存储（未配置时为 `None`，Skills/AGENTS.md/图片附件显式返回 503） |
+| `attachment_store` | `server/attachments/store.py` | 基于 S3 的不可变图片附件读写 + 有界 LRU 缓存（未配 S3 时为 `None`） |
 | `hook_registry` | `server/agent/hooks.py` | 进程内串行 Hook 分发器（`before_session_start`、`run_done`） |
 | `liveness` | `server/liveness.py` | `InstanceLiveness`，心跳刷新 + Reaper 僵尸回收 + SubAgent 漏唤醒补偿 |
 | `task_manager` | `server/agent/tasks.py` | `BackgroundTaskManager`，后台任务与 SubAgent 生命周期及会话级 SSE |
@@ -108,7 +109,8 @@ flowchart TB
 |---|---|---|
 | `api/routes/health.py` | `GET /healthz`, `GET /readyz` | 无需鉴权；`/readyz` 在 1s 预算内检查 DB `SELECT 1` + Redis `PING` |
 | `api/routes/auth.py` | `/api/v1/auth/{register,login,logout,me}` | 用户注册/登录/登出/验真 |
-| `api/routes/models.py` | `GET /api/v1/models` | 暴露安全模型元信息（id / provider / context_window / is_default） |
+| `api/routes/models.py` | `GET /api/v1/models` | 暴露安全模型元信息（id / provider / context_window / input_modalities / is_default / vision_model） |
+| `api/routes/attachments.py` | `POST /api/v1/attachments/images`, `GET /api/v1/attachments/{id}` | 图片附件上传（Pillow 规范化 + S3，未配 S3 返 503）与按属主鉴权预览 |
 | `api/routes/agents.py` | `/api/v1/agents` CRUD | Agent 配置、`AGENTS.md`、Skills 版本绑定、Local 目录、A2A 编排目标（带 `expected_revision` CAS） |
 | `api/routes/sessions.py` | `POST /api/v1/agents/{id}/runs`, `/api/v1/sessions/*`, `/api/v1/runs/{id}/{events,cancel}` | 发起 Run（返回 SSE + `X-Session-Id`/`X-Run-Id`）、列表/详情、Run SSE、Session SSE、取消、删会话 |
 | `api/routes/tasks.py` | `POST /api/v1/tasks/{id}/cancel`, `GET /api/v1/tasks/{id}/subagent` | 单独取消后台任务、只读查询 SubAgent 多轮详情 |
@@ -124,7 +126,7 @@ flowchart TB
 - `[database]`：`url`、MySQL 连接池参数（`pool_pre_ping` / `pool_recycle` / `pool_size` / `max_overflow`）
 - `[redis]`：`url`
 - `[auth]`：`jwt_secret`、`token_ttl_secs`（默认 7200）
-- `[llm]`：`default_model`、`[llm.compaction_defaults]`、`[llm.providers.<id>]`、`[llm.models."<id>"]`（声明 `context_window` 即开启该模型压缩）
+- `[llm]`：`default_model`、`vision_model`（可选，须指向含 `"image"` 模态的模型）、`[llm.compaction_defaults]`、`[llm.providers.<id>]`、`[llm.models."<id>"]`（声明 `context_window` 即开启该模型压缩，`input_modalities` 缺省 `["text"]`，`supports_tools` 缺省 `true`——设为 `false` 时不暴露于主对话模型列表，仅可作 `vision_model` 等辅助模型）
 - `[sandbox]`：`local_simulation`（默认 `false`）、`domain`、`api_key`、`image`、`host_root`、`workspace_root`、`idle_timeout_seconds`、`handle_cache_size`、`handle_idle_seconds`
 - `[s3]`：`endpoint_url`、`region`、`bucket`、`prefix`、`access_key`、`secret_key`
 - `[a2a]`：`base_url`、`max_depth`（默认 3）
@@ -137,11 +139,12 @@ flowchart TB
 
 ## 3. 数据模型与存储分工
 
-### 3.1 MySQL 15 张表（`server/db/models.py`）
+### 3.1 MySQL 16 张表（`server/db/models.py`）
 
 ```mermaid
 erDiagram
     users ||--o{ sessions : "owns (user_id)"
+    users ||--o{ attachments : "uploads (user_id)"
     agents ||--o{ sessions : "runs as (agent_id)"
     agents ||--o{ agent_skills : "pins version"
     agents ||--o{ agent_local_dirs : "allows dirs"
@@ -150,7 +153,8 @@ erDiagram
     skills ||--o| skill_drafts : "at most 1 draft (revision CAS)"
     skill_versions ||--o{ agent_skills : "FK (skill_id, version_id)"
     sessions ||--o{ runs : "serial seq"
-    sessions ||--o{ messages : "global seq"
+    sessions ||--o{ messages : "global seq + attachments JSON"
+    sessions ||--o{ attachments : "binds session_id (CAS)"
     sessions ||--o{ compactions : "boundary_seq"
     sessions ||--o{ background_tasks : "async tools / sub_agent"
     sessions ||--o| sandbox_bindings : "1:1 handle"
@@ -188,6 +192,7 @@ erDiagram
 | `skills/{skill_id}/versions/{version_id}/artifact.tar.gz` | 规范化不可变 tar.gz，`put_verified` | 已发布 Skill 版本产物（`skills/library.py`） |
 | `skills/{skill_id}/drafts/{snapshot_uuid}/files/{rel_path}` | 每次保存换新前缀，DB `revision` CAS 切指针 | Skill 草稿文件快照（`skills/library.py`） |
 | `agents/{agent_id}/{sha256}/AGENTS.md` | 内容哈希寻址，DB `agents_md_hash` CAS 切指针 | Agent 的 `AGENTS.md` 真源（`agent/agents_md.py`） |
+| `attachments/{attachment_id}.{ext}` | 不可变对象，建 Run 时 `attachments.session_id` 原子 CAS 绑定 | 用户粘图与 `view_image` 提取的静态图/GIF 关键帧（`attachments/store.py`） |
 
 所有共享对象**只追加、不原地覆盖、不在线物理删除旧对象**，防止并发读者 404；旧对象按离线延迟 GC 回收。
 

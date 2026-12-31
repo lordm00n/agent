@@ -66,7 +66,7 @@ sequenceDiagram
 
 ### 2.2 关键机制要点
 
-- **多模型解析**（`runner.py:_resolve_model`）：请求显式 `model` > 会话 `meta["model"]` > `settings.default_model`；显式传未知模型在抢租约前直接 400。历史模型已下线时续聊自动回退默认模型。
+- **多模型解析与多模态投影**（`runner.py:_resolve_model`、`llm/openai_client.py`）：请求显式 `model` > 会话 `meta["model"]` > `settings.default_model`；显式传未知模型在抢租约前直接 400。历史模型已下线时续聊自动回退默认模型。`messages.attachments` 仅保存轻量 S3 引用（绝不落 base64 至 MySQL/Redis/OTel）；视觉模型在 wire 投影期并发拉取最新 8 张附件转 `image_url`（工具批附件于整批 `role="tool"` 后追加合成 `role="user"`，GIF 自动拆静帧），纯文本模型稳定投影为含 `attachment_id` 的确定性占位文本。
 - **逐条落库与断线修补**（`run_context.py`、`agent/context.py`）：`assistant` 消息在执行工具前先落库，`tool` 消息整批结束后按原始顺序落库；重加载历史时 `history_view` 按最新 `compactions` 截断并对异常中断的 run 补齐未闭合 `tool_calls` 占位。
 - **上下文压缩**（`agent/compaction.py`）：仅当模型配置了 `context_window` 时启用。估算以保留段内最新带 `usage_tokens` 且晚于最新检查点的 assistant 为锚点，后续用本地估算（ASCII 4 字/token，非 ASCII 1 字/token）；切点按完整片段回累 `keep_recent_tokens`，**绝不拆分 `tool_calls` 与其 `tool` 结果**；摘要请求直调 `llm.stream` 不经过 `agent_loop`。
 - **进程内 Hook**（`agent/hooks.py`）：支持 `before_session_start`（新会话首次运行，可按 `BEFORE_USER` / `AFTER_USER` 注入 `subtype="context"` 消息）和 `run_done`（终局落库后、终局事件发出前）；串行分发、单 handler 默认 5s 超时、fail-open（不吞 `CancelledError`）。
@@ -106,7 +106,8 @@ flowchart LR
 | `write` / `edit` | `sequential` | 否 | 经 `FileGuard` 持 Redis 写锁校验全量 SHA-256 与覆盖区间后写入 |
 | `bash` | `sequential` | 15s `adopt` | 在工作区执行命令，默认超时 30s，输出截断 64KB |
 | `skill` | `parallel` | 否 | 读本 Run `SkillCatalog` 快照或该 skill 目录内资源文件 |
-| `web_fetch` | `parallel` | 否 | 宿主侧直抓公开网页并将 HTML 转为 Markdown（常规浏览器头，DNS 拦截非公网 IP，原始响应限 1MB，不做启发式回退） |
+| `web_fetch` | `parallel` | 否 | 宿主侧直抓公开网页并将 HTML 转为 Markdown（常规浏览器头，DNS 拦截非公网 IP，原始响应限 1MB，遇 `image/*` 引导切换 `view_image`） |
+| `view_image` | `parallel` | 否 | 主模型含 `"image"` 模态或配置了 `llm.vision_model` 时注册；支持互斥三参 `path` / `url` / `attachment_id`，静态图缩放至 ≤1280px，GIF 合成去重抽 1–8 帧带时间戳静态 PNG 落 S3 并挂 `role="tool"` 的 `attachments`（视觉主模型 wire 层紧跟合成 `user` `image_url`，纯文本主模型单轮调 `vision_model` 返文字） |
 | `web_search` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Search API |
 | `web_extract` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Extract API（默认 `advanced`），由模型在遇反爬或 JS 空壳时主动调用 |
 | `a2a_call_agent` | `parallel` | 15s `adopt` | 仅 Sandbox 模式 + 非 SubAgent + 配置了非空编排目标时注入 |
@@ -210,3 +211,4 @@ flowchart LR
   - **Run SSE**（`POST /agents/{id}/runs` 或 `GET /runs/{id}/events?after_seq=0`）：推送文本增量、工具起止与 `tool_meta`（如 A2A 首帧 `context_id`、SubAgent 信息）、忙时 `task_result`、压缩提示及终局事件；本地 `abort()` 仅断订阅，停止必须走 `POST /runs/{id}/cancel`（并展示级联取消摘要）。
   - **Session SSE**（`GET /sessions/{id}/events`）：为当前打开的非草稿会话常驻维持，接收 `task_started` / `task_updated` / `task_finished` / `task_cancelled` / `wakeup_run_started`，实现后台任务栏实时更新与免刷新自动接管唤醒 Run；断线退避重连后自动回 DB 对齐。
 - **SubAgent 只读悬浮面板**（`SubAgentPanel.tsx`）：覆盖在主对话右侧，按 `subagent_id` 聚合多轮委派与追问，复用 `GET /tasks/{id}/subagent` + `GET /runs/{sub_run_id}/events` 实时跟流，支持切换多个 SubAgent 与单独终止，无子输入框。
+- **多模态图片粘贴与回显**（`Composer.tsx`、`MessageList.tsx`、`ToolCallCard.tsx`、`ImageAttachments.tsx`）：支持 `⌘V` 粘贴与选图直传 `POST /api/v1/attachments/images`（支持纯图发送，上传中锁发送钮，超限/格式错/503 内联报错与单张重试），历史与 `view_image` 展开画廊统一经 `api.ts:fetchAttachmentObjectUrl` 带 Bearer JWT 拉取 `/api/v1/attachments/{id}` 转 ObjectURL 缓存并支持大图灯箱浏览。

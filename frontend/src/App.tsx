@@ -13,6 +13,7 @@ import { AgentsPage } from '@/features/agents/AgentsPage'
 import { ChatPage } from '@/features/chat/ChatPage'
 import { SkillsPage } from '@/features/skills/SkillsPage'
 import { LoginPage } from '@/features/login/LoginPage'
+import { clearAttachmentCache } from '@/lib/api'
 import { fetchMe, getToken, logout, setUnauthorizedHandler } from '@/lib/auth'
 import { AGENTS_PATH, CHAT_PATH, LOGIN_PATH, SKILLS_PATH, chatSessionPath, useRoute } from '@/lib/routes'
 import type { User } from '@/lib/types'
@@ -37,6 +38,7 @@ function App() {
   useEffect(() => {
     // 任何请求 401(token 过期/被登出)→ 统一回登录页
     setUnauthorizedHandler(() => {
+      clearAttachmentCache()
       lastChatPath.current = CHAT_PATH
       setAuth({ phase: 'login' })
     })
@@ -106,6 +108,7 @@ function App() {
           user={auth.user}
           onLogout={() => {
             void logout()
+            clearAttachmentCache()
             lastChatPath.current = CHAT_PATH
             setAuth({ phase: 'login' })
             navigate(LOGIN_PATH, { replace: true })

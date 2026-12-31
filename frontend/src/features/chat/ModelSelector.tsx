@@ -13,13 +13,14 @@ import {
   ChevronUp,
   CircleAlert,
   Cpu,
+  Eye,
   Info,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react'
 import { Popover as PopoverPrimitive } from 'radix-ui'
 
-import { formatContextWindow } from '@/lib/chat-state'
+import { formatContextWindow, modelSupportsImage } from '@/lib/chat-state'
 import type { ModelOption } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -46,6 +47,8 @@ export function ModelSelector({
   const effectiveOpen = disabled ? false : open
 
   const activeLabel = selectedModel ?? defaultModel ?? (error ? '默认模型' : '加载模型…')
+  const activeOption = models?.find((item) => item.id === activeLabel) ?? null
+  const activeHasVision = modelSupportsImage(activeOption)
   const isSingleModel = !error && models !== null && models.length === 1
 
   // 态 4:服务端仅配置 1 个模型时省略下拉箭头,作为静默只读胶囊,不弹多余菜单
@@ -60,6 +63,13 @@ export function ModelSelector({
         >
           <Cpu className="size-3.5 shrink-0 text-neutral-500" />
           <span className="truncate">{only.id}</span>
+          {modelSupportsImage(only) && (
+            <Eye
+              data-testid="model-vision-icon"
+              aria-label="支持识图"
+              className="size-3 shrink-0 text-neutral-600"
+            />
+          )}
         </span>
         {retiredNotice && <RetiredHint notice={retiredNotice} />}
       </div>
@@ -79,6 +89,9 @@ export function ModelSelector({
         >
           <Cpu className="size-3.5 shrink-0 text-neutral-400" />
           <span className="truncate">{activeLabel}</span>
+          {activeHasVision && (
+            <Eye data-testid="model-vision-icon" aria-label="支持识图" className="size-3 shrink-0 text-neutral-400" />
+          )}
           <ChevronDown className="size-3 shrink-0 text-neutral-400" />
         </button>
       </div>
@@ -107,6 +120,13 @@ export function ModelSelector({
               <Cpu className={cn('size-3.5 shrink-0', effectiveOpen ? 'text-foreground' : 'text-neutral-600')} />
             )}
             <span className="truncate">{activeLabel}</span>
+            {activeHasVision && (
+              <Eye
+                data-testid="model-vision-icon"
+                aria-label="支持识图"
+                className="size-3 shrink-0 text-neutral-600"
+              />
+            )}
             {effectiveOpen ? (
               <ChevronUp className="size-3 shrink-0 text-foreground" />
             ) : (
@@ -187,6 +207,9 @@ export function ModelSelector({
                               <span className="shrink-0 rounded-full border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-neutral-600">
                                 默认
                               </span>
+                            )}
+                            {modelSupportsImage(item) && (
+                              <Eye aria-label="支持识图" className="size-3 shrink-0 text-neutral-500" />
                             )}
                           </span>
                           <span className="mt-0.5 block truncate font-mono text-xs text-neutral-500">

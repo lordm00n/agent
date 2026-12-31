@@ -34,6 +34,7 @@ import { CHAT_PATH, chatSessionPath, type NavigateFn } from '@/lib/routes'
 import type {
   Agent,
   Conversation,
+  ImageAttachment,
   ModelOption,
   RunRecord,
   SessionMode,
@@ -56,6 +57,7 @@ export function useSessionManager(
   const [agents, setAgents] = useState<Agent[] | null>(null)
   const [models, setModels] = useState<ModelOption[] | null>(null)
   const [defaultModel, setDefaultModel] = useState<string | null>(null)
+  const [visionModel, setVisionModel] = useState<string | null>(null)
   const [modelsError, setModelsError] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
@@ -97,6 +99,7 @@ export function useSessionManager(
       const res = await fetchModels()
       setModels(res.models)
       setDefaultModel(res.default_model)
+      setVisionModel(res.vision_model ?? null)
       setModelsError(null)
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : '无法加载可用模型列表')
@@ -592,10 +595,12 @@ export function useSessionManager(
 
   const { selectedModel, retiredModelNotice } = resolveConversationModel(active)
 
-  const send = (text: string) => {
+  const send = (text: string, attachments?: ImageAttachment[]) => {
     const conv = conversations.find((c) => c.id === activeId)
     if (!conv || conv.phase === 'streaming') return
     if (!canSendInConversation(conv).ok) return
+    const hasAttachments = Boolean(attachments && attachments.length > 0)
+    if (!text.trim() && !hasAttachments) return
     const resolved = resolveConversationModel(conv).selectedModel
     const localId = conv.id
     let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
@@ -604,13 +609,21 @@ export function useSessionManager(
     startControllers.current.set(localId, startController)
     update(localId, (c) => ({
       ...c,
-      title: c.title ?? deriveTitle(text),
+      title: c.title ?? deriveTitle(text) ?? (hasAttachments ? '图片消息' : null),
       model: resolved ?? c.model,
       updatedAt: Date.now(),
       phase: 'streaming',
       runStatus: 'running',
       lastSeq: 0, // 新 run 的 seq 从 1 重新计
-      entries: [...c.entries, { kind: 'user', id: crypto.randomUUID(), content: text }],
+      entries: [
+        ...c.entries,
+        {
+          kind: 'user',
+          id: crypto.randomUUID(),
+          content: text,
+          ...(hasAttachments ? { attachments } : {}),
+        },
+      ],
     }))
     void (async () => {
       try {
@@ -634,6 +647,7 @@ export function useSessionManager(
             mode: conv.isDraft ? conv.mode : undefined,
             workspaceDir: conv.isDraft && conv.mode === 'local' ? conv.workspaceDir : undefined,
             model: resolved ?? undefined,
+            attachmentIds: hasAttachments ? attachments!.map((a) => a.id) : undefined,
             signal: startController.signal,
             onStart: (sessionId, runId) => {
               boundId = sessionId
@@ -884,6 +898,7 @@ export function useSessionManager(
     onRetry: loadInitial,
     models,
     defaultModel,
+    visionModel,
     selectedModel,
     modelsError,
     retiredModelNotice,

@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   Code,
+  Image as ImageIcon,
   LoaderCircle,
   OctagonPause,
   Terminal,
@@ -17,10 +18,11 @@ import {
 } from 'lucide-react'
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
-import { isCascadeCancelled } from '@/lib/chat-state'
+import { isCascadeCancelled, parseViewImageResult } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
-import type { BackgroundTask, ToolMeta, ToolStatus } from '@/lib/types'
+import type { BackgroundTask, ImageAttachment, ToolMeta, ToolStatus } from '@/lib/types'
 import { A2ATaskCard } from './A2ATaskCard'
+import { ViewImageGallery } from './ImageAttachments'
 import { SubAgentTaskCard } from './SubAgentTaskCard'
 
 const STATUS: Record<ToolStatus, { label: string; textClass: string; node: React.ReactNode }> = {
@@ -51,8 +53,23 @@ const STATUS: Record<ToolStatus, { label: string; textClass: string; node: React
   },
 }
 
-/** 折叠态单行摘要:取第一个字符串参数值,否则序列化整个 args。 */
-function summarizeArgs(args: Record<string, unknown>): string {
+/** 折叠态单行摘要:view_image 突出文件名与抽帧统计,其余工具取首个字符串参数值。 */
+function summarizeArgs(name: string, args: Record<string, unknown>, result?: string, attachments?: ImageAttachment[]): string {
+  if (name === 'view_image') {
+    const rawTarget =
+      (typeof args.url === 'string' && args.url) ||
+      (typeof args.path === 'string' && args.path) ||
+      (typeof args.attachment_id === 'string' && args.attachment_id) ||
+      ''
+    const shortTarget = rawTarget.split('/').filter(Boolean).pop() || rawTarget
+    const parsed = parseViewImageResult(result)
+    const count = attachments?.length ?? parsed?.selected_frames
+    if (parsed?.is_gif && count) {
+      const dur = typeof parsed.duration_sec === 'number' ? ` (0.0s–${parsed.duration_sec.toFixed(1)}s)` : ''
+      return `${shortTarget} · 已提取 ${count} 帧关键帧${dur}`
+    }
+    if (shortTarget) return shortTarget
+  }
   for (const v of Object.values(args)) {
     if (typeof v === 'string' && v.trim()) return v
   }
@@ -62,6 +79,7 @@ function summarizeArgs(args: Record<string, unknown>): string {
 function ToolGlyph({ name }: { name: string }) {
   if (name === 'bash') return <Terminal className="size-4 shrink-0 text-neutral-600" />
   if (name === 'codemode') return <Code className="size-4 shrink-0 text-neutral-600" />
+  if (name === 'view_image') return <ImageIcon className="size-4 shrink-0 text-neutral-600" />
   return <Wrench className="size-4 shrink-0 text-muted-foreground" />
 }
 
@@ -73,6 +91,7 @@ export function ToolCallCard({
   background,
   taskId,
   meta,
+  attachments,
   task,
   selectedSubagentId,
   resolveAgentName,
@@ -86,6 +105,7 @@ export function ToolCallCard({
   background?: boolean
   taskId?: string
   meta?: ToolMeta | null
+  attachments?: ImageAttachment[]
   task?: BackgroundTask
   selectedSubagentId?: string | null
   resolveAgentName?: (agentId: string) => string
@@ -137,7 +157,7 @@ export function ToolCallCard({
         <ToolGlyph name={name} />
         <span className="shrink-0 font-mono text-[13px] font-semibold text-foreground">{name}</span>
         <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
-          {summarizeArgs(args)}
+          {summarizeArgs(name, args, result, attachments)}
         </span>
         {background && (
           <span className="shrink-0 rounded-full border border-neutral-300 bg-card px-2 py-0.5 text-[11px] font-medium text-neutral-600">
@@ -156,22 +176,28 @@ export function ToolCallCard({
         />
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <div className="space-y-2 px-3.5 pt-2 pb-1">
-          <div>
-            <div className="mb-1 text-xs text-muted-foreground">参数</div>
-            <pre className="max-h-48 overflow-auto rounded-md border bg-card p-3 font-mono text-xs leading-relaxed">
-              {JSON.stringify(args, null, 2)}
-            </pre>
+        {name === 'view_image' && status !== 'error' && (attachments?.length || result) ? (
+          <div className="mt-1 overflow-hidden rounded-xl border border-border bg-card">
+            <ViewImageGallery args={args} result={result} attachments={attachments} />
           </div>
-          {result !== undefined && (
+        ) : (
+          <div className="space-y-2 px-3.5 pt-2 pb-1">
             <div>
-              <div className="mb-1 text-xs text-muted-foreground">结果</div>
-              <pre className="max-h-64 overflow-auto rounded-md border bg-card p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
-                {result}
+              <div className="mb-1 text-xs text-muted-foreground">参数</div>
+              <pre className="max-h-48 overflow-auto rounded-md border bg-card p-3 font-mono text-xs leading-relaxed">
+                {JSON.stringify(args, null, 2)}
               </pre>
             </div>
-          )}
-        </div>
+            {result !== undefined && (
+              <div>
+                <div className="mb-1 text-xs text-muted-foreground">结果</div>
+                <pre className="max-h-64 overflow-auto rounded-md border bg-card p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+                  {result}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
       </CollapsibleContent>
     </Collapsible>
   )

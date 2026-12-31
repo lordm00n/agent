@@ -8,6 +8,7 @@ import { useEffect, useRef } from 'react'
 import { Bot, Check, CircleAlert, OctagonPause, TriangleAlert, X } from 'lucide-react'
 
 import { MarkdownContent } from '@/components/MarkdownContent'
+import { UserMessageAttachments } from './ImageAttachments'
 import { ToolCallCard } from './ToolCallCard'
 import { formatTaskResultSummary } from '@/lib/chat-state'
 import { cn } from '@/lib/utils'
@@ -48,13 +49,21 @@ function EntryView({
   switch (entry.kind) {
     case 'user':
       return (
-        <div className="flex flex-col items-end gap-1">
+        <div className="flex flex-col items-end gap-1.5">
           {a2aOriginLabel && (
             <span className="text-xs text-muted-foreground">{a2aOriginLabel}</span>
           )}
-          <div className="max-w-[75%] rounded-2xl rounded-br-[4px] bg-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-card">
-            {entry.content}
-          </div>
+          {entry.attachments && entry.attachments.length > 0 && (
+            <UserMessageAttachments attachments={entry.attachments} />
+          )}
+          {entry.content.trim() && (
+            <div
+              data-testid="user-text-bubble"
+              className="max-w-[75%] rounded-2xl rounded-br-[4px] bg-foreground px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-card"
+            >
+              {entry.content}
+            </div>
+          )}
         </div>
       )
     case 'assistant':
@@ -88,6 +97,7 @@ function EntryView({
               background={entry.background}
               taskId={entry.taskId}
               meta={entry.meta}
+              attachments={entry.attachments}
               task={linkedTask}
               selectedSubagentId={selectedSubagentId}
               resolveAgentName={resolveAgentName}
