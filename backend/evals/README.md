@@ -18,7 +18,7 @@ pytest 在收集题目前自动加载该文件，无需 `source`。优先级为 
 uv run --group eval pytest evals/ -m regression -k read-only -v
 ```
 
-- 业务集与 GAIA 需要能创建临时容器且支持网络策略的 OpenSandbox。容器无宿主机挂载，默认拒绝外联，不可用时不回退本机执行。`EVAL_SANDBOX_IMAGE` 默认为 `python:3.13-slim`；涉及 PDF、表格、图片或音频时，请在镜像中预装所需工具。宿主侧 `web_fetch` 可读公开网页；设置 `EVAL_TAVILY_API_KEY` 才提供 `web_search`。
+- 业务集与 GAIA 需要能创建临时容器的 OpenSandbox。容器无宿主机挂载，与生产一致开放外网访问，不可用时不回退本机执行。`EVAL_SANDBOX_IMAGE` 默认为 `python:3.13-slim`；涉及 PDF、表格、图片或音频时，请在镜像中预装所需工具。宿主侧 `web_fetch` 可直抓公开网页并转 Markdown；设置 `EVAL_TAVILY_API_KEY` 后额外提供 `web_search` 与 `web_extract`。
 - 在 [cases/](cases/workspace.yaml) 增加业务案例，`id` 跨文件唯一。`messages` 按顺序复用同一会话，`output_contains` 检查最终回复，`required_tools` 看成功调用，`forbidden_tools` 看尝试，`workspace_unchanged` 比较文件路径和内容。每题/每次试验使用独立临时库与 FakeRedis。
 
 ## 准备外部题库（按需）

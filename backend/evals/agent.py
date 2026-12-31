@@ -64,11 +64,9 @@ async def open_agent(tmp_path, settings, *, llm=None, registry=None, capture_con
                 raise ValueError("OpenSandbox required: set EVAL_SANDBOX_DOMAIN")
             from opensandbox import Sandbox
             from opensandbox.config import ConnectionConfig
-            from opensandbox.models.sandboxes import NetworkPolicy
 
             config = ConnectionConfig(domain=settings.open_sandbox_domain, api_key=settings.open_sandbox_api_key or None)
             sandbox = await Sandbox.create(settings.sandbox_image, connection_config=config,
-                                           network_policy=NetworkPolicy(defaultAction="deny"),
                                            timeout=timedelta(seconds=settings.sandbox_idle_timeout_seconds))
             stack.push_async_callback(sandbox.destroy)
             workspace = SandboxWorkspace(OpenSandboxBackend(sandbox))

@@ -60,8 +60,8 @@ def select(source, groups, profile):
     return selected
 
 
-ToolName = Literal["read", "write", "edit", "bash", "web_fetch", "web_search", "skill",
-                   "codemode", "sub_agent", "a2a_call_agent"]
+ToolName = Literal["read", "write", "edit", "bash", "web_fetch", "web_search", "web_extract",
+                   "skill", "codemode", "sub_agent", "a2a_call_agent"]
 
 
 class Expectations(BaseModel):

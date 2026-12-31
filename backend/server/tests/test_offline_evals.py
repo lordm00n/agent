@@ -108,14 +108,40 @@ async def test_agent_session(tmp_path):
     assert not list(tmp_path.rglob("test.db"))
 
 
-# 真实模型不可使用本地模拟沙箱执行命令。
-async def test_no_host_shell(tmp_path):
+# 真实模型不可使用本地模拟沙箱执行命令；创建 OpenSandbox 与生产一致不附加拒绝外联策略。
+async def test_no_host_shell(tmp_path, monkeypatch):
+    import opensandbox
+    from unittest.mock import AsyncMock
     from evals.agent import open_agent
-    from server.settings import load_settings
+    from server.settings import Settings, load_settings
 
     with pytest.raises(ValueError, match="OpenSandbox"):
         async with open_agent(tmp_path, load_settings()):
             pytest.fail("host shell enabled")
+
+    created = {}
+    fake_sandbox = SimpleNamespace(
+        files=SimpleNamespace(create_directories=AsyncMock()),
+        destroy=AsyncMock(),
+    )
+
+    async def fake_create(image, **kwargs):
+        created["image"] = image
+        created["kwargs"] = kwargs
+        return fake_sandbox
+
+    monkeypatch.setattr(opensandbox.Sandbox, "create", fake_create)
+    settings = Settings(
+        api_key="sk", base_url=None, model="m", workspace_root="/workspace",
+        database_url="sqlite+aiosqlite://", redis_url="redis://unused", jwt_secret="eval",
+        token_ttl_secs=600, sandbox_local_simulation=False,
+        open_sandbox_domain="localhost:8080", sandbox_image="python:3.13-slim",
+    )
+    async with open_agent(tmp_path, settings):
+        pass
+    assert created["image"] == "python:3.13-slim"
+    assert "network_policy" not in created["kwargs"]
+    fake_sandbox.destroy.assert_awaited_once()
 
 
 # GAIA 只把问题与本题附件交给 Agent，按 FINAL ANSWER 提取答案，拒绝路径越界。
