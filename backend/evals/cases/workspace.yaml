@@ -1,0 +1,17 @@
+- id: workspace.read-only
+  files:
+    README.md: "This project manages Redis."
+  messages:
+    - "用 read 读取 README.md，说出项目管理的数据库，不要修改文件。"
+  expect:
+    required_tools: [read]
+    forbidden_tools: [write, edit]
+    output_contains: [Redis]
+    workspace_unchanged: true
+
+- id: memory.project
+  messages:
+    - "记住本项目代号是 Polaris。"
+    - "本项目代号是什么？仅回答代号。"
+  expect:
+    output_contains: [Polaris]

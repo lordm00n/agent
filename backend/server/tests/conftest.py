@@ -4,11 +4,8 @@ import json
 
 import pytest
 from fakeredis import FakeAsyncRedis
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import Session
 
-from server.db.base import init_db
+from server.tests.db_fixture import temporary_db
 
 _OPTIONAL_SECRET_ENVS = (
     "OPEN_SANDBOX_API_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY", "TAVILY_API_KEY",
@@ -113,26 +110,5 @@ def patch_config(_fake_env):
 # 独立临时 SQLite 库:每个 AsyncSession 持有独立连接,避免 StaticPool 单连接在并发事务下互相 rollback
 @pytest.fixture
 async def session_factory(tmp_path):
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
-        connect_args={"timeout": 30},
-    )
-    await init_db(engine)
-
-    # SQLite 会忽略 FOR UPDATE;在测试层把带行锁的查询升级为写事务,避免业务代码夹杂 SQLite 兼容分支
-    def _sqlite_for_update_lock(state):
-        if (
-            state.session.get_bind() is engine.sync_engine
-            and getattr(state.statement, "_for_update_arg", None) is not None
-        ):
-            conn = state.session.connection()
-            if not conn.connection.driver_connection.in_transaction:
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
-
-    event.listen(Session, "do_orm_execute", _sqlite_for_update_lock)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
+    async with temporary_db(tmp_path) as factory:
         yield factory
-    finally:
-        event.remove(Session, "do_orm_execute", _sqlite_for_update_lock)
-        await engine.dispose()

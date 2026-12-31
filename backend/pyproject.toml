@@ -37,6 +37,11 @@ module-root = ""
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["server/tests"]
+markers = [
+    "regression: local agent cases",
+    "gaia: GAIA 2023 validation",
+    "tau3: tau3-bench v1.0.1 text",
+]
 
 [dependency-groups]
 dev = [
@@ -45,4 +50,9 @@ dev = [
     "httpx>=0.28.1",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
+]
+eval = [
+    "numpy>=2.3.3",
+    "opik==2.5.7",
+    "pyarrow==27.0.0",
 ]

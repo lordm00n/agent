@@ -131,6 +131,10 @@ flowchart TB
 - `[tools.tavily]`：`api_key`（非空自动注册 `web_search`）
 - `[telemetry]`（可选，默认关闭）：`enabled`、`otlp_endpoint`、`api_key`、`workspace`、`project_name`、`environment`、`service_name`、`service_namespace`、`service_version`、`attribute_mode`（`"opik"` / `"otel"`）、`capture_content`、`max_attr_chars`、`export_batch_size`、`a2a_trust_incoming_trace`；由 `server/telemetry.py` 单点收口 OTel OTLP/HTTP 导出（兼容 Opik）
 
+### 2.4 离线评测（独立 pytest 进程）
+
+[backend/evals](../../backend/evals/README.md) 在 pytest 收集题目前加载 `backend/evals/.env`（[模板](../../backend/evals/.env.example)），已有环境变量优先，不读取后端 `.env` 或 `config.toml`。评测显式注入独立 Settings、临时 SQLite、FakeRedis 和内存 Span 收集器，复用 `create_app` 与 `RunManager`。业务 YAML 和 GAIA 使用临时 OpenSandbox；τ³ 只注册领域工具，经 stdio 与 Python 3.13 官方环境交互。题库与评分留在本地，只有 `--report-opik` 才同步轻量索引、导出脱敏 Span，并按 `app.run_id` 将实验项关联到已有 Trace。生产 `server` 不依赖评测 SDK。
+
 ## 3. 数据模型与存储分工
 
 ### 3.1 MySQL 15 张表（`server/db/models.py`）

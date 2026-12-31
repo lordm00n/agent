@@ -1,0 +1,373 @@
+"""离线评测契约：普通测试不下载题库、不调用模型、不连接 Opik。"""
+
+import json
+import os
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import yaml
+
+from evals.cases import business_cases, select, trials
+from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+
+
+# 收集题目前只加载评测目录的 .env；终端优先，缺文件时不向上读取后端配置。
+def test_eval_dotenv(tmp_path, monkeypatch):
+    from evals import conftest
+
+    root = tmp_path / "evals"
+    root.mkdir()
+    (tmp_path / ".env").write_text("EVAL_API_KEY=backend\n")
+    monkeypatch.setattr(conftest, "ROOT", root)
+    monkeypatch.setattr(os, "environ", {"EVAL_MODEL": "ci"})
+    conftest.pytest_configure()
+    assert "EVAL_API_KEY" not in os.environ
+    (root / ".env").write_text("EVAL_MODEL=file\nEVAL_SANDBOX_API_KEY=test\nGAIA_DIR=/data\nGAIA_SCORER=${GAIA_DIR}/scorer.py\n")
+    conftest.pytest_configure()
+    assert os.environ["EVAL_MODEL"] == "ci"
+    assert os.environ["EVAL_SANDBOX_API_KEY"] == "test"
+    assert os.environ["GAIA_SCORER"] == "/data/scorer.py"
+
+
+# 两个固定子集按难度/领域分层，官方清单重排不换题，只有 τ³ 全量重复四次。
+def test_profiles():
+    sizes = {"gaia": {"1": 53, "2": 86, "3": 26}, "tau3": {"airline": 50, "retail": 114, "telecom": 114}}
+    counts = {}
+    for source, groups in sizes.items():
+        rows = {k: [str(i) for i in range(n)] for k, n in groups.items()}
+        previous = set()
+        for profile in ("smoke", "regression", "full"):
+            picked = select(source, rows, profile)
+            assert picked == select(source, {k: v[::-1] for k, v in rows.items()}, profile)
+            assert previous < set(picked)
+            previous = set(picked)
+            counts[profile] = counts.get(profile, 0) + len(picked) * trials(source, profile)
+        rows[next(iter(rows))][0] = "1"
+        with pytest.raises(ValueError):
+            select(source, rows, "smoke")
+    assert counts == {"smoke": 12, "regression": 60, "full": 1277}
+
+
+# 修改期望只改变案例版本，不泄露题面、文件和判分内容。
+def test_case_index(tmp_path):
+    row = {"id": "case-1", "messages": ["private"], "expect": {"output_contains": ["secret"]}}
+    file = tmp_path / "a.yaml"
+    file.write_text(yaml.safe_dump([row]))
+    first, = business_cases(tmp_path)
+    assert "private" not in json.dumps(first.index) and "secret" not in json.dumps(first.index)
+    row["expect"]["output_contains"] = ["changed"]
+    file.write_text(yaml.safe_dump([row]))
+    second, = business_cases(tmp_path)
+    assert first.id == second.id and first.index != second.index
+    file.write_text(yaml.safe_dump([row, row]))
+    with pytest.raises(ValueError):
+        business_cases(tmp_path)
+
+
+# 非法案例必须在调用模型之前失败。
+@pytest.mark.parametrize("patch", [
+    {"messages": []}, {"files": {"../bad": "x"}}, {"files": {"/foo": "x"}},
+    {"expect": {"typo": True}}, {"expect": {"required_tools": ["made_up"]}}, {"expect": {}},
+])
+def test_invalid_cases(tmp_path, patch):
+    row = {"id": "test", "messages": ["go"], "expect": {"workspace_unchanged": True}, **patch}
+    (tmp_path / "a.yaml").write_text(yaml.safe_dump([row]))
+    with pytest.raises(ValueError):
+        business_cases(tmp_path)
+
+
+# 真 RunManager + 假模型：工作区预置、工具证据、多轮复用和文件差异都必须来自本次试验。
+async def test_agent_session(tmp_path):
+    from evals.agent import open_agent
+    from server.settings import load_settings
+
+    class Model:
+        calls = 0
+
+        async def stream(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                yield ToolCallDelta(0, "read1", "read", '{"path":"README.md"}')
+                yield Finish("tool_calls", 5)
+            else:
+                assert any(m["role"] == "tool" and "Redis" in m["content"] for m in messages)
+                yield TextDelta("Redis")
+                yield Finish("stop", 3)
+
+    case = next(c for c in business_cases() if c.id == "workspace.read-only")
+    async with open_agent(tmp_path, load_settings(), llm=Model()) as agent:
+        await agent.prepare(case.data["files"])
+        first = await agent.run(case.data["messages"][0])
+        second = await agent.run("再说一次")
+        assert first.run_id != second.run_id and first.session_id == second.session_id
+        assert first.output == second.output == "Redis"
+        assert all((await agent.check(case.data["expect"])).values())
+        await agent.workspace.write_text("other.txt", "changed")
+        assert not (await agent.check(case.data["expect"]))["workspace_unchanged"]
+    assert not list(tmp_path.rglob("test.db"))
+
+
+# 真实模型不可使用本地模拟沙箱执行命令。
+async def test_no_host_shell(tmp_path):
+    from evals.agent import open_agent
+    from server.settings import load_settings
+
+    with pytest.raises(ValueError, match="OpenSandbox"):
+        async with open_agent(tmp_path, load_settings()):
+            pytest.fail("host shell enabled")
+
+
+# GAIA 只把问题与本题附件交给 Agent，按 FINAL ANSWER 提取答案，拒绝路径越界。
+def test_gaia(tmp_path):
+    from evals.benchmarks.gaia import answer, attachment
+
+    assert answer("calculation\nFINAL ANSWER: 42\n") == "42"
+    assert answer("Paris") == "Paris"
+    path = tmp_path / "file.pdf"
+    path.write_bytes(b"pdf")
+    assert attachment(tmp_path, "file.pdf") == path
+    for name in ("../data", "metadata.parquet", "/etc/passwd", "missing.pdf"):
+        with pytest.raises(ValueError):
+            attachment(tmp_path, name)
+
+
+# τ³ 批量调用保持一次官方 assistant 动作，按 call_id 回填，不转成下一条用户消息。
+async def test_tau_batch(tmp_path):
+    from evals.agent import open_agent
+    from evals.benchmarks.tau3 import ProxyTools
+    from server.settings import load_settings
+
+    calls = []
+
+    async def exchange(batch):
+        calls.append(batch)
+        return [{"id": t["id"], "content": "order-" + t["id"], "error": False} for t in reversed(batch)]
+
+    class Model:
+        async def stream(self, messages, tools):
+            assert len(tools) == 1
+            if messages[-1]["role"] == "user":
+                yield ToolCallDelta(0, "a", "lookup", "{}")
+                yield ToolCallDelta(1, "b", "lookup", "{}")
+                yield Finish("tool_calls")
+            else:
+                assert [m["content"] for m in messages[-2:]] == ["order-a", "order-b"]
+                yield TextDelta("ok")
+                yield Finish("stop")
+
+    proxy = ProxyTools([{"name": "lookup", "description": "get", "parameters": {"type": "object"}}], exchange)
+    async with open_agent(tmp_path, load_settings(), llm=Model(), registry=proxy) as agent:
+        result = await agent.run("go")
+        assert result.output == "ok" and len(agent.turns) == 1
+        assert [[t["id"] for t in batch] for batch in calls] == [["a", "b"]]
+
+
+# 索引同步只按稳定 ID 增改选中项，重复执行不写，不能误删未选中项。
+def test_index_sync():
+    from evals.opik_reporter import sync_index
+
+    dataset = Mock()
+    a, b = business_cases()[:2]
+    rows = [{"id": "original", **a.index}, {"id": "other", **b.index}]
+    dataset.get_version_info.return_value = SimpleNamespace(id="version", version_name="v1")
+    dataset.get_version_view.return_value.get_items.return_value = rows
+    dataset.get_items.return_value = rows
+    assert sync_index(dataset, [a]) == ("version", {a.id: "original"})
+    dataset.insert.assert_not_called()
+    dataset.update.assert_not_called()
+    dataset.get_items.return_value = [{**rows[0], "case_revision": "old"}, rows[1]]
+    sync_index(dataset, [a])
+    dataset.update.assert_called_once_with([rows[0]])
+    dataset.delete.assert_not_called()
+    dataset.get_items.return_value = [rows[0], rows[0]]
+    with pytest.raises(ValueError):
+        sync_index(dataset, [a])
+
+
+# 异常、事件、资源和自定义 span 名称都不能把题目正文带到 OTLP。
+def test_sanitized_trace():
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+    from evals.opik_reporter import sanitize
+
+    provider = TracerProvider(resource=Resource({"host": "secret"}))
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("agent.runtime").start_as_current_span("secret") as span:
+        span.set_attribute("input", "secret")
+        span.set_attribute("opik.metadata.app.run_id", "rid")
+        span.record_exception(ValueError("secret"))
+        span.set_status(StatusCode.ERROR, "secret")
+    clean = sanitize(exporter.get_finished_spans()[0], project="custom-eval")
+    assert clean.attributes["opik.metadata.app.run_id"] == "rid"
+    assert clean.resource.attributes["opik.project_name"] == "custom-eval"
+    assert clean.status.status_code == StatusCode.ERROR
+    assert "secret" not in clean.to_json()
+    provider.shutdown()
+
+
+# 显式开启 EVAL_CAPTURE_CONTENT 时，采集层与 sanitize 同步放行 chat 与工具正文，但仍过滤未知属性和资源字段。
+async def test_capture_content_opt_in(tmp_path, monkeypatch):
+    import opik
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+    from evals import opik_reporter
+    from evals.agent import open_agent
+    from server.settings import load_settings
+
+    # 1. sanitize 在 capture_content=True 时放行正文与错误描述，仍丢弃未知属性和资源字段。
+    provider = TracerProvider(resource=Resource({"host": "secret-host"}))
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("agent.llm").start_as_current_span("chat") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        span.set_attribute("input", '{"messages":[{"role":"user","content":"hi"}]}')
+        span.set_attribute("output", '{"messages":[{"role":"assistant","content":"hello"}]}')
+        span.set_attribute("gen_ai.tool.call.arguments", '{"q":"x"}')
+        span.set_attribute("gen_ai.tool.call.result", '{"ok":true}')
+        span.set_attribute("unknown.secret", "drop-me")
+        span.set_status(StatusCode.ERROR, "fetch timeout")
+    raw = exporter.get_finished_spans()[0]
+    with_content = opik_reporter.sanitize(raw, capture_content=True)
+    assert with_content.attributes["input"].endswith('"hi"}]}')
+    assert with_content.attributes["output"].endswith('"hello"}]}')
+    assert with_content.attributes["gen_ai.tool.call.arguments"] == '{"q":"x"}'
+    assert with_content.attributes["gen_ai.tool.call.result"] == '{"ok":true}'
+    assert "unknown.secret" not in with_content.attributes
+    assert "secret-host" not in with_content.to_json()
+    assert with_content.status.description == "fetch timeout"
+    provider.shutdown()
+
+    # 2. Reporter 默认关闭，EVAL_CAPTURE_CONTENT=true 时开启。
+    monkeypatch.setattr(opik, "Opik", Mock())
+    monkeypatch.setattr(opik_reporter, "OTLPSpanExporter", Mock())
+    monkeypatch.delenv("EVAL_CAPTURE_CONTENT", raising=False)
+    assert opik_reporter.Reporter().capture_content is False
+    monkeypatch.setenv("EVAL_CAPTURE_CONTENT", "true")
+    assert opik_reporter.Reporter().capture_content is True
+
+    # 3. open_agent 随 EVAL_CAPTURE_CONTENT 切换 Span 的 input/output 记录。
+    class Model:
+        async def stream(self, messages, tools):
+            yield TextDelta("pong")
+            yield Finish("stop", 4)
+
+    monkeypatch.delenv("EVAL_CAPTURE_CONTENT", raising=False)
+    async with open_agent(tmp_path, load_settings(), llm=Model()) as agent:
+        await agent.run("ping")
+        root = next(s for s in agent.memory.get_finished_spans() if s.name == "invoke_agent")
+        assert "input" not in root.attributes and "output" not in root.attributes
+
+    monkeypatch.setenv("EVAL_CAPTURE_CONTENT", "true")
+    async with open_agent(tmp_path, load_settings(), llm=Model()) as agent:
+        await agent.run("ping")
+        root = next(s for s in agent.memory.get_finished_spans() if s.name == "invoke_agent")
+        assert "ping" in root.attributes["input"] and "pong" in root.attributes["output"]
+
+
+# OTel 延迟可等待，零/多条命中或 Thread 不一致都不可绑到实验项。
+def test_trace_lookup():
+    from evals.opik_reporter import find_trace
+
+    client = Mock()
+    trace = SimpleNamespace(id="uuid", thread_id="s")
+    client.search_traces.return_value = [trace]
+    assert find_trace(client, "s", "run", project="custom-eval") == "uuid"
+    assert client.search_traces.call_args.kwargs["project_name"] == "custom-eval"
+    assert """$["app.run_id"]""" in client.search_traces.call_args.kwargs["filter_string"]
+    for hits in ([], [trace, trace], [SimpleNamespace(id="x", thread_id="other")]):
+        client.search_traces.return_value = hits
+        with pytest.raises(ValueError):
+            find_trace(client, "s", "run", project="custom-eval")
+
+
+# 按项目隔离获取 Dataset：先在目标项目创建，409 才按项目读取并拒绝跨项目回退。
+def test_project_dataset_isolation():
+    from evals.opik_reporter import get_or_create_project_dataset
+
+    class Conflict(Exception):
+        status_code = 409
+
+    client = Mock()
+    created = SimpleNamespace(id="ds-new", project_name="proj-a")
+    client.create_dataset.return_value = created
+    assert get_or_create_project_dataset(client, "agent-regression", "proj-a") is created
+    client.create_dataset.assert_called_once_with(name="agent-regression", project_name="proj-a")
+    client.get_dataset.assert_not_called()
+
+    # 同项目已存在（409）时回退读取并校验归属项目一致。
+    existing = SimpleNamespace(id="ds-old", project_name="proj-a")
+    client.create_dataset.side_effect = Conflict()
+    client.get_dataset.return_value = existing
+    assert get_or_create_project_dataset(client, "agent-regression", "proj-a") is existing
+    client.get_dataset.assert_called_once_with(name="agent-regression", project_name="proj-a")
+
+    # 服务端跨项目返回其他项目的同名 Dataset 时必须拒绝。
+    client.get_dataset.return_value = SimpleNamespace(id="ds-other", project_name="proj-b")
+    with pytest.raises(ValueError, match="proj-b"):
+        get_or_create_project_dataset(client, "agent-regression", "proj-a")
+
+
+# OPIK_PROJECT_NAME 可配置并同步作用于 SDK 客户端与 OTLP 导出头；缺省回退默认评测项目。
+def test_opik_project_config(monkeypatch):
+    import opik
+    from evals import opik_reporter
+
+    fake_client = Mock()
+    fake_exporter = Mock()
+    monkeypatch.setattr(opik, "Opik", Mock(return_value=fake_client))
+    exporter_cls = Mock(return_value=fake_exporter)
+    monkeypatch.setattr(opik_reporter, "OTLPSpanExporter", exporter_cls)
+
+    monkeypatch.setenv("OPIK_PROJECT_NAME", "my-eval-proj")
+    reporter = opik_reporter.Reporter()
+    assert reporter.project == "my-eval-proj"
+    assert opik.Opik.call_args.kwargs["project_name"] == "my-eval-proj"
+    assert exporter_cls.call_args.kwargs["headers"]["projectName"] == "my-eval-proj"
+
+    monkeypatch.setenv("OPIK_PROJECT_NAME", "  ")
+    default_reporter = opik_reporter.Reporter()
+    assert default_reporter.project == opik_reporter.PROJECT
+
+
+# 任务运行失败不在 pytest 的异常链或本地结果中回显题目；显式要求上报时丢分必须失败。
+async def test_result_failure(tmp_path, monkeypatch):
+    from evals import test_evals
+
+    async def broken(*args):
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(test_evals, "execute", broken)
+    config = SimpleNamespace(option=SimpleNamespace(profile="smoke"), eval_directory=tmp_path, eval_records=[])
+    with pytest.raises(pytest.fail.Exception) as exc:
+        await test_evals.test_case(business_cases()[0], tmp_path, (None, None, None), config)
+    assert exc.value.__context__ is None
+    assert config.eval_records[0]["outcome"] == "error"
+    assert "secret" not in (tmp_path / "results.jsonl").read_text()
+
+
+# 即使 SDK flush 成功，回读缺分、重复 Trace 或 Item 关联错误都不能静默通过。
+def test_verify_experiment(monkeypatch):
+    from evals import opik_reporter
+
+    reporter = object.__new__(opik_reporter.Reporter)
+    reporter.client = Mock()
+    reporter.exporter = Mock()
+    exp = Mock()
+    reporter.experiments = {"gaia": (exp, {})}
+    reporter.expected = {"gaia": {"t": ("i", {"eval.accuracy": 1})}}
+    item = SimpleNamespace(trace_id="t", dataset_item_id="i", feedback_scores=[{"name": "eval.accuracy", "value": 1}])
+    exp.get_items.return_value = [item]
+    reporter.verify()
+    monkeypatch.setattr(opik_reporter, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 21, 0, 21])))
+    for bad in ([item, item], [SimpleNamespace(trace_id="t", dataset_item_id="i", feedback_scores=[])]):
+        exp.get_items.return_value = bad
+        with pytest.raises(RuntimeError, match="readback"):
+            reporter.verify()
