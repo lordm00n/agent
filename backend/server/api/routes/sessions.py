@@ -132,6 +132,7 @@ async def start_run(
             mode=req.mode,
             workspace_dir=req.workspace_dir,
             model=req.model,
+            attachment_ids=req.attachment_ids or None,
         )
     )
     disconnect_task = asyncio.create_task(_wait_disconnect(request))

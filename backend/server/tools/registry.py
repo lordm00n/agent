@@ -48,12 +48,21 @@ class ToolRegistry:
 
     async def execute(self, name: str, args: dict, *, tool_call_id: str | None = None) -> str:
         """Run a tool via dispatcher; every failure becomes an error JSON string for the model."""
+        result, _ = await self.execute_with_attachments(name, args, tool_call_id=tool_call_id)
+        return result
+
+    async def execute_with_attachments(
+        self, name: str, args: dict, *, tool_call_id: str | None = None,
+    ) -> tuple[str, list[dict] | None]:
+        """Run a tool and return (json_result, optional_lightweight_attachments)."""
+        if type(self).execute is not ToolRegistry.execute:
+            return await self.execute(name, args, tool_call_id=tool_call_id), None
         outcome = await self._dispatcher.dispatch(name, args, tool_call_id=tool_call_id)
         if not outcome.ok:
             payload: dict = {"error": outcome.error or f"tool {name} failed"}
             if outcome.meta:
                 payload["meta"] = outcome.meta
-            return json.dumps(payload, ensure_ascii=False)
+            return json.dumps(payload, ensure_ascii=False), None
         if outcome.backgrounded:
-            return json.dumps(outcome.value, ensure_ascii=False)
-        return json.dumps({"result": outcome.value}, ensure_ascii=False)
+            return json.dumps(outcome.value, ensure_ascii=False), outcome.attachments
+        return json.dumps({"result": outcome.value}, ensure_ascii=False), outcome.attachments

@@ -320,3 +320,81 @@ def test_config_example_toml_is_valid():
     assert s.open_sandbox_domain == "localhost:8080"
     assert s.tavily_api_key == ""
     assert s.telemetry.enabled is False
+
+
+# 多模态配置:input_modalities 缺省 ("text",),合法组合 ["text", "image"] 与 vision_model 正确解析,非法模态或纯文本 vision_model 启动即报错
+def test_llm_input_modalities_and_vision_model_validation(patch_config):
+    # 缺省仅有 text 模态,无 vision_model
+    s_default = load_settings()
+    assert s_default.models["gpt-4o-mini"].input_modalities == ("text",)
+    assert s_default.vision_model == ""
+
+    # 声明支持 image 与有效 vision_model
+    patch_config({
+        "llm": {
+            "default_model": "deepseek-reasoner",
+            "vision_model": "gpt-4o-mini",
+            "models": {
+                "gpt-4o-mini": {"provider": "openai", "input_modalities": ["text", "image"]},
+                "deepseek-reasoner": {"provider": "openai"},
+            },
+        },
+    })
+    s = load_settings()
+    assert s.models["gpt-4o-mini"].input_modalities == ("text", "image")
+    assert s.models["deepseek-reasoner"].input_modalities == ("text",)
+    assert s.vision_model == "gpt-4o-mini"
+
+    # vision_model 指向不含 image 模态的模型 → 启动即报错
+    patch_config({"llm": {"vision_model": "deepseek-reasoner"}})
+    with pytest.raises(ValueError, match="vision_model"):
+        load_settings()
+
+    # vision_model 指向不存在的模型 → 启动即报错
+    patch_config({"llm": {"vision_model": "missing-vision"}})
+    with pytest.raises(ValueError, match="vision_model"):
+        load_settings()
+
+    # input_modalities 含未知模态或缺失 text → 启动即报错
+    patch_config({
+        "llm": {
+            "vision_model": None,
+            "models": {"gpt-4o-mini": {"provider": "openai", "input_modalities": ["text", "audio"]}},
+        },
+    })
+    with pytest.raises(ValueError, match="input_modalities"):
+        load_settings()
+
+    patch_config({
+        "llm": {
+            "models": {"gpt-4o-mini": {"provider": "openai", "input_modalities": ["image"]}},
+        },
+    })
+    with pytest.raises(ValueError, match="input_modalities"):
+        load_settings()
+
+
+# supports_tools=false 模型允许作 vision_model 兜底,但不能作 default_model(启动 fail-fast)
+def test_supports_tools_validation_for_default_and_vision_model(patch_config):
+    patch_config({
+        "llm": {
+            "default_model": "gpt-4o-mini",
+            "vision_model": "vl-only",
+            "models": {
+                "gpt-4o-mini": {"provider": "openai"},
+                "vl-only": {
+                    "provider": "openai",
+                    "input_modalities": ["text", "image"],
+                    "supports_tools": False,
+                },
+            },
+        },
+    })
+    s = load_settings()
+    assert s.models["gpt-4o-mini"].supports_tools is True
+    assert s.models["vl-only"].supports_tools is False
+    assert s.vision_model == "vl-only"
+
+    patch_config({"llm": {"default_model": "vl-only"}})
+    with pytest.raises(ValueError, match="supports_tools"):
+        load_settings()

@@ -24,6 +24,8 @@ def _toml_val(val) -> str:
         return str(val)
     if isinstance(val, str):
         return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_toml_val(v) for v in val) + "]"
     raise TypeError(f"Unsupported TOML test value: {val!r}")
 
 

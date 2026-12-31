@@ -13,10 +13,12 @@ class ModelItemOut(BaseModel):
     provider: str
     context_window: int | None = None
     is_default: bool = False
+    input_modalities: list[str] = ["text"]
 
 
 class ModelsResponseOut(BaseModel):
     default_model: str
+    vision_model: str | None = None
     models: list[ModelItemOut]
 
 
@@ -31,8 +33,10 @@ async def list_models(request: Request) -> ModelsResponseOut:
                 provider=m.provider,
                 context_window=m.compaction_profile.context_window if m.compaction_profile else None,
                 is_default=m.id == default_id,
+                input_modalities=list(m.input_modalities),
             )
             for m in settings.models.values()
+            if m.supports_tools
         ]
     else:
         items = [
@@ -41,6 +45,11 @@ async def list_models(request: Request) -> ModelsResponseOut:
                 provider="default",
                 context_window=settings.compaction_profile.context_window if settings.compaction_profile else None,
                 is_default=True,
+                input_modalities=list(settings.input_modalities),
             )
         ]
-    return ModelsResponseOut(default_model=default_id, models=items)
+    return ModelsResponseOut(
+        default_model=default_id,
+        vision_model=settings.vision_model or None,
+        models=items,
+    )

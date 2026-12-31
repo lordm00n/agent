@@ -14,6 +14,7 @@ from server.agent.context import system_message
 from server.agent.run_context import history_view
 from server.agent.run_state import RunBadRequest, RunConflict, RunNotFound, RunSetupFailed
 from server.db import agents as agent_store
+from server.db import attachments as att_store
 from server.db import sandboxes as sandbox_store
 from server.db import sessions as store
 from server.db import skills as skill_store
@@ -28,9 +29,10 @@ from server.skills.sync import manifest_hash, sync_skills
 logger = logging.getLogger(__name__)
 
 
-def derive_title(prompt: str) -> str:
-    """标题:折叠空白后按 Unicode 码点截前 10 字(Python str 切片即码点,emoji 不劈半)。"""
-    return re.sub(r"\s+", " ", prompt).strip()[:10]
+def derive_title(prompt: str, *, has_attachments: bool = False) -> str:
+    """标题:折叠空白后按 Unicode 码点截前 10 字(Python str 切片即码点,emoji 不劈半);纯图回退「图片消息」。"""
+    title = re.sub(r"\s+", " ", prompt).strip()[:10]
+    return title or ("图片消息" if has_attachments else "")
 
 
 @dataclass
@@ -102,11 +104,16 @@ async def user_setup(
     s, *, user_id: str, agent_id: str, session_id: str | None, out_session_id: str,
     mode: str, workspace_dir: str | None, active_by_session: dict[str, str], local_enabled: bool,
     trigger: str = "user", parent_session_id: str | None = None, parent_agent_id: str | None = None,
-    call_depth: int = 0,
+    call_depth: int = 0, attachment_ids: list[str] | None = None,
 ) -> RunSetup:
     agent = await agent_store.get_agent(s, agent_id)
     if agent is None:
         raise RunNotFound("agent not found")
+    if attachment_ids:
+        try:
+            await att_store.check_draft_attachments(s, user_id, attachment_ids)
+        except att_store.AttachmentBindError as exc:
+            raise RunBadRequest(str(exc)) from None
     session = None
     if session_id is not None:
         session = await store.get_owned_session(s, user_id, session_id)

@@ -20,6 +20,7 @@ from .write import make_write_tool
 from ..a2a.tool import make_a2a_call_agent_tool
 from ..skills.tool import make_skill_tool
 from .sub_agent import make_sub_agent_tool
+from .view_image import make_view_image_tool
 from .web_extract import make_web_extract_tool
 from .web_fetch import make_web_fetch_tool
 from .web_search import make_web_search_tool
@@ -76,8 +77,16 @@ def build_registry(
     tavily_key = getattr(ctx.settings, "tavily_api_key", "") if ctx.settings is not None else ""
     blocked_urls = getattr(ctx.settings, "web_blocked_urls", ()) if ctx.settings is not None else ()
     has_web_extract = bool(tavily_key) and (allowed is None or "web_extract" in allowed)
+    vision_model = getattr(ctx.settings, "vision_model", "") if ctx.settings is not None else ""
+    has_view_image = (ctx.model_supports_image or bool(vision_model)) and (allowed is None or "view_image" in allowed)
     if allowed is None or "web_fetch" in allowed:
-        reg.register(make_web_fetch_tool(suggest_web_extract=has_web_extract, blocked_urls=blocked_urls))
+        reg.register(make_web_fetch_tool(
+            suggest_web_extract=has_web_extract,
+            suggest_view_image=has_view_image,
+            blocked_urls=blocked_urls,
+        ))
+    if has_view_image:
+        reg.register(make_view_image_tool(ctx))
     if tavily_key and (allowed is None or "web_search" in allowed):
         reg.register(make_web_search_tool(tavily_key, blocked_urls=blocked_urls))
     if has_web_extract:

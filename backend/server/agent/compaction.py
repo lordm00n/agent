@@ -8,6 +8,7 @@ import json
 import math
 
 TOOL_RESULT_MAX_CHARS = 2000
+IMAGE_TOKEN_ESTIMATE = 1000
 
 SUMMARY_SYSTEM_PROMPT = (
     "You are a context summarization assistant. Your task is to read a conversation "
@@ -55,7 +56,7 @@ def estimate_text(text: str) -> int:
 
 
 def estimate_message(message: dict) -> int:
-    """单条消息估算:正文 + tool_calls 的 name 与 arguments JSON。"""
+    """单条消息估算:正文 + tool_calls 的 name 与 arguments JSON + 在窗图片固定估算。"""
     content = message.get("content")
     tokens = estimate_text(content if isinstance(content, str) else "")
     for tc in message.get("tool_calls") or []:
@@ -63,6 +64,9 @@ def estimate_message(message: dict) -> int:
         tokens += estimate_text(str(fn.get("name") or ""))
         args = fn.get("arguments")
         tokens += estimate_text(args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False))
+    attachments = message.get("attachments")
+    if isinstance(attachments, list):
+        tokens += len(attachments) * IMAGE_TOKEN_ESTIMATE
     return tokens
 
 
@@ -122,8 +126,11 @@ def serialize_conversation(messages: list) -> str:
             if isinstance(content, str) and content:
                 parts.append(f"[Context]: {content}")
         elif role == "user":
-            if isinstance(content, str) and content:
-                parts.append(f"[User]: {content}")
+            atts = msg.get("attachments") if isinstance(msg.get("attachments"), list) else None
+            att_note = f" [Images: {', '.join(str(a.get('id', '')) for a in atts)}]" if atts else ""
+            text = content if isinstance(content, str) else ""
+            if text or att_note:
+                parts.append(f"[User]: {(text + att_note).strip()}")
         elif role == "assistant":
             if isinstance(content, str) and content:
                 parts.append(f"[Assistant]: {content}")

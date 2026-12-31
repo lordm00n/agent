@@ -22,6 +22,7 @@ from server.agent.run_lease import session_lease
 from server.agent.run_start import PreparedWorkspace, RunSetup, derive_title, prepare_workspace, user_setup, wakeup_setup
 from server.agent.run_state import RunBadRequest, RunConflict, RunNotFound, RunSetupFailed, RunState
 from server.agent.run_stream import RunStream, terminal_event
+from server.db import attachments as att_store
 from server.db import sessions as store
 from server.db import tasks as task_store
 from server.db.messages import RunInactive
@@ -54,13 +55,14 @@ class RunManager:
     def __init__(
         self, session_factory, llm, registry=None, workspace_root: str | None = None, model: str = "gpt-4o-mini",
         compaction_profile=None, sandbox_manager=None, storage=None, settings=None, hooks=None, task_manager=None,
-        *, instance_id: str = "", redis_client=None, a2a_http_client_factory=None,
+        *, instance_id: str = "", redis_client=None, a2a_http_client_factory=None, attachment_store=None,
     ):
         self._factory = session_factory
         self._llm = llm
         self._instance_id = instance_id
         self._redis = redis_client
         self._a2a_http_client_factory = a2a_http_client_factory
+        self._attachment_store = attachment_store
         self._starting: set[asyncio.Future] = set()
         self._preparing: set[asyncio.Task] = set()
         self._hooks = hooks if hooks is not None else HookRegistry()
@@ -207,6 +209,7 @@ class RunManager:
         workspace_dir: str | None = None,
         *,
         model: str | None = None,
+        attachment_ids: list[str] | None = None,
         trigger: str = "user",
         parent_session_id: str | None = None,
         parent_agent_id: str | None = None,
@@ -229,17 +232,26 @@ class RunManager:
                         mode=mode, workspace_dir=workspace_dir, active_by_session=self._active_by_session,
                         local_enabled=self._local_enabled, trigger=trigger,
                         parent_session_id=parent_session_id, parent_agent_id=parent_agent_id,
-                        call_depth=call_depth,
+                        call_depth=call_depth, attachment_ids=attachment_ids,
                     )
                 async with setup.workspace_lease:
                     started = await self._start_run_locked(
-                        setup, content, lease, requested_model=model, parent_trace_ctx=parent_trace_ctx,
+                        setup, content, lease, requested_model=model,
+                        attachment_ids=attachment_ids, parent_trace_ctx=parent_trace_ctx,
                     )
             return started
         except asyncio.CancelledError:
             if started is not None:  # 注册后等待 Redis 解锁时断连,路由还拿不到 ID
                 await self.discard_start(user_id, *started, draft=session_id is None)
             raise
+
+    def _model_supports_image(self, model_id: str) -> bool:
+        if self._settings is not None:
+            cfg = self._settings.models.get(model_id)
+            if cfg is not None:
+                return cfg.supports_image
+            return "image" in self._settings.input_modalities
+        return False
 
     def _resolve_model(self, requested: str | None, *, session_model: str | None = None):
         """解析本轮实际使用的 (model_id, upstream_model, compaction_profile, llm)。"""
@@ -257,12 +269,14 @@ class RunManager:
             if models:
                 if requested not in models:
                     raise RunBadRequest(f"模型 {requested!r} 不可用，请刷新模型列表后重新选择。")
+                if not models[requested].supports_tools:
+                    raise RunBadRequest(f"模型 {requested!r} 不支持工具调用，不能作为对话主模型。")
                 return _for_id(requested)
             if requested != default_id:
                 raise RunBadRequest(f"模型 {requested!r} 不可用，请刷新模型列表后重新选择。")
             return default_id, self._model, self._compaction_profile, self._llm
 
-        if session_model and session_model in models:
+        if session_model and session_model in models and models[session_model].supports_tools:
             return _for_id(session_model)
 
         return default_id, self._model, self._compaction_profile, self._llm
@@ -273,7 +287,9 @@ class RunManager:
             local_enabled=self._local_enabled,
         )
 
-    def _registry_for(self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str, *, llm=None):
+    def _registry_for(
+        self, setup: RunSetup, prepared: PreparedWorkspace, run_id: str, *, llm=None, model_supports_image: bool = False,
+    ):
         async def _publish_tool_meta(tool_call_id: str, meta: dict) -> None:
             state = self._runs.get(run_id)
             if state is not None and not state.finished:
@@ -294,11 +310,20 @@ class RunManager:
                 agents_md_text=prepared.agents_md_text,
                 catalog=prepared.catalog,
                 session_factory=self._factory,
+                attachment_store=self._attachment_store,
+                model_supports_image=model_supports_image,
             ),
         )
 
     async def _start_run_locked(
-        self, setup: RunSetup, content: str, lease, *, requested_model: str | None = None, parent_trace_ctx=None,
+        self,
+        setup: RunSetup,
+        content: str,
+        lease,
+        *,
+        requested_model: str | None = None,
+        attachment_ids: list[str] | None = None,
+        parent_trace_ctx=None,
     ) -> tuple[str, str]:
         sid = setup.session_id
         session_model = (setup.session.meta or {}).get("model") if setup.session is not None else None
@@ -306,7 +331,7 @@ class RunManager:
             requested_model, session_model=session_model,
         )
         prepared = await self._prepare_workspace(setup)
-        expanded = expand_skill_commands(content, prepared.catalog)
+        expanded = expand_skill_commands(content, prepared.catalog) if content else ""
         prefix = prepared.system_prefix()
         first_user = user_message(expanded)
         run_id = Run.new_id()
@@ -316,7 +341,9 @@ class RunManager:
             await self._hooks.emit(HookEvent.BEFORE_SESSION_START, BeforeSessionStartContext(
                 user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid, prompt=content, messages=messages,
             ))
-        registry = self._registry_for(setup, prepared, run_id, llm=run_llm)
+        registry = self._registry_for(
+            setup, prepared, run_id, llm=run_llm, model_supports_image=self._model_supports_image(model_id),
+        )
         await self._check_lease(lease)
         self._preparing.discard(asyncio.current_task())
         try:
@@ -331,17 +358,20 @@ class RunManager:
                         model=model_id,
                         trigger=setup.trigger, deliver_task_ids=[t.id for t in undelivered] or None,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
+                        bind_attachment_ids=attachment_ids,
                     )
                     messages = prefix + setup.history + initial_msgs
                 else:
                     _, run = await store.create_session_and_run(
                         s, user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid,
-                        title=derive_title(content), prompt=content, initial_messages=messages[len(prefix):],
+                        title=derive_title(content, has_attachments=bool(attachment_ids)),
+                        prompt=content, initial_messages=messages[len(prefix):],
                         mode=setup.mode, workspace_dir=setup.workspace_dir,
                         model=model_id,
                         trigger=setup.trigger, parent_session_id=setup.parent_session_id,
                         parent_agent_id=setup.parent_agent_id,
                         run_id=run_id, owner_instance_id=self._instance_id, seqs_out=initial_seqs,
+                        bind_attachment_ids=attachment_ids,
                     )
             # commit/close 后到注册之间不能再有 await,否则可能留下没有执行句柄的 running 行。
             self._register_and_launch(
@@ -350,6 +380,8 @@ class RunManager:
                 model=upstream_model, compaction_profile=compaction_profile, llm=run_llm,
                 parent_trace_ctx=parent_trace_ctx,
             )
+        except att_store.AttachmentBindError as exc:
+            raise RunBadRequest(str(exc)) from exc
         except store.SessionGone as exc:
             raise RunNotFound(str(exc)) from exc
         except store.SessionBusy as exc:
@@ -396,7 +428,9 @@ class RunManager:
                 if not any(t.status in ("completed", "failed") for t in undelivered):
                     return None
                 tr_msg = task_result_message(undelivered)
-                registry = self._registry_for(setup, prepared, run_id, llm=run_llm)
+                registry = self._registry_for(
+                    setup, prepared, run_id, llm=run_llm, model_supports_image=self._model_supports_image(_model_id),
+                )
                 run = await store.create_run(
                     s, setup.session, prompt="", initial_messages=[tr_msg],
                     trigger="task_wakeup", deliver_task_ids=[t.id for t in undelivered],

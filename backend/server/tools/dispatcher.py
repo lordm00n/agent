@@ -68,6 +68,16 @@ class ExecutionContext:
     agents_md_text: str = ""
     catalog: object = None  # SkillCatalog | None
     session_factory: object = None
+    attachment_store: object = None  # AttachmentStore | None
+    model_supports_image: bool = False
+
+
+@dataclass(frozen=True)
+class ToolResultWithAttachments:
+    """工具同时返回结构化结果与轻量图片附件引用(如 view_image)。"""
+
+    payload: Any
+    attachments: list[dict]
 
 
 @dataclass
@@ -77,6 +87,7 @@ class ToolOutcome:
     error: str | None = None
     backgrounded: bool = False
     meta: dict | None = None
+    attachments: list[dict] | None = None
 
 
 _TYPE_CHECKS = {
@@ -201,6 +212,8 @@ class ToolDispatcher:
                 if getattr(val, "__class__", None).__name__ == "SubagentLaunched":
                     await _report_meta(val.meta)
                     return ToolOutcome(ok=True, value=val.payload, backgrounded=True, meta=val.meta)
+                if isinstance(val, ToolResultWithAttachments):
+                    return ToolOutcome(ok=True, value=val.payload, meta=latest_meta, attachments=val.attachments)
                 return ToolOutcome(ok=True, value=val, meta=latest_meta)
             except Exception as e:
                 return ToolOutcome(ok=False, error=f"tool {tool.name} failed: {e}", meta=latest_meta)

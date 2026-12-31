@@ -26,6 +26,7 @@ from server.sandbox.manager import SandboxHandle, SandboxManager
 from server.sandbox.workspace import LocalWorkspaceBackend, OpenSandboxBackend, SandboxWorkspace
 from server.settings import Settings, TelemetryConfig
 from server.tests.db_fixture import temporary_db
+from server.tests.helpers import MemoryObjectStorage
 
 
 DEFAULT_WEB_BLOCKED_URLS = (
@@ -45,9 +46,21 @@ def eval_web_blocked_urls() -> tuple[str, ...]:
 
 def eval_settings(*, simulated_tools=False):
     # 不加载开发机 .env / config.toml，尤其不可复用生产存储、遥测端点。
+    from server.settings import ModelConfig, ProviderConfig
+
+    model_id = os.environ["EVAL_MODEL"]
+    raw_modalities = [m.strip().lower() for m in os.getenv("EVAL_MODEL_INPUT_MODALITIES", "text").split(",") if m.strip()]
+    modalities = tuple(dict.fromkeys(raw_modalities)) or ("text",)
+    vision_model = os.getenv("EVAL_VISION_MODEL", "").strip()
+    providers = {"eval": ProviderConfig("eval", os.environ["EVAL_API_KEY"], os.getenv("EVAL_BASE_URL") or None)}
+    models = {model_id: ModelConfig(model_id, "eval", model_id, input_modalities=modalities)}
+    if vision_model and vision_model not in models:
+        models[vision_model] = ModelConfig(vision_model, "eval", vision_model, input_modalities=("text", "image"))
     return Settings(
         api_key=os.environ["EVAL_API_KEY"], base_url=os.getenv("EVAL_BASE_URL"),
-        model=os.environ["EVAL_MODEL"], workspace_root="/workspace",
+        model=model_id, default_model=model_id, vision_model=vision_model,
+        input_modalities=modalities, providers=providers, models=models,
+        workspace_root="/workspace",
         database_url="sqlite+aiosqlite://", redis_url="redis://unused", jwt_secret="eval-only",
         token_ttl_secs=600, sandbox_local_simulation=simulated_tools,
         open_sandbox_domain=os.getenv("EVAL_SANDBOX_DOMAIN", ""),
@@ -103,7 +116,8 @@ async def open_agent(tmp_path, settings, *, llm=None, registry=None, capture_con
         settings = replace(settings, telemetry=TelemetryConfig(capture_content=capture), s3_access_key="",
                            local_mode_enabled=False)
         app = create_app(settings=settings, llm=llm, registry=registry, session_factory=factory,
-                         redis_client=redis, sandbox_manager=SandboxManager(settings, sandbox_factory=bind),
+                         redis_client=redis, storage=MemoryObjectStorage(),
+                         sandbox_manager=SandboxManager(settings, sandbox_factory=bind),
                          tracer_provider=provider)
         await stack.enter_async_context(app.router.lifespan_context(app))
         yield EvalAgent(app.state, user.id, agent.id, workspace, memory)

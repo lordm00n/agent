@@ -124,8 +124,19 @@ def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "\n[truncated]"
 
 
+def _strip_data_urls(obj: Any) -> Any:
+    """递归脱敏 data:image/...;base64,... 为 "[image]",杜绝 base64 落入 OTel Span。"""
+    if isinstance(obj, str):
+        return "[image]" if obj.startswith("data:image/") and ";base64," in obj[:64] else obj
+    if isinstance(obj, list):
+        return [_strip_data_urls(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _strip_data_urls(v) for k, v in obj.items()}
+    return obj
+
+
 def _dump_json(obj: Any, limit: int) -> str:
-    return _truncate(json.dumps(obj, ensure_ascii=False, default=str), limit)
+    return _truncate(json.dumps(_strip_data_urls(obj), ensure_ascii=False, default=str), limit)
 
 
 def _set(span, key: str, value: Any) -> None:

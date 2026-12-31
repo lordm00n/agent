@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from server.agent.hooks import HookRegistry
 from server.agent.runner import RunManager
 from server.agent.tasks import BackgroundTaskManager, TaskUnavailable
-from server.api.routes import a2a, agents, auth, health, local, models, sessions, skills, tasks
+from server.api.routes import a2a, agents, attachments, auth, health, local, models, sessions, skills, tasks
+from server.attachments.store import AttachmentStore
 from server.auth.sessions import RedisSessionStore
 from server.db.base import make_engine, make_session_factory
 from server.deadline import bounded
@@ -106,10 +107,11 @@ def create_app(
     app.state.stopping = False
     app.state.instance_id = resolved_instance_id
     app.state.redis = shared_redis
-    app.state.llm = llm if llm is not None else OpenAIClient(settings)
+    app.state.storage = storage if storage is not None else _default_storage(settings)
+    app.state.attachment_store = AttachmentStore(app.state.storage) if app.state.storage is not None else None
+    app.state.llm = llm if llm is not None else OpenAIClient(settings, attachment_store=app.state.attachment_store)
     app.state.registry = registry
     app.state.session_factory = session_factory
-    app.state.storage = storage if storage is not None else _default_storage(settings)
     app.state.settings = settings
     app.state.hook_registry = hook_registry if hook_registry is not None else HookRegistry()
     app.state.liveness = InstanceLiveness(
@@ -143,6 +145,7 @@ def create_app(
         instance_id=resolved_instance_id,
         redis_client=shared_redis,
         a2a_http_client_factory=a2a_http_client_factory,
+        attachment_store=app.state.attachment_store,
     )
     app.state.liveness.bind_wakeup(app.state.run_manager.start_wakeup_run)
     app.state.sessions = sessions_store or RedisSessionStore(shared_redis)
@@ -150,6 +153,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(models.router)
+    app.include_router(attachments.router)
     app.include_router(agents.router)
     app.include_router(sessions.router)
     app.include_router(tasks.router)

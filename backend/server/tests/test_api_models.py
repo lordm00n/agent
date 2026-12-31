@@ -43,9 +43,10 @@ async def test_list_models_requires_auth_and_hides_secrets(session_factory, monk
             },
             "models": {
                 "gpt-4o-mini": None,
-                "Xing4.1-Preview": {"provider": "teleai", "context_window": 1000000},
+                "Xing4.1-Preview": {"provider": "teleai", "context_window": 1000000, "input_modalities": ["text", "image"]},
                 "fast": {"provider": "openrouter", "upstream_model": "nvidia/nemotron:free", "context_window": 128000},
             },
+            "vision_model": "Xing4.1-Preview",
         },
     })
     app = create_app(session_factory=session_factory, llm=_MultiModelFakeLLM([]))
@@ -59,9 +60,22 @@ async def test_list_models_requires_auth_and_hides_secrets(session_factory, monk
         assert resp.status_code == 200
         body = resp.json()
         assert body["default_model"] == "Xing4.1-Preview"
+        assert body["vision_model"] == "Xing4.1-Preview"
         assert body["models"] == [
-            {"id": "Xing4.1-Preview", "provider": "teleai", "context_window": 1000000, "is_default": True},
-            {"id": "fast", "provider": "openrouter", "context_window": 128000, "is_default": False},
+            {
+                "id": "Xing4.1-Preview",
+                "provider": "teleai",
+                "context_window": 1000000,
+                "is_default": True,
+                "input_modalities": ["text", "image"],
+            },
+            {
+                "id": "fast",
+                "provider": "openrouter",
+                "context_window": 128000,
+                "is_default": False,
+                "input_modalities": ["text"],
+            },
         ]
         assert "sk-secret-or" not in resp.text and "sk-test" not in resp.text and "teleai.com.cn" not in resp.text
 
@@ -163,3 +177,39 @@ async def test_openai_client_caches_provider_clients_and_closes_all(monkeypatch,
     await client.aclose()
     for _, mock in created:
         mock.close.assert_awaited_once()
+
+
+# supports_tools=false 模型:对 GET /api/v1/models 隐藏(不混入主模型下拉),POST /runs 显式指定返 400,但 vision_model 仍照常返回
+async def test_non_tool_model_hidden_from_list_and_rejected_for_chat_run(session_factory, patch_config):
+    patch_config({
+        "llm": {
+            "default_model": "main-text",
+            "vision_model": "vl-only",
+            "models": {
+                "gpt-4o-mini": None,
+                "main-text": {"provider": "openai", "context_window": 128000},
+                "vl-only": {
+                    "provider": "openai",
+                    "input_modalities": ["text", "image"],
+                    "supports_tools": False,
+                },
+            },
+        },
+    })
+    app = create_app(session_factory=session_factory, llm=_MultiModelFakeLLM([]))
+    await auth_bypass(app, session_factory)
+    async with session_factory() as s:
+        agent = await agent_store.create_agent(s, "bot")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/api/v1/models")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["default_model"] == "main-text"
+        assert body["vision_model"] == "vl-only"
+        assert [m["id"] for m in body["models"]] == ["main-text"]
+
+        bad = await client.post(f"/api/v1/agents/{agent.id}/runs", json={"content": "hi", "model": "vl-only"})
+        assert bad.status_code == 400
+        assert "vl-only" in bad.json()["detail"]

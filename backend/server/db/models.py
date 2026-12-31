@@ -116,7 +116,34 @@ class Message(Base):
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
     tool_calls: Mapped[list | None] = mapped_column(JSON, nullable=True)
     tool_call_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    attachments: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
     usage_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    @staticmethod
+    def new_id() -> str:
+        return str(uuid.uuid4())
+
+
+class Attachment(Base):
+    """图片附件元数据与归属表(只追加,仅首轮绑定一次 session_id;二进制存 S3)。"""
+
+    __tablename__ = "attachments"
+    __table_args__ = (
+        UniqueConstraint("storage_key", name="uq_attachments_storage_key"),
+        Index("idx_attachments_session_created", "session_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, default=None)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     @staticmethod

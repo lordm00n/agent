@@ -20,6 +20,7 @@ class ToolStartEvent:
 class ToolEndEvent:
     id: str
     result: str
+    attachments: list[dict] | None = None
 
 
 @dataclass
@@ -102,6 +103,8 @@ def to_sse(event: AgentEvent, seq: int) -> str:
         payload = {"type": type_name, "seq": seq, "id": event.id, "name": event.name, "args": event.args}
     elif isinstance(event, ToolEndEvent):
         payload = {"type": type_name, "seq": seq, "id": event.id, "result": event.result}
+        if event.attachments:
+            payload["attachments"] = event.attachments
     elif isinstance(event, ToolMetaEvent):
         payload = {"type": type_name, "seq": seq, "id": event.id, "meta": event.meta}
     elif isinstance(event, TaskResultEvent):

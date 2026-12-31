@@ -132,16 +132,19 @@ async def agent_loop(
 
             truncated = finish_reason == "length"
 
-            async def _result(call_id, name, args, problem):
-                """单个调用的结果 JSON 字符串;三个失败分支都产出 error JSON 而不是抛异常:
+            async def _result(call_id, name, args, problem) -> tuple[str, list[dict] | None]:
+                """单个调用的结果 (JSON字符串, 可选轻量附件引用);三个失败分支均收敛为 error JSON:
                 1. truncated —— 输出被截断,参数不可信,不执行
                 2. problem  —— 参数 JSON 解析失败,让模型重发
                 3. registry.execute —— 工具内部异常在 registry 层已被兜底"""
                 if truncated:
-                    return json.dumps({"error": TRUNCATED_ERROR})
+                    return json.dumps({"error": TRUNCATED_ERROR}), None
                 if problem:
-                    return json.dumps({"error": problem}, ensure_ascii=False)
-                return await registry.execute(name, args, tool_call_id=call_id)
+                    return json.dumps({"error": problem}, ensure_ascii=False), None
+                exec_att = getattr(registry, "execute_with_attachments", None)
+                if exec_att is not None:
+                    return await exec_att(name, args, tool_call_id=call_id)
+                return await registry.execute(name, args, tool_call_id=call_id), None
 
             # 执行模式分流(抄 pi 的整批降级策略):全局 parallel 且批内
             # 无任何 sequential 工具时才并发;否则整批串行。
@@ -164,18 +167,19 @@ async def agent_loop(
                     for id, name, _raw, args, _problem in pending:
                         yield ToolStartEvent(id=id, name=name, args=args or {})
                     async def _run(index, id, name, args, problem):
-                        return index, id, await _result(id, name, args, problem)
+                        result, attachments = await _result(id, name, args, problem)
+                        return index, id, result, attachments
 
                     tasks = [
                         asyncio.create_task(_run(i, id, name, args, problem))
                         for i, (id, name, _raw, args, problem) in enumerate(pending)
                     ]
-                    results: list[str] = [""] * len(tasks)
+                    results: list[tuple[str, list[dict] | None]] = [("", None)] * len(tasks)
                     try:
                         for fut in asyncio.as_completed(tasks):
-                            index, id, result = await fut
-                            results[index] = result
-                            yield ToolEndEvent(id=id, result=result)
+                            index, id, result, attachments = await fut
+                            results[index] = (result, attachments)
+                            yield ToolEndEvent(id=id, result=result, attachments=attachments)
                     finally:
                         # asyncio.as_completed 的 _wait_for_one 被取消时不向子任务传播,
                         # 必须显式取消并等待未完成的工具任务清理完毕,防止孤儿任务继续执行/转后台。
@@ -185,17 +189,17 @@ async def agent_loop(
                         if unfinished:
                             await asyncio.gather(*unfinished, return_exceptions=True)
                     # tool 消息定稿点是整批结束:按批内原始顺序逐条入历史并上报
-                    for (id, *_), result in zip(pending, results):
-                        result_msg = tool_result_message(id, result)
+                    for (id, *_), (result, attachments) in zip(pending, results):
+                        result_msg = tool_result_message(id, result, attachments=attachments)
                         messages.append(result_msg)
                         if on_message is not None:
                             await on_message(result_msg, usage_tokens=None)
                 else:
                     for id, name, _raw, args, problem in pending:
                         yield ToolStartEvent(id=id, name=name, args=args or {})
-                        result = await _result(id, name, args, problem)
-                        yield ToolEndEvent(id=id, result=result)
-                        result_msg = tool_result_message(id, result)
+                        result, attachments = await _result(id, name, args, problem)
+                        yield ToolEndEvent(id=id, result=result, attachments=attachments)
+                        result_msg = tool_result_message(id, result, attachments=attachments)
                         messages.append(result_msg)
                         if on_message is not None:
                             await on_message(result_msg, usage_tokens=None)

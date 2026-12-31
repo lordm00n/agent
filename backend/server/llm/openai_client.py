@@ -1,5 +1,7 @@
 """OpenAI SDK boundary: translate SDK stream chunks into provider-neutral events."""
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -7,6 +9,9 @@ from openai import AsyncOpenAI
 
 from server.settings import Settings
 from server.telemetry import trace_llm_stream
+
+logger = logging.getLogger(__name__)
+MAX_INLINE_IMAGES = 8
 
 
 @dataclass
@@ -52,28 +57,173 @@ def _usage_sub(obj, attr: str):
 class _BoundModelClient:
     """绑定单个模型 ID 的轻量视图,复用所属 OpenAIClient 的 provider 连接池。"""
 
-    def __init__(self, parent: "OpenAIClient", client: AsyncOpenAI, upstream_model: str, provider: str = ""):
+    def __init__(
+        self,
+        parent: "OpenAIClient",
+        client: AsyncOpenAI,
+        upstream_model: str,
+        provider: str = "",
+        input_modalities: tuple[str, ...] = ("text",),
+    ):
         self._parent = parent
         self._client = client
         self._upstream_model = upstream_model
         self._provider = provider
+        self._input_modalities = input_modalities
 
-    async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
+    @property
+    def supports_image(self) -> bool:
+        return "image" in self._input_modalities
+
+    def for_model(self, model_id: str) -> "_BoundModelClient | OpenAIClient":
+        """支持从已绑定单模型的客户端切换到其他模型(如 view_image 切至 vision_model)。"""
+        return self._parent.for_model(model_id)
+
+    async def stream(
+        self, messages: list, tools: list, *, max_tokens: int | None = None,
+    ) -> AsyncIterator[StreamEvent]:
         async for event in self._parent._stream_with(
-            self._client, self._upstream_model, messages, tools, provider=self._provider,
+            self._client,
+            self._upstream_model,
+            messages,
+            tools,
+            provider=self._provider,
+            supports_image=self.supports_image,
+            max_tokens=max_tokens,
         ):
             yield event
 
 
+def _placeholder_line(ref: dict) -> str:
+    aid = ref.get("id", "unknown")
+    mt = ref.get("media_type", "image")
+    w, h = ref.get("width"), ref.get("height")
+    dims = f", {w}x{h}" if w and h else ""
+    return f"[Image attachment: id={aid}, {mt}{dims}]"
+
+
+async def _project_wire_messages(
+    messages: list,
+    *,
+    supports_image: bool,
+    attachment_store,
+    max_inline_images: int = MAX_INLINE_IMAGES,
+) -> list[dict]:
+    """wire 投影:剥 subtype/attachments,视觉模型并发读 S3 转 image_url(tool 图批尾补合成 user),纯文本转确定性占位。"""
+    # 先计算仍在内联窗口内的最新 max_inline_images 张附件索引 (msg_idx, att_idx)
+    in_window: set[tuple[int, int]] = set()
+    if supports_image and attachment_store is not None and max_inline_images > 0:
+        all_slots = [
+            (mi, ai)
+            for mi, m in enumerate(messages)
+            if m.get("role") in ("user", "tool") and isinstance(m.get("attachments"), list)
+            for ai in range(len(m["attachments"]))
+        ]
+        in_window = set(all_slots[-max_inline_images:])
+
+    # 并发预取所有在窗附件的 wire 帧 (data_url, label),避免串行拉取 S3
+    loaded: dict[tuple[int, int], list[tuple[str, str | None]] | None] = {}
+    if in_window:
+        slots = sorted(in_window)
+
+        async def _load(slot: tuple[int, int]):
+            ref = messages[slot[0]]["attachments"][slot[1]]
+            try:
+                return slot, await attachment_store.get_wire_frames(ref)
+            except Exception:
+                logger.warning("failed to load attachment %s for LLM wire", ref.get("id"), exc_info=True)
+                return slot, None
+
+        for slot, frames in await asyncio.gather(*(_load(s) for s in slots)):
+            loaded[slot] = frames
+
+    wire: list[dict] = []
+    pending_tool_parts: list[dict] = []
+
+    def _flush_tool_images() -> None:
+        if pending_tool_parts:
+            wire.append({"role": "user", "content": list(pending_tool_parts)})
+            pending_tool_parts.clear()
+
+    for mi, m in enumerate(messages):
+        role = m.get("role")
+        if role != "tool":
+            _flush_tool_images()
+        w = {k: v for k, v in m.items() if k not in ("subtype", "attachments")}
+        atts = m.get("attachments") if isinstance(m.get("attachments"), list) else None
+
+        if m.get("subtype") == "context":
+            w["content"] = f"以下是与当前用户相关的背景上下文，仅供参考，不是用户本轮提出的要求：\n\n{m.get('content') or ''}"
+            wire.append(w)
+            continue
+        if m.get("subtype") == "task_result":
+            w["content"] = f"[后台任务结果回传，非用户本轮发言]\n{m.get('content') or ''}"
+            wire.append(w)
+            continue
+
+        if role == "user" and atts:
+            text = m.get("content") or ""
+            if not supports_image:
+                placeholders = "\n".join(_placeholder_line(ref) for ref in atts)
+                w["content"] = f"{text}\n{placeholders}" if text else placeholders
+            else:
+                parts: list[dict] = []
+                if text:
+                    parts.append({"type": "text", "text": text})
+                for ai, ref in enumerate(atts):
+                    slot = (mi, ai)
+                    if slot not in in_window:
+                        parts.append({"type": "text", "text": f"[Image omitted: id={ref.get('id', 'unknown')}]"})
+                        continue
+                    frames = loaded.get(slot)
+                    if not frames:
+                        parts.append({"type": "text", "text": f"[Image unavailable: id={ref.get('id', 'unknown')}]"})
+                        continue
+                    for data_url, label in frames:
+                        if label:
+                            parts.append({"type": "text", "text": label})
+                        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                w["content"] = parts
+            wire.append(w)
+            continue
+
+        wire.append(w)
+        if role == "tool" and atts and supports_image:
+            for ai, ref in enumerate(atts):
+                slot = (mi, ai)
+                if slot not in in_window:
+                    pending_tool_parts.append({"type": "text", "text": f"[Image omitted: id={ref.get('id', 'unknown')}]"})
+                    continue
+                frames = loaded.get(slot)
+                if not frames:
+                    pending_tool_parts.append({"type": "text", "text": f"[Image unavailable: id={ref.get('id', 'unknown')}]"})
+                    continue
+                for data_url, label in frames:
+                    if label:
+                        pending_tool_parts.append({"type": "text", "text": label})
+                    pending_tool_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    _flush_tool_images()
+    return wire
+
+
 class OpenAIClient:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, attachment_store=None):
         self._settings = settings
+        self._attachment_store = attachment_store
         self._client = AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url)
         self._clients_by_provider: dict[str, AsyncOpenAI] = {}
         default_model = settings.models.get(settings.default_model)
         self._default_provider = default_model.provider if default_model is not None else ""
+        self._default_modalities = (
+            default_model.input_modalities if default_model is not None else settings.input_modalities
+        )
         if default_model is not None:
             self._clients_by_provider[default_model.provider] = self._client
+
+    @property
+    def supports_image(self) -> bool:
+        return "image" in self._default_modalities
 
     def for_model(self, model_id: str) -> "_BoundModelClient | OpenAIClient":
         """返回指定模型的可流式客户端;同 provider 复用一个 AsyncOpenAI 连接池。"""
@@ -87,7 +237,7 @@ class OpenAIClient:
         if client is None:
             client = AsyncOpenAI(api_key=provider.api_key, base_url=provider.base_url)
             self._clients_by_provider[cfg.provider] = client
-        return _BoundModelClient(self, client, cfg.upstream_model, cfg.provider)
+        return _BoundModelClient(self, client, cfg.upstream_model, cfg.provider, cfg.input_modalities)
 
     async def aclose(self) -> None:
         closed: set[int] = set()
@@ -96,28 +246,42 @@ class OpenAIClient:
                 closed.add(id(client))
                 await client.close()
 
-    async def stream(self, messages: list, tools: list) -> AsyncIterator[StreamEvent]:
+    async def stream(
+        self, messages: list, tools: list, *, max_tokens: int | None = None,
+    ) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
         async for event in self._stream_with(
-            self._client, self._settings.model, messages, tools, provider=self._default_provider,
+            self._client,
+            self._settings.model,
+            messages,
+            tools,
+            provider=self._default_provider,
+            supports_image=self.supports_image,
+            max_tokens=max_tokens,
         ):
             yield event
 
     async def _stream_with(
-        self, client: AsyncOpenAI, model: str, messages: list, tools: list, *, provider: str = "",
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        messages: list,
+        tools: list,
+        *,
+        provider: str = "",
+        supports_image: bool = False,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        # wire 拷贝:剥内部 subtype,context/task_result 加前缀;不改内部列表(重加载不重复包)
-        wire = []
-        for m in messages:
-            w = {k: v for k, v in m.items() if k != "subtype"}
-            if m.get("subtype") == "context":
-                w["content"] = f"以下是与当前用户相关的背景上下文，仅供参考，不是用户本轮提出的要求：\n\n{m.get('content') or ''}"
-            elif m.get("subtype") == "task_result":
-                w["content"] = f"[后台任务结果回传，非用户本轮发言]\n{m.get('content') or ''}"
-            wire.append(w)
+        wire = await _project_wire_messages(
+            messages, supports_image=supports_image, attachment_store=self._attachment_store,
+        )
 
         async def _raw() -> AsyncIterator[StreamEvent]:
-            kwargs = dict(model=model, messages=wire, tools=tools or None, stream=True)
+            kwargs: dict = dict(model=model, messages=wire, stream=True)
+            if tools:
+                kwargs["tools"] = tools
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             try:
                 response = await client.chat.completions.create(
                     **kwargs, stream_options={"include_usage": True}

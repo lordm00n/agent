@@ -15,8 +15,11 @@ def system_message(content: str) -> dict:
     return {"role": "system", "content": content}
 
 
-def user_message(content: str) -> dict:
-    return {"role": "user", "content": content}
+def user_message(content: str, attachments: list[dict] | None = None) -> dict:
+    msg: dict = {"role": "user", "content": content}
+    if attachments:
+        msg["attachments"] = attachments
+    return msg
 
 
 def context_message(content: str) -> dict:
@@ -149,8 +152,11 @@ def assistant_message(content: str | None, tool_calls: list[ToolCall]) -> dict:
     return msg
 
 
-def tool_result_message(tool_call_id: str, content: str) -> dict:
-    return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+def tool_result_message(tool_call_id: str, content: str, attachments: list[dict] | None = None) -> dict:
+    msg: dict = {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+    if attachments:
+        msg["attachments"] = attachments
+    return msg
 
 
 def _placeholder_result(tool_call_id: str, status: str) -> dict:

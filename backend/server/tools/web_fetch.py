@@ -390,6 +390,7 @@ async def validate_public_url(
 def make_web_fetch_tool(
     *,
     suggest_web_extract: bool = False,
+    suggest_view_image: bool = False,
     blocked_urls: Sequence[str] = (),
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     resolver: HostResolver | None = None,
@@ -436,6 +437,10 @@ def make_web_fetch_tool(
                         raw_ct = resp.headers.get("content-type", "")
                         media_type = raw_ct.split(";", 1)[0].strip().lower()
                         if not _is_text_media_type(media_type):
+                            if suggest_view_image and media_type.startswith("image/"):
+                                raise ValueError(
+                                    f"unsupported content type: {media_type} (use view_image to inspect images or GIFs)"
+                                )
                             raise ValueError(f"unsupported content type: {media_type}")
 
                         chunks: list[bytes] = []

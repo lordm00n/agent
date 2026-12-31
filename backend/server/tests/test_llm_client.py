@@ -154,6 +154,20 @@ async def test_create_receives_messages_and_tools(monkeypatch):
     assert captured["stream_options"] == {"include_usage": True}
 
 
+# 空 tools 列表不向 SDK 传 tools=None(避免序列化为 "tools": null 被兼容网关 400 拒绝)
+async def test_stream_omits_tools_when_empty(monkeypatch):
+    client = OpenAIClient(SETTINGS)
+    captured = {}
+
+    async def create(**kw):
+        captured.update(kw)
+        return FakeStream([_text_chunk("ok", "stop")])
+
+    monkeypatch.setattr(client._client.chat.completions, "create", create)
+    _ = [e async for e in client.stream([{"role": "user", "content": "hi"}], [])]
+    assert "tools" not in captured
+
+
 # 细分 usage 与 response_model:解析 prompt/completion/cached/reasoning token 并透传到 Finish 与 LLM Span
 async def test_stream_extracts_detailed_usage_and_emits_llm_span(monkeypatch):
     from opentelemetry.sdk.trace import TracerProvider
@@ -206,3 +220,191 @@ async def test_stream_extracts_detailed_usage_and_emits_llm_span(monkeypatch):
     assert spans[0].attributes["gen_ai.usage.reasoning.output_tokens"] == 12
     assert spans[0].attributes["gen_ai.response.model"] == "gpt-4o-mini-2026"
     assert spans[0].attributes["gen_ai.response.time_to_first_chunk"] >= 0.0
+
+
+# 视觉模型多模态投影:user 附件转 image_url,并行 tool 批结束后紧跟合成 role=user(不改原列表),且 OTel Span 脱敏 base64
+async def test_vision_model_projects_user_and_tool_attachments_and_strips_telemetry(monkeypatch):
+    import io
+    from PIL import Image
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from server.attachments.store import AttachmentStore
+    from server.settings import ModelConfig, ProviderConfig, TelemetryConfig
+    from server.telemetry import configure_telemetry, shutdown_telemetry
+    from server.tests.helpers import MemoryObjectStorage
+
+    storage = MemoryObjectStorage()
+    att_store_obj = AttachmentStore(storage)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(buf, format="PNG")
+    png = buf.getvalue()
+    _, k1 = await att_store_obj.put_image(png, ext="png", attachment_id="u1")
+    _, k2 = await att_store_obj.put_image(png, ext="png", attachment_id="t1")
+
+    settings = Settings(
+        api_key="sk-test",
+        base_url=None,
+        model="gpt-4o",
+        default_model="gpt-4o",
+        input_modalities=("text", "image"),
+        providers={"openai": ProviderConfig("openai", "sk-test", None)},
+        models={"gpt-4o": ModelConfig("gpt-4o", "openai", "gpt-4o", input_modalities=("text", "image"))},
+        workspace_root="/tmp",
+        database_url="sqlite+aiosqlite://",
+        jwt_secret="test-secret",
+        redis_url="redis://localhost:6379/0",
+        token_ttl_secs=7200,
+        sandbox_local_simulation=True,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    handle = configure_telemetry(
+        TelemetryConfig(enabled=True, otlp_endpoint="http://opik.test/v1/traces"),
+        tracer_provider=provider,
+    )
+    captured = {}
+
+    async def create(**kw):
+        captured.update(kw)
+        return FakeStream([_text_chunk("done", "stop")])
+
+    try:
+        client = OpenAIClient(settings, attachment_store=att_store_obj)
+        monkeypatch.setattr(client._client.chat.completions, "create", create)
+        internal = [
+            {
+                "role": "user",
+                "content": "看下这张图",
+                "attachments": [{"id": "u1", "storage_key": k1, "media_type": "image/png", "width": 32, "height": 24}],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "view_image", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": '{"result": {"mode": "image_url"}}',
+                "attachments": [
+                    {"id": "t1", "storage_key": k2, "media_type": "image/png", "width": 32, "height": 24, "label": "Frame 1/1 (t=0.0s)"}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": '{"result": "ok"}'},
+        ]
+        _ = [e async for e in client.stream(internal, [])]
+    finally:
+        shutdown_telemetry(handle)
+
+    wire = captured["messages"]
+    # user 消息转为多模态 content 数组
+    assert wire[0]["role"] == "user"
+    assert isinstance(wire[0]["content"], list)
+    assert wire[0]["content"][0] == {"type": "text", "text": "看下这张图"}
+    assert wire[0]["content"][1]["type"] == "image_url"
+    assert wire[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "attachments" not in wire[0]
+
+    # 连续两条 role=tool 原样保持顺序(剥 attachments),整批之后才追加合成 role=user
+    assert wire[2] == {"role": "tool", "tool_call_id": "c1", "content": '{"result": {"mode": "image_url"}}'}
+    assert wire[3] == {"role": "tool", "tool_call_id": "c2", "content": '{"result": "ok"}'}
+    assert wire[4]["role"] == "user"
+    assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,") for p in wire[4]["content"])
+    assert any(p.get("type") == "text" and "Frame 1/1 (t=0.0s)" in p["text"] for p in wire[4]["content"])
+
+    # 内部列表不被改写
+    assert internal[0]["content"] == "看下这张图" and "attachments" in internal[0]
+
+    # OTel Span 绝不包含 base64 data URL
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    span_input = spans[0].attributes.get("input", "")
+    assert "data:image/" not in span_input
+    assert "[image]" in span_input
+
+
+# 纯文本模型投影与超窗卸载:text-only 模型全转为带 attachment_id 的占位文本不发 image_url;视觉模型超出 MAX_INLINE_IMAGES 旧图降级占位
+async def test_text_only_placeholder_and_max_inline_images_eviction(monkeypatch):
+    import io
+    from PIL import Image
+    from server.attachments.store import AttachmentStore
+    from server.settings import ModelConfig, ProviderConfig
+    from server.tests.helpers import MemoryObjectStorage
+
+    storage = MemoryObjectStorage()
+    att_store_obj = AttachmentStore(storage)
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (0, 0, 0)).save(buf, format="PNG")
+    png = buf.getvalue()
+    refs = []
+    for i in range(10):
+        _, key = await att_store_obj.put_image(png, ext="png", attachment_id=f"img-{i}")
+        refs.append({"id": f"img-{i}", "storage_key": key, "media_type": "image/png", "width": 16, "height": 16})
+
+    settings = Settings(
+        api_key="sk-test",
+        base_url=None,
+        model="deepseek",
+        default_model="deepseek",
+        input_modalities=("text",),
+        providers={"p": ProviderConfig("p", "sk-test", None)},
+        models={
+            "deepseek": ModelConfig("deepseek", "p", "deepseek", input_modalities=("text",)),
+            "vision": ModelConfig("vision", "p", "vision", input_modalities=("text", "image")),
+        },
+        workspace_root="/tmp",
+        database_url="sqlite+aiosqlite://",
+        jwt_secret="test-secret",
+        redis_url="redis://localhost:6379/0",
+        token_ttl_secs=7200,
+        sandbox_local_simulation=True,
+    )
+    client = OpenAIClient(settings, attachment_store=att_store_obj)
+    captured = {}
+
+    async def create(**kw):
+        captured["messages"] = kw["messages"]
+        return FakeStream([_text_chunk("ok", "stop")])
+
+    monkeypatch.setattr(client._client.chat.completions, "create", create)
+
+    # 1) 纯文本模型:占位文本包含 attachment_id,不含任何 image_url
+    msgs_text = [{"role": "user", "content": "", "attachments": [refs[0]]}]
+    _ = [e async for e in client.stream(msgs_text, [])]
+    assert isinstance(captured["messages"][0]["content"], str)
+    assert "img-0" in captured["messages"][0]["content"]
+    assert "image_url" not in str(captured["messages"])
+
+    # 2) 视觉模型:10 张历史图仅保留最新 8 张为 image_url,最老 2 张降级为 [Image omitted: id=...]
+    vision_bound = client.for_model("vision")
+    msgs_many = [{"role": "user", "content": f"m{i}", "attachments": [refs[i]]} for i in range(10)]
+    _ = [e async for e in vision_bound.stream(msgs_many, [])]
+    wire = captured["messages"]
+    assert any("Image omitted: id=img-0" in str(p) for p in wire[0]["content"])
+    assert any("Image omitted: id=img-1" in str(p) for p in wire[1]["content"])
+    for idx in range(2, 10):
+        assert any(p.get("type") == "image_url" for p in wire[idx]["content"])
+
+
+# 压缩估算:含图片附件的消息按每张图计入固定估算 token,摘要序列化保留附件引用 ID
+def test_compaction_accounts_for_image_attachments():
+    from server.agent.compaction import IMAGE_TOKEN_ESTIMATE, estimate_message, serialize_conversation
+
+    plain = {"role": "user", "content": "hi"}
+    with_two = {
+        "role": "user",
+        "content": "hi",
+        "attachments": [
+            {"id": "a1", "storage_key": "agent/attachments/a1.png", "media_type": "image/png", "width": 100, "height": 100},
+            {"id": "a2", "storage_key": "agent/attachments/a2.png", "media_type": "image/png", "width": 100, "height": 100},
+        ],
+    }
+    assert estimate_message(with_two) == estimate_message(plain) + 2 * IMAGE_TOKEN_ESTIMATE
+    summary_text = serialize_conversation([{"role": "user", "content": "", "attachments": with_two["attachments"]}])
+    assert "a1" in summary_text and "a2" in summary_text

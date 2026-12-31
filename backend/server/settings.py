@@ -28,10 +28,14 @@ _SERVER_KEYS = frozenset({"host", "port", "enable_local_mode", "workspace_root"}
 _DATABASE_KEYS = frozenset({"url", "pool_pre_ping", "pool_recycle", "pool_size", "max_overflow"})
 _REDIS_KEYS = frozenset({"url"})
 _AUTH_KEYS = frozenset({"jwt_secret", "token_ttl_secs"})
-_LLM_KEYS = frozenset({"default_model", "compaction_defaults", "providers", "models"})
+_LLM_KEYS = frozenset({"default_model", "vision_model", "compaction_defaults", "providers", "models"})
 _COMPACTION_DEFAULT_KEYS = frozenset({"reserve_tokens", "keep_recent_tokens"})
 _PROVIDER_KEYS = frozenset({"base_url", "api_key"})
-_MODEL_KEYS = frozenset({"provider", "upstream_model", "context_window", "reserve_tokens", "keep_recent_tokens"})
+_MODEL_KEYS = frozenset({
+    "provider", "upstream_model", "context_window", "reserve_tokens", "keep_recent_tokens",
+    "input_modalities", "supports_tools",
+})
+_ALLOWED_MODALITIES = frozenset({"text", "image"})
 _SANDBOX_KEYS = frozenset({
     "local_simulation", "domain", "api_key", "image", "host_root",
     "workspace_root", "idle_timeout_seconds", "handle_cache_size", "handle_idle_seconds",
@@ -67,12 +71,18 @@ class ProviderConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """单个模型的声明及其压缩档案。"""
+    """单个模型的声明及其压缩档案与输入/工具能力。"""
 
     id: str
     provider: str
     upstream_model: str
     compaction_profile: CompactionProfile | None = None
+    input_modalities: tuple[str, ...] = ("text",)
+    supports_tools: bool = True
+
+    @property
+    def supports_image(self) -> bool:
+        return "image" in self.input_modalities
 
 
 @dataclass(frozen=True)
@@ -116,6 +126,8 @@ class Settings:
     compaction_profile: CompactionProfile | None = None
     # 多模型配置表(当前运行时先从 default_model 解析 api_key/base_url/model/compaction_profile)
     default_model: str = ""
+    vision_model: str = ""
+    input_modalities: tuple[str, ...] = ("text",)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     models: dict[str, ModelConfig] = field(default_factory=dict)
     # MySQL 连接池(每进程一池)
@@ -166,6 +178,16 @@ class Settings:
     def __post_init__(self):
         if not (1 <= self.server_port <= 65535):
             raise ValueError("server.port must be 1..65535")
+        if self.default_model and self.models:
+            dcfg = self.models.get(self.default_model)
+            if dcfg is not None and not dcfg.supports_tools:
+                raise ValueError(f"llm.default_model {self.default_model!r} must have supports_tools = true")
+        if self.vision_model and self.models:
+            vcfg = self.models.get(self.vision_model)
+            if vcfg is None or not vcfg.supports_image:
+                raise ValueError(
+                    f"llm.vision_model {self.vision_model!r} must reference a model in [llm.models] with 'image' in input_modalities"
+                )
         if self.token_ttl_secs <= 0:
             raise ValueError("auth.token_ttl_secs must be >= 1")
         if self.db_pool_recycle <= 0:
@@ -299,9 +321,23 @@ def _opt_int(
     return value
 
 
-def _parse_llm(raw: dict[str, Any]) -> tuple[str, dict[str, ProviderConfig], dict[str, ModelConfig]]:
+def _parse_modalities(table: dict[str, Any], path: str) -> tuple[str, ...]:
+    if "input_modalities" not in table:
+        return ("text",)
+    raw = table["input_modalities"]
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"{path} must be a non-empty list of strings")
+    cleaned = tuple(dict.fromkeys(x.strip().lower() for x in raw))
+    invalid = [x for x in cleaned if x not in _ALLOWED_MODALITIES]
+    if invalid or "text" not in cleaned:
+        raise ValueError(f"{path} must contain 'text' and only allow 'text'/'image'")
+    return cleaned
+
+
+def _parse_llm(raw: dict[str, Any]) -> tuple[str, str, dict[str, ProviderConfig], dict[str, ModelConfig]]:
     llm = _table(raw, "llm", "llm", required=True, allowed=_LLM_KEYS)
     default_model = _req_str(llm, "default_model", "llm.default_model")
+    vision_model = _opt_str(llm, "vision_model", "llm.vision_model")
 
     compaction = _table(llm, "compaction_defaults", "llm.compaction_defaults", allowed=_COMPACTION_DEFAULT_KEYS)
     default_reserve = _opt_int(
@@ -333,6 +369,8 @@ def _parse_llm(raw: dict[str, Any]) -> tuple[str, dict[str, ProviderConfig], dic
         if provider_id not in providers:
             raise ValueError(f"llm.models.{mid}.provider references unknown provider {provider_id!r}")
         upstream_model = _opt_str(mtable, "upstream_model", f"llm.models.{mid}.upstream_model") or mid
+        modalities = _parse_modalities(mtable, f"llm.models.{mid}.input_modalities")
+        supports_tools = _opt_bool(mtable, "supports_tools", f"llm.models.{mid}.supports_tools", True)
         if "context_window" in mtable:
             context_window = _opt_int(mtable, "context_window", f"llm.models.{mid}.context_window", 0, minimum=1)
             reserve = _opt_int(mtable, "reserve_tokens", f"llm.models.{mid}.reserve_tokens", default_reserve, minimum=1)
@@ -345,12 +383,21 @@ def _parse_llm(raw: dict[str, Any]) -> tuple[str, dict[str, ProviderConfig], dic
                 raise ValueError(f"llm.models.{mid} sets compaction tokens without context_window")
             profile = None
         models[mid] = ModelConfig(
-            id=mid, provider=provider_id, upstream_model=upstream_model, compaction_profile=profile,
+            id=mid, provider=provider_id, upstream_model=upstream_model,
+            compaction_profile=profile, input_modalities=modalities, supports_tools=supports_tools,
         )
 
     if default_model not in models:
         raise ValueError(f"llm.default_model {default_model!r} is not defined in [llm.models]")
-    return default_model, providers, models
+    if not models[default_model].supports_tools:
+        raise ValueError(f"llm.default_model {default_model!r} must have supports_tools = true")
+    if vision_model:
+        vcfg = models.get(vision_model)
+        if vcfg is None or not vcfg.supports_image:
+            raise ValueError(
+                f"llm.vision_model {vision_model!r} must reference a model in [llm.models] with 'image' in input_modalities"
+            )
+    return default_model, vision_model, providers, models
 
 
 def load_settings(config_path: str | Path | None = None) -> Settings:
@@ -383,7 +430,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     tavily = _table(tools, "tavily", "tools.tavily", allowed=_TAVILY_KEYS)
     tel = _table(data, "telemetry", "telemetry", allowed=_TELEMETRY_KEYS)
 
-    default_model_id, providers, models = _parse_llm(data)
+    default_model_id, vision_model_id, providers, models = _parse_llm(data)
     active_model = models[default_model_id]
     active_provider = providers[active_model.provider]
 
@@ -417,6 +464,8 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         token_ttl_secs=_opt_int(auth, "token_ttl_secs", "auth.token_ttl_secs", DEFAULT_TOKEN_TTL_SECS),
         compaction_profile=active_model.compaction_profile,
         default_model=default_model_id,
+        vision_model=vision_model_id,
+        input_modalities=active_model.input_modalities,
         providers=providers,
         models=models,
         db_pool_pre_ping=_opt_bool(database, "pool_pre_ping", "database.pool_pre_ping", True),

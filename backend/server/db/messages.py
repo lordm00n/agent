@@ -26,10 +26,21 @@ def _to_row(message: dict, session_id: str, run_id: str, usage_tokens: int | Non
     tool_calls = message.get("tool_calls")
     tool_call_id = message.get("tool_call_id")
     subtype = message.get("subtype")
+    attachments = message.get("attachments")
     if subtype is not None and (role != "user" or subtype not in ("context", "task_result")):
         raise ValueError(f"invalid subtype {subtype!r} for role {role!r}: {message!r}")
+    if attachments is not None:
+        if (
+            role not in ("user", "tool")
+            or subtype is not None
+            or not isinstance(attachments, list)
+            or not attachments
+            or not all(isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("storage_key"), str) for a in attachments)
+        ):
+            raise ValueError(f"invalid attachments on role {role!r}: {attachments!r}")
     if role == "user":
-        ok = isinstance(content, str) and bool(content) and tool_calls is None and tool_call_id is None
+        has_content = isinstance(content, str) and (bool(content) or bool(attachments))
+        ok = has_content and tool_calls is None and tool_call_id is None
     elif role == "assistant":
         ok = (content is None or isinstance(content, str)) and tool_call_id is None
         ok = ok and (tool_calls is None or (isinstance(tool_calls, list) and bool(tool_calls)))
@@ -46,20 +57,25 @@ def _to_row(message: dict, session_id: str, run_id: str, usage_tokens: int | Non
     return Message(
         id=Message.new_id(), session_id=session_id, run_id=run_id,
         role=role, subtype=subtype, content=content, tool_calls=tool_calls, tool_call_id=tool_call_id,
-        usage_tokens=usage_tokens,
+        attachments=attachments, usage_tokens=usage_tokens,
     )
 
 
 def message_to_dict(row: Message) -> dict:
     """行 → 发往 LLM 的消息 dict(只带该 role 该有的字段,与内存中的消息同形)。"""
     if row.role == "user":
-        message = {"role": "user", "content": row.content}
+        message: dict = {"role": "user", "content": row.content}
         if row.subtype:
             message["subtype"] = row.subtype
+        if row.attachments:
+            message["attachments"] = row.attachments
         return message
     if row.role == "tool":
-        return {"role": "tool", "tool_call_id": row.tool_call_id, "content": row.content}
-    message: dict = {"role": "assistant", "content": row.content}
+        message = {"role": "tool", "tool_call_id": row.tool_call_id, "content": row.content}
+        if row.attachments:
+            message["attachments"] = row.attachments
+        return message
+    message = {"role": "assistant", "content": row.content}
     if row.tool_calls:
         message["tool_calls"] = row.tool_calls
     return message

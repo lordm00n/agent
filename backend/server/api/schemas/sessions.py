@@ -3,26 +3,39 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from server.api.schemas.tasks import BackgroundTaskOut
+from server.attachments.image_ops import MAX_ATTACHMENTS_PER_MESSAGE
 
 SessionMode = Literal["sandbox", "local"]
 
 
 class CreateRunIn(BaseModel):
     session_id: str | None = None
-    content: str
+    content: str = ""
+    attachment_ids: list[str] = Field(default_factory=list)
     mode: SessionMode = "sandbox"
     workspace_dir: str | None = None
     model: str | None = None
 
-    @field_validator("content")
+    @field_validator("attachment_ids")
     @classmethod
-    def _content_not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("content must not be blank")
-        return v
+    def _validate_attachment_ids(cls, v: list[str]) -> list[str]:
+        if len(v) > MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ValueError(f"at most {MAX_ATTACHMENTS_PER_MESSAGE} image attachments per message")
+        cleaned = [item.strip() for item in v]
+        if any(not item for item in cleaned):
+            raise ValueError("attachment_ids must not contain blank values")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("attachment_ids must not contain duplicates")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_content_or_attachments(self) -> "CreateRunIn":
+        if not self.content.strip() and not self.attachment_ids:
+            raise ValueError("content or attachment_ids must not both be empty")
+        return self
 
     @field_validator("model")
     @classmethod

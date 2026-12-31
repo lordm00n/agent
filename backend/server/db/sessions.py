@@ -3,11 +3,21 @@
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.db import attachments as att_store
 from server.db import messages as msg_store
 from server.db import sandboxes as sandbox_store
 from server.db import tasks as task_store
 from server.db.models import Agent, ChatSession, Compaction, Message, Run
 from server.db.session_lock import SessionBusy, SessionGone, retry_lock_conflicts, session_write
+
+
+def _attach_refs_to_user_msg(initial_messages: list, refs: list[dict]) -> None:
+    if not refs:
+        return
+    for msg in reversed(initial_messages):
+        if msg.get("role") == "user" and not msg.get("subtype"):
+            msg["attachments"] = refs
+            return
 
 
 async def create_session_and_run(
@@ -28,8 +38,10 @@ async def create_session_and_run(
     run_id: str | None = None,
     owner_instance_id: str = "",
     seqs_out: list[int] | None = None,
+    bind_attachment_ids: list[str] | None = None,
+    attachments_out: list[dict] | None = None,
 ):
-    """同事务建 session + 首个 run(seq=1, running) + 初始消息(按序逐条)。
+    """同事务建 session + 首个 run(seq=1, running) + 绑定附件 + 初始消息(按序逐条)。
 
     prompt 存用户原文(展示/标题),initial_messages 是实际发 LLM 的初始消息
     (新 session 时可含 hook 注入的 context 与首条 user)。
@@ -59,10 +71,20 @@ async def create_session_and_run(
     )
     session.add_all([sess, run])
     await session.flush()
+    bound_refs: list[dict] = []
+    if bind_attachment_ids:
+        try:
+            bound_refs = await att_store.stage_bind_attachments(session, user_id, sess.id, bind_attachment_ids)
+        except Exception:
+            await session.rollback()
+            raise
+        _attach_refs_to_user_msg(initial_messages, bound_refs)
     staged_seqs = await msg_store.stage_initial_messages(session, sess.id, run.id, initial_messages, new_session=True)
     await session.commit()
     if seqs_out is not None:
         seqs_out.extend(staged_seqs)
+    if attachments_out is not None:
+        attachments_out.extend(bound_refs)
     return sess, run
 
 
@@ -78,8 +100,11 @@ async def create_run(
     run_id: str | None = None,
     owner_instance_id: str = "",
     seqs_out: list[int] | None = None,
+    bind_attachment_ids: list[str] | None = None,
+    attachments_out: list[dict] | None = None,
 ) -> Run:
-    """在已有 session 下建 run(run seq 取最大值 +1),同事务按序写初始消息并标记已投递任务。"""
+    """在已有 session 下建 run(run seq 取最大值 +1),同事务原子绑定附件、写初始消息并标记已投递任务。"""
+    bound_refs: list[dict] = []
     async with session_write(session, sess.id, sess.user_id):
         # 预检与待投递任务查询可能早已建立旧快照;锁后用当前读复核并取号。
         if await has_running_run(session, sess.id, for_update=True):
@@ -107,11 +132,16 @@ async def create_run(
         )
         session.add(run)
         await session.flush()
+        if bind_attachment_ids:
+            bound_refs = await att_store.stage_bind_attachments(session, sess.user_id, sess.id, bind_attachment_ids)
+            _attach_refs_to_user_msg(initial_messages, bound_refs)
         staged_seqs = await msg_store.stage_initial_messages(session, sess.id, run.id, initial_messages)
         if deliver_task_ids and not await task_store.stage_mark_delivered(session, sess.id, deliver_task_ids, run.id):
             raise SessionBusy("Task results changed; refresh the session and retry.")
     if seqs_out is not None:
         seqs_out.extend(staged_seqs)
+    if attachments_out is not None:
+        attachments_out.extend(bound_refs)
     return run
 
 
@@ -285,6 +315,7 @@ async def delete_session(session: AsyncSession, user_id: str, session_id: str) -
             all_ids = [session_id, *child_ids]
             await sandbox_store.delete_session_records(session, session_id)
             await task_store.stage_delete_session_tasks(session, session_id)
+            await att_store.stage_delete_session_attachments(session, all_ids)
             await session.execute(delete(Compaction).where(Compaction.session_id.in_(all_ids)))
             await session.execute(delete(Message).where(Message.session_id.in_(all_ids)))
             await session.execute(delete(Run).where(Run.session_id.in_(all_ids)))
