@@ -611,3 +611,149 @@ def test_terminal_summary_distinguishes_pytest_and_eval_outcomes(tmp_path):
     assert "[fail] c2 trial=1 answer_mismatch" in output
     assert "[error] c3 trial=1 run_failed:max_turns_exceeded" in output
 
+
+# 报错用例上报 Opik 时按题库补记主得分为 0（GAIA accuracy、τ³ reward、regression 检查项），避免聚合均分虚高且遵守脱敏开关。
+def test_record_error_zeros_primary_scores():
+    from evals import opik_reporter
+    from evals.cases import Case
+
+    cases = [
+        (Case("gaia", "g1", "2"), {"eval.accuracy"}),
+        (Case("tau3", "retail:1", "retail"), {"eval.reward"}),
+        (
+            Case("regression", "r1", data={"expect": {
+                "required_tools": ["read"], "forbidden_tools": [], "output_contains": ["ok"], "workspace_unchanged": False,
+            }}),
+            {"eval.required_tools", "eval.output_contains"},
+        ),
+    ]
+    for capture, expect_secret in ((False, False), (True, True)):
+        for case, expected_zero_keys in cases:
+            reporter = object.__new__(opik_reporter.Reporter)
+            reporter.project = "eval-proj"
+            reporter.capture_content = capture
+            reporter.client = Mock()
+            reporter.client.trace.return_value = SimpleNamespace(id=f"t-{case.source}")
+            exp = Mock(id="exp-1")
+            reporter.experiments = {case.source: (exp, {case.id: "item-1"})}
+            reporter.expected = {case.source: {}}
+
+            reporter.record_error(case, "execute:TimeoutError", "secret-detail", 1234, total=500)
+            payload = reporter.client.log_traces_feedback_scores.call_args.args[0]
+            by_name = {s["name"]: s for s in payload}
+            for key in expected_zero_keys:
+                assert by_name[key]["value"] == 0.0
+                assert ("secret-detail" in by_name[key]["reason"]) is expect_secret
+            assert by_name["eval.error"]["value"] == 1.0
+            assert by_name["eval.tokens"]["value"] == 500.0
+            assert set(by_name) == expected_zero_keys | {"eval.error", "eval.duration_ms", "eval.tokens"}
+            # verify() 回读预期也包含补零后的主得分。
+            _, expected_scores = reporter.expected[case.source][f"t-{case.source}"]
+            for key in expected_zero_keys:
+                assert expected_scores[key] == 0.0
+
+
+# Run 中途超时取消时，最后一轮未完成的 chat span 无用量不影响汇总前面已完成轮次的 eval.tokens 与本地 total_tokens；全无用量时仍返回 None。
+async def test_timeout_preserves_completed_chat_span_tokens(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from opentelemetry.sdk.trace.export import SpanExportResult
+    from evals import opik_reporter, test_evals
+    from server.settings import load_settings
+    from server.telemetry import trace_llm_stream
+
+    second_turn = asyncio.Event()
+
+    class HangingModel:
+        calls = 0
+
+        async def stream(self, messages, tools):
+            self.calls += 1
+            call_no = self.calls
+
+            async def _raw():
+                if call_no == 1:
+                    yield ToolCallDelta(0, "c1", "read", '{"path":"README.md"}')
+                    yield Finish("tool_calls", total_tokens=120)
+                else:
+                    second_turn.set()
+                    await asyncio.Event().wait()
+
+            async for ev in trace_llm_stream("m", "test", messages, tools, _raw()):
+                yield ev
+
+    orig_timeout = asyncio.timeout
+
+    @asynccontextmanager
+    async def expire_on_second_turn(secs):
+        if secs != 600:
+            async with orig_timeout(secs) as cm:
+                yield cm
+            return
+        async with orig_timeout(10) as cm:
+            async def expire():
+                await second_turn.wait()
+                cm.reschedule(asyncio.get_running_loop().time())
+
+            watcher = asyncio.create_task(expire())
+            try:
+                yield cm
+            finally:
+                watcher.cancel()
+
+    case = next(c for c in business_cases() if c.id == "workspace.read-only")
+    orig_open = test_evals.open_agent
+    monkeypatch.setattr(test_evals, "open_agent", lambda p, s, **kw: orig_open(p, s, llm=HangingModel(), **kw))
+    monkeypatch.setattr(test_evals.asyncio, "timeout", expire_on_second_turn)
+
+    reporter = object.__new__(opik_reporter.Reporter)
+    reporter.project = "eval-proj"
+    reporter.capture_content = False
+    reporter.client = Mock()
+    reporter.exporter = Mock()
+    reporter.exporter.export.return_value = SpanExportResult.SUCCESS
+    exp = Mock(id="exp-1")
+    reporter.experiments = {"regression": (exp, {case.id: "item-1"})}
+    reporter.expected = {"regression": {}}
+
+    captured_agent = []
+    orig_export = reporter._export_agent_trace
+
+    def spy_export(agent):
+        captured_agent.append(agent)
+        return orig_export(agent)
+
+    reporter._export_agent_trace = spy_export
+    reporter.client.search_traces.side_effect = lambda **kw: [
+        SimpleNamespace(id="trace-timeout", thread_id=captured_agent[0].session_id)
+    ]
+
+    config = SimpleNamespace(option=SimpleNamespace(profile="smoke"), eval_directory=tmp_path, eval_records=[])
+    with pytest.raises(pytest.fail.Exception) as exc:
+        await test_evals.test_case(case, tmp_path, (load_settings(), "m", reporter), config)
+    assert exc.value.__context__ is None
+    assert "execute:TimeoutError" in str(exc.value)
+
+    # 确认确实有 2 个 chat span（第 1 个 120 tokens，第 2 个因取消无 total_tokens），仍汇总出 120。
+    chat_spans = [
+        s for s in captured_agent[0].memory.get_finished_spans()
+        if s.attributes.get("gen_ai.operation.name") == "chat"
+    ]
+    assert [s.attributes.get("gen_ai.usage.total_tokens") for s in chat_spans] == [120, None]
+    assert config.eval_records[0]["total_tokens"] == 120
+    assert config.eval_records[0]["turns"][0]["total_tokens"] == 120
+
+    scores_by_name = {
+        s["name"]: s["value"] for s in reporter.client.log_traces_feedback_scores.call_args.args[0]
+    }
+    assert scores_by_name["eval.tokens"] == 120.0
+    assert scores_by_name["eval.error"] == 1.0
+    assert scores_by_name["eval.required_tools"] == 0.0
+
+    # 所有 chat span 都缺用量时，_usage_tokens 仍返回 None。
+    no_usage_agent = SimpleNamespace(
+        memory=SimpleNamespace(get_finished_spans=lambda: [SimpleNamespace(attributes={"gen_ai.operation.name": "chat"})])
+    )
+    assert test_evals._usage_tokens(no_usage_agent) is None
+
+

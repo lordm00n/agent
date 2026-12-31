@@ -31,9 +31,12 @@ async def execute(case, path, settings, count, user_model, captured=None):
 
 
 def _usage_tokens(agent):
-    usage = [s.attributes.get("gen_ai.usage.total_tokens") for s in agent.memory.get_finished_spans()
-             if s.attributes.get("gen_ai.operation.name") == "chat"]
-    return sum(usage) if usage and None not in usage else None
+    usage = [
+        tokens for s in agent.memory.get_finished_spans()
+        if s.attributes.get("gen_ai.operation.name") == "chat"
+        and (tokens := s.attributes.get("gen_ai.usage.total_tokens")) is not None
+    ]
+    return sum(usage) if usage else None
 
 
 def _classify_error(exc, timeout_secs):

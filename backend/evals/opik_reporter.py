@@ -110,6 +110,15 @@ def _has_run_trace(agent):
     )
 
 
+def _error_scores(case):
+    if case.source == "gaia":
+        return {"accuracy": 0.0}
+    if case.source == "tau3":
+        return {"reward": 0.0}
+    expect = case.data.get("expect") or {}
+    return {k: 0.0 for k, v in expect.items() if v}
+
+
 class Reporter:
     def __init__(self, project=None, *, capture_content=None):
         os.environ["OPIK_USAGE_REPORT_ENABLED"] = "false"
@@ -207,10 +216,12 @@ class Reporter:
                 error_info=info,
             )
             tid = trace.id
-        metrics = {"error": 1.0, "duration_ms": duration}
+        zero = _error_scores(case)
+        metrics = {**zero, "error": 1.0, "duration_ms": duration}
         if total is not None:
             metrics["tokens"] = total
-        self._log_item(case, tid, metrics, reasons={"eval.error": info["message"]})
+        reasons = {f"eval.{k}": info["message"] for k in (*zero, "error")}
+        self._log_item(case, tid, metrics, reasons=reasons)
 
     def verify(self):
         completed = set()

@@ -167,7 +167,8 @@ class EvalAgent:
                     run = await sessions.get_run(db, rid)
                     rows = [m for m in await messages.list_session_messages(db, self.session_id)
                             if m.run_id == rid and m.role == "assistant"]
-                usage = sum(m.usage_tokens for m in rows) if rows and all(m.usage_tokens for m in rows) else None
+                tokens = [m.usage_tokens for m in rows if m.usage_tokens is not None]
+                usage = sum(tokens) if tokens else None
                 turn = Turn(self.session_id, rid, run.status, (rows[-1].content or "") if rows else "",
                             calls, usage, int((monotonic() - started) * 1000), error=run.error)
                 self.turns.append(turn)
@@ -189,15 +190,19 @@ class EvalAgent:
                     await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             await asyncio.wait_for(manager.cancel(self.user_id, rid), 10)
-            status, error = "cancelled", None
+            status, error, usage = "cancelled", None, None
             try:
                 async with self.state.session_factory() as db:
                     run = await sessions.get_run(db, rid)
+                    rows = [m for m in await messages.list_session_messages(db, self.session_id)
+                            if m.run_id == rid and m.role == "assistant" and m.usage_tokens is not None]
                 if run is not None:
                     status, error = run.status, run.error
+                if rows:
+                    usage = sum(m.usage_tokens for m in rows)
             except Exception:
                 pass
-            self.turns.append(Turn(self.session_id, rid, status, "", calls, None,
+            self.turns.append(Turn(self.session_id, rid, status, "", calls, usage,
                                    int((monotonic() - started) * 1000), error=error))
             raise
 
