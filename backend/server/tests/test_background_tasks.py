@@ -4,10 +4,12 @@ import asyncio
 import json
 import os
 import signal
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import text
+from fakeredis import FakeAsyncRedis
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -29,6 +31,130 @@ async def db_session():
     async with factory() as s:
         yield s
     await engine.dispose()
+
+
+# 空闲唤醒的工作区准备与 task_finished 通知重叠;同一 watcher 仍先发完成再发唤醒。
+async def test_wakeup_overlaps_finish_notification(session_factory, monkeypatch):
+    from server.agent.tasks import BackgroundTaskManager
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def wakeup(sid):
+        entered.set()
+        return "wake"
+
+    async def emit(sid, notification):
+        if notification["type"] == "task_finished":
+            await release.wait()
+        sent.append(notification["type"])
+
+    tm = BackgroundTaskManager(session_factory, wakeup_fn=wakeup)
+    monkeypatch.setattr(tm, "_emit", emit)
+    async with session_factory() as s:
+        sess, run = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        await session_store.finish_run(s, run.id, "completed")
+    tid = await tm.adopt(
+        coro_task=asyncio.create_task(asyncio.sleep(0, result={})), session_id=sess.id,
+        user_id="u", agent_id="a", origin_run_id=run.id, tool_call_id="c", tool_name="bash", args={},
+    )
+    watcher = tm._live[tid].watcher_task
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert sent == ["task_started"]
+    finally:
+        release.set()
+        await watcher
+    assert sent == ["task_started", "task_finished", "wakeup_run_started"]
+
+
+# 空闲且无可唤醒任务不争 Redis 租约;被停父轮的子结果静默,普通失败才唤醒并带上普通静默回执。
+async def test_idle_skips_empty_wakeup_and_preserves_eligibility(session_factory):
+    from server.agent.tasks import BackgroundTaskManager
+
+    wake = AsyncMock(return_value=None)
+    tm = BackgroundTaskManager(session_factory, wakeup_fn=wake)
+    async with session_factory() as s:
+        chat, run = await session_store.create_session_and_run(s, "u", "a", "t", "q", [])
+        await session_store.finish_run(s, run.id, "cancelled")
+
+        async def add(name, status):
+            row = await task_store.create_task(
+                s, session_id=chat.id, user_id="u", agent_id="a", origin_run_id=run.id,
+                tool_call_id=name, tool_name=name, args={},
+            )
+            await task_store.finish_task(s, row.id, status=status)
+            return row.id
+
+        await tm.on_session_idle(chat.id)
+        await add("sub_agent", "completed")
+        silent = await add("bash", "interrupted")
+        await tm.on_session_idle(chat.id)
+        wake.assert_not_awaited()
+        failed = await add("codemode", "failed")
+        await tm.on_session_idle(chat.id)
+        wake.assert_awaited_once_with(chat.id)
+        assert {r.id for r in await task_store.list_wakeup_eligible_tasks(s, chat.id)} == {silent, failed}
+
+
+@pytest.mark.parametrize("remote", [False, True])
+# 安全点无任务只读一次且仍校验属主;有回执则同事务认领,直接广播提交快照,不再逐个查库。
+async def test_busy_delivery_uses_committed_snapshots(session_factory, monkeypatch, remote):
+    from server.agent.run_context import RunContext
+    from server.agent.run_state import RunState
+    from server.agent.runner import RunManager
+    from server.agent.tasks import BackgroundTaskManager
+    from server.db.messages import RunInactive
+
+    redis = FakeAsyncRedis() if remote else None
+    tm = BackgroundTaskManager(session_factory, redis_client=redis)
+    rm = RunManager(session_factory, object(), task_manager=tm)
+    async with session_factory() as s:
+        sess, run = await session_store.create_session_and_run(s, "u", "a", "t", "q", [], owner_instance_id="owner")
+    state = RunState(run.id, sess.id, "u")
+    ctx = RunContext(
+        state, session_factory=session_factory, llm=None, model="m", registry=None, profile=None,
+        run_write=rm._run_write, publish=rm._stream.publish, owner_instance_id="owner", task_manager=tm,
+    )
+    engine = session_factory.kw["bind"].sync_engine
+    monkeypatch.setattr(engine.dialect, "update_returning", False)
+    queries = []
+
+    def record(conn, cursor, statement, *args):
+        queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        await ctx.before_request(state.messages)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(queries) == 1 and "owner_instance_id" in queries[0]
+    async with session_factory() as s:
+        with pytest.raises(RunInactive):
+            await msg_store.deliver_task_results_in_tx(
+                s, session_id=sess.id, run_id=run.id, owner_instance_id="stale", pack_messages=None,
+            )
+        for i in range(3):
+            row = await task_store.create_task(
+                s, session_id=sess.id, user_id="u", agent_id="a", origin_run_id=run.id,
+                tool_call_id=str(i), tool_name="bash", args={},
+            )
+            await task_store.finish_task(s, row.id, status="completed", result=str(i))
+    monkeypatch.setattr(task_store, "get_task", AsyncMock(side_effect=AssertionError("N+1")))
+    async with tm.session_events(sess.id) as events:
+        first = asyncio.create_task(anext(events))
+        await ctx.before_request(state.messages)
+        async with asyncio.timeout(1):
+            notices = [await first, await anext(events), await anext(events)]
+    assert all(e["type"] == "task_updated" and e["task"]["notice_delivered"] for e in notices)
+    assert all(e["task"]["wakeup_run_id"] == run.id for e in notices)
+    await ctx.before_request(state.messages)
+    assert len(state.messages) == 1
+    assert [t["task_id"] for t in json.loads(state.messages[0]["content"])["tasks"]] == [
+        e["task"]["id"] for e in notices
+    ]
+    if redis is not None:
+        await redis.aclose()
 
 
 # 场景 1:background_tasks CRUD、终局流转、未投递查询、批量标记与运行中计数
@@ -146,18 +272,14 @@ async def test_message_subtype_task_result_round_trip(db_session):
 
 # 场景 5:OpenAI 出口剥离 subtype=task_result 并加非用户发言前缀,不修改调用方原消息列表
 async def test_openai_client_strips_task_result_subtype_and_prefixes():
-    captured = {}
+    from server.tests.test_llm_client import FakeStream
 
-    class _FakeStream:
-        def __aiter__(self):
-            return self
-        async def __anext__(self):
-            raise StopAsyncIteration
+    captured = {}
 
     class _FakeCompletions:
         async def create(self, **kwargs):
             captured["messages"] = kwargs["messages"]
-            return _FakeStream()
+            return FakeStream([])
 
     settings = Settings(
         api_key="sk-test", base_url=None, model="test", workspace_root="/tmp",

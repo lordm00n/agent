@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 
 from openai import AsyncOpenAI
@@ -79,10 +80,10 @@ class _BoundModelClient:
         """支持从已绑定单模型的客户端切换到其他模型(如 view_image 切至 vision_model)。"""
         return self._parent.for_model(model_id)
 
-    async def stream(
+    def stream(
         self, messages: list, tools: list, *, max_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        async for event in self._parent._stream_with(
+        return self._parent._stream_with(
             self._client,
             self._upstream_model,
             messages,
@@ -90,8 +91,7 @@ class _BoundModelClient:
             provider=self._provider,
             supports_image=self.supports_image,
             max_tokens=max_tokens,
-        ):
-            yield event
+        )
 
 
 def _placeholder_line(ref: dict) -> str:
@@ -110,32 +110,31 @@ async def _project_wire_messages(
     max_inline_images: int = MAX_INLINE_IMAGES,
 ) -> list[dict]:
     """wire 投影:剥 subtype/attachments,视觉模型并发读 S3 转 image_url(tool 图批尾补合成 user),纯文本转确定性占位。"""
-    # 先计算仍在内联窗口内的最新 max_inline_images 张附件索引 (msg_idx, att_idx)
-    in_window: set[tuple[int, int]] = set()
-    if supports_image and attachment_store is not None and max_inline_images > 0:
-        all_slots = [
-            (mi, ai)
-            for mi, m in enumerate(messages)
-            if m.get("role") in ("user", "tool") and isinstance(m.get("attachments"), list)
-            for ai in range(len(m["attachments"]))
-        ]
-        in_window = set(all_slots[-max_inline_images:])
-
-    # 并发预取所有在窗附件的 wire 帧 (data_url, label),避免串行拉取 S3
+    # 从后向前找满窗口即停。键不存在表示窗外,None 表示在窗但读取失败。
     loaded: dict[tuple[int, int], list[tuple[str, str | None]] | None] = {}
-    if in_window:
-        slots = sorted(in_window)
+    if supports_image and attachment_store is not None and max_inline_images > 0:
+        for mi in reversed(range(len(messages))):
+            m = messages[mi]
+            if m.get("role") not in ("user", "tool") or not isinstance(m.get("attachments"), list):
+                continue
+            for ai in reversed(range(len(m["attachments"]))):
+                loaded[mi, ai] = None
+                if len(loaded) == max_inline_images:
+                    break
+            if len(loaded) == max_inline_images:
+                break
 
         async def _load(slot: tuple[int, int]):
             ref = messages[slot[0]]["attachments"][slot[1]]
             try:
-                return slot, await attachment_store.get_wire_frames(ref)
+                loaded[slot] = await attachment_store.get_wire_frames(ref)
             except Exception:
                 logger.warning("failed to load attachment %s for LLM wire", ref.get("id"), exc_info=True)
-                return slot, None
 
-        for slot, frames in await asyncio.gather(*(_load(s) for s in slots)):
-            loaded[slot] = frames
+        if len(loaded) == 1:
+            await _load(next(iter(loaded)))
+        elif loaded:
+            await asyncio.gather(*(_load(s) for s in reversed(loaded)))
 
     wire: list[dict] = []
     pending_tool_parts: list[dict] = []
@@ -172,7 +171,7 @@ async def _project_wire_messages(
                     parts.append({"type": "text", "text": text})
                 for ai, ref in enumerate(atts):
                     slot = (mi, ai)
-                    if slot not in in_window:
+                    if slot not in loaded:
                         parts.append({"type": "text", "text": f"[Image omitted: id={ref.get('id', 'unknown')}]"})
                         continue
                     frames = loaded.get(slot)
@@ -191,7 +190,7 @@ async def _project_wire_messages(
         if role == "tool" and atts and supports_image:
             for ai, ref in enumerate(atts):
                 slot = (mi, ai)
-                if slot not in in_window:
+                if slot not in loaded:
                     pending_tool_parts.append({"type": "text", "text": f"[Image omitted: id={ref.get('id', 'unknown')}]"})
                     continue
                 frames = loaded.get(slot)
@@ -246,11 +245,11 @@ class OpenAIClient:
                 closed.add(id(client))
                 await client.close()
 
-    async def stream(
+    def stream(
         self, messages: list, tools: list, *, max_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Stream one chat completion, yielding neutral stream events."""
-        async for event in self._stream_with(
+        return self._stream_with(
             self._client,
             self._settings.model,
             messages,
@@ -258,8 +257,7 @@ class OpenAIClient:
             provider=self._default_provider,
             supports_image=self.supports_image,
             max_tokens=max_tokens,
-        ):
-            yield event
+        )
 
     async def _stream_with(
         self,
@@ -292,30 +290,31 @@ class OpenAIClient:
             finish_reason = None
             total_tokens = input_tokens = output_tokens = cache_read_tokens = reasoning_tokens = None
             response_model = None
-            async for chunk in response:
-                cm = getattr(chunk, "model", None)
-                if isinstance(cm, str) and cm:
-                    response_model = cm
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    total_tokens = _usage_int(usage, "total_tokens") or total_tokens
-                    input_tokens = _usage_int(usage, "prompt_tokens") or input_tokens
-                    output_tokens = _usage_int(usage, "completion_tokens") or output_tokens
-                    cache_read_tokens = _usage_int(_usage_sub(usage, "prompt_tokens_details"), "cached_tokens") or cache_read_tokens
-                    reasoning_tokens = _usage_int(_usage_sub(usage, "completion_tokens_details"), "reasoning_tokens") or reasoning_tokens
-                for choice in chunk.choices or []:
-                    delta = choice.delta
-                    if delta and delta.content:
-                        yield TextDelta(content=delta.content)
-                    for tc in (delta.tool_calls if delta else None) or []:
-                        yield ToolCallDelta(
-                            index=tc.index,
-                            id=tc.id,
-                            name=tc.function.name if tc.function else None,
-                            args_fragment=(tc.function.arguments if tc.function else None) or "",
-                        )
-                    if choice.finish_reason:
-                        finish_reason = choice.finish_reason
+            async with response:
+                async for chunk in response:
+                    cm = getattr(chunk, "model", None)
+                    if isinstance(cm, str) and cm:
+                        response_model = cm
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        total_tokens = _usage_int(usage, "total_tokens") or total_tokens
+                        input_tokens = _usage_int(usage, "prompt_tokens") or input_tokens
+                        output_tokens = _usage_int(usage, "completion_tokens") or output_tokens
+                        cache_read_tokens = _usage_int(_usage_sub(usage, "prompt_tokens_details"), "cached_tokens") or cache_read_tokens
+                        reasoning_tokens = _usage_int(_usage_sub(usage, "completion_tokens_details"), "reasoning_tokens") or reasoning_tokens
+                    for choice in chunk.choices or []:
+                        delta = choice.delta
+                        if delta and delta.content:
+                            yield TextDelta(content=delta.content)
+                        for tc in (delta.tool_calls if delta else None) or []:
+                            yield ToolCallDelta(
+                                index=tc.index,
+                                id=tc.id,
+                                name=tc.function.name if tc.function else None,
+                                args_fragment=(tc.function.arguments if tc.function else None) or "",
+                            )
+                        if choice.finish_reason:
+                            finish_reason = choice.finish_reason
             # Finish 延到流结束才发:usage 常在 finish 之后的独立分片里到达
             if finish_reason is not None:
                 yield Finish(
@@ -328,5 +327,7 @@ class OpenAIClient:
                     response_model=response_model,
                 )
 
-        async for event in trace_llm_stream(model, provider, wire, tools, _raw()):
-            yield event
+        # 下游可能在 yield 处因队列背压而取消,在同一个任务内关闭 trace 与 SDK 响应。
+        async with aclosing(_raw()) as raw, aclosing(trace_llm_stream(model, provider, wire, tools, raw)) as traced:
+            async for event in traced:
+                yield event

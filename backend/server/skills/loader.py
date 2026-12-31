@@ -5,13 +5,17 @@
 同时供库导入的严格校验复用;运行时扫描宽容跳过坏 skill。
 """
 
+import asyncio
+import logging
 import os
 import re
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 
 import yaml
 
+logger = logging.getLogger(__name__)
 _NAME_RE = re.compile(r"^[a-z0-9-]+$")
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
 MAX_NAME_LENGTH = 64
@@ -116,6 +120,7 @@ async def _scan_root(workspace, root_path: str, found: dict[str, Skill]) -> None
     candidates.sort(key=lambda item: item[0])
 
     skill_dirs: list[str] = []
+    leaves = []
     for rel, full in candidates:
         parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
         # 含 SKILL.md 的目录即叶:其子目录里的 SKILL.md 是资源,不是独立 skill
@@ -126,15 +131,27 @@ async def _scan_root(workspace, root_path: str, found: dict[str, Skill]) -> None
             continue
         skill_dirs.append(parent_dir)
         dir_name = parts[-2] if len(parts) >= 2 else ""
+        leaves.append((full, dir_name))
+
+    async def read(full, dir_name):
         try:
             text = await workspace.read_text(full)
         except Exception:
-            continue
+            logger.warning("cannot read skill %s", full, exc_info=True)
+            return None
         parsed = parse_skill_text(text, fallback_name=dir_name)
-        if parsed is None or parsed.name in found:
-            continue
-        skill_root = full.rsplit("/", 1)[0] if "/" in full else root_resolved
-        found[parsed.name] = Skill(name=parsed.name, description=parsed.description, body=parsed.body, root=skill_root)
+        if parsed is not None:
+            return Skill(parsed.name, parsed.description, parsed.body, full.rsplit("/", 1)[0])
+        return None
+
+    # 只并发读取;叶目录判定和同名取舍始终按排序后的路径,不取决于 I/O 完成顺序。
+    for group in batched(leaves, 8):
+        async with asyncio.TaskGroup() as tg:
+            reads = [tg.create_task(read(*leaf)) for leaf in group]
+        for task in reads:
+            skill = task.result()
+            if skill is not None:
+                found.setdefault(skill.name, skill)
 
 
 async def scan_workspace_catalog(workspace, skills_root: str = SKILLS_REL_ROOT) -> SkillCatalog:

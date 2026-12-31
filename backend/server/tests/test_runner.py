@@ -487,6 +487,50 @@ async def _run_and_wait(manager, session_factory, user, agent, session_id, conte
     return session_id, run_id, events
 
 
+# 续聊只取检查点后的正文,预算检查不再读一遍全部消息;损坏的未来检查点仍回退到原历史。
+async def test_history_reads_only_retained_bodies_once(session_factory, tmp_path):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from server.agent.run_context import history_view
+    from server.db.models import Message
+
+    llm = FakeLLM([[TextDelta("ok"), Finish("stop")]])
+    user, agent, manager = await _setup(
+        session_factory, llm, tmp_path, registry=ToolRegistry(),
+        compaction_profile=CompactionProfile(context_window=4096, reserve_tokens=100, keep_recent_tokens=50),
+    )
+    async with session_factory() as s:
+        chat, run = await store.create_session_and_run(
+            s, user.id, agent.id, "t", "first", [{"role": "user", "content": "first"}],
+        )
+        await msg_store.append_message(s, chat.id, run.id, {"role": "assistant", "content": "old"}, 42)
+        await store.finish_run(s, run.id, "completed")
+        await comp_store.append_compaction(s, chat.id, 2, "summary", 42, "test")
+        second = await store.create_run(s, chat, "second", [{"role": "user", "content": "second"}])
+        await msg_store.append_message(s, chat.id, second.id, {"role": "assistant", "content": "kept"}, 50)
+        await store.finish_run(s, second.id, "completed")
+
+    loaded = []
+
+    def record(session, row):
+        if isinstance(row, Message) and row.session_id == chat.id:
+            loaded.append(row.seq)
+
+    event.listen(Session, "loaded_as_persistent", record)
+    try:
+        _, rid = await manager.start_run(user.id, agent.id, chat.id, "third")
+        await _collect(manager.subscribe(rid))
+    finally:
+        event.remove(Session, "loaded_as_persistent", record)
+    assert [m["content"] for m in llm.requests[0][1:]] == ["second", "kept", "third"]
+    assert loaded == [3, 4]
+    async with session_factory() as s:
+        await comp_store.append_compaction(s, chat.id, 999, "bad", 100, "test")
+        history, seqs, checkpoint = await history_view(s, chat.id)
+    assert checkpoint is None and history[0]["content"] == "first" and seqs == list(range(1, 7))
+
+
 # 跨 run 长历史触发压缩:模型只收到摘要+保留片段,原始消息全量保留;再压一次只增量新段且 boundary 单调递增
 async def test_compaction_across_runs_and_incremental_second_time(session_factory, tmp_path):
     llm = CompactionLLM(

@@ -67,6 +67,29 @@ async def test_run_seq_and_ownership(session):
     assert await store.get_owned_run(session, "u2", run1.id) is None
 
 
+# 任务事件触发多会话列表刷新:只查各会话最大 seq 的 run 与批量后台计数,不逐个查所有轮次。
+async def test_session_list_query_count_independent_of_session_count(session):
+    expected = {}
+    for i in range(12):
+        chat, first = await store.create_session_and_run(session, "u", "a", str(i), "old", [])
+        await store.finish_run(session, first.id, "completed")
+        latest = await store.create_run(session, chat, "new", [])
+        expected[chat.id] = latest.id
+    await store.create_session_and_run(session, "u", "b", "other agent", "", [])
+    await store.create_session_and_run(session, "v", "a", "other user", "", [])
+    await store.create_session_and_run(session, "u", "a", "child", "", [], trigger="subagent")
+    queries = []
+
+    @event.listens_for(session.sync_session, "do_orm_execute")
+    def record(state):
+        queries.append(str(state.statement.compile(dialect=mysql.dialect())))
+
+    rows = await store.list_sessions(session, "u", "a")
+    assert {c.id: r.id for c, r, _, _ in rows} == expected
+    assert all(r.seq == 2 and active == r.id for _, r, active, _ in rows)
+    assert len(queries) == 2
+
+
 # 用户请求与后台唤醒都预检为空闲时,只能一个建成 run,败者不写初始消息或回填序号
 async def test_concurrent_create_run_only_one_wins(session_factory):
     async with session_factory() as s:

@@ -51,7 +51,7 @@ def estimate_text(text: str) -> int:
     """本地估算:ASCII 按 4 字 1 token,非 ASCII 按 1 字 1 token(Pi 的 /4 对中文严重低估)。"""
     if not text:
         return 0
-    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    ascii_chars = len(text) if text.isascii() else len(text.encode("ascii", errors="ignore"))
     return math.ceil(ascii_chars / 4) + (len(text) - ascii_chars)
 
 

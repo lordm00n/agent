@@ -164,17 +164,10 @@ class SandboxManager:
         sandbox = None
         if provider_sandbox_id:
             try:
+                # SDK connect 与 create 都已等待 execd 就绪,异常/取消也由 SDK 释放 transport。
                 sandbox = await Sandbox.connect(provider_sandbox_id, connection_config=config)
             except Exception as e:
                 logger.warning("sandbox %s reconnect failed, recreating: %s", provider_sandbox_id, e)
-            else:
-                healthy = False
-                try:
-                    healthy = await self._is_sandbox_healthy(sandbox)
-                finally:
-                    if not healthy:
-                        await _close_client(sandbox)
-                        sandbox = None
         if sandbox is None:
             self._require_open()  # 重连失败时不要在停机后新建远端实例
             root = self._settings.sandbox_host_root

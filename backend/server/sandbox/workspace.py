@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 from dataclasses import dataclass, field
+from itertools import batched
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -61,6 +62,8 @@ class EndpointInfo:
 class WorkspaceBackend(Protocol):
     async def read_bytes(self, path: str) -> bytes: ...
     async def write_bytes(self, path: str, data: bytes) -> None: ...
+    async def write_files(self, files: dict[str, bytes]) -> None: ...
+    async def existing(self, paths: list[str]) -> set[str]: ...
     async def delete_file(self, path: str) -> None: ...
     async def delete_dir(self, path: str) -> None: ...
     async def create_dir(self, path: str) -> None: ...
@@ -117,6 +120,15 @@ class SandboxWorkspace:
     async def write_text(self, path: str, content: str) -> None:
         await self.write_bytes(path, content.encode("utf-8"))
 
+    async def write_files(self, files: dict[str, bytes]) -> None:
+        """先检查整批路径,再让后端一次创建父目录、上传。"""
+        await self._backend.write_files({self.resolve(p): data for p, data in files.items()})
+
+    async def existing(self, *paths: str) -> set[str]:
+        resolved = {p: self.resolve(p) for p in paths}
+        found = await self._backend.existing(list(resolved.values()))
+        return {p for p, absolute in resolved.items() if absolute in found}
+
     async def delete_file(self, path: str) -> None:
         await self._backend.delete_file(self.resolve(path))
 
@@ -130,11 +142,11 @@ class SandboxWorkspace:
         await self._backend.create_dir(self.resolve(path))
 
     async def move(self, src: str, dst: str) -> None:
-        dst_resolved = self.resolve(dst)
+        src_resolved, dst_resolved = self.resolve(src), self.resolve(dst)
         parent = posixpath.dirname(dst_resolved)
-        if parent:
+        if parent and parent != posixpath.dirname(src_resolved):
             await self._backend.create_dir(parent)
-        await self._backend.move(self.resolve(src), dst_resolved)
+        await self._backend.move(src_resolved, dst_resolved)
 
     async def list_files(self, path: str = ".") -> list[str]:
         """递归列出文件,返回相对 workspace 根的路径(正斜杠)。"""
@@ -208,6 +220,13 @@ class LocalWorkspaceBackend:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         await asyncio.to_thread(_write)
+
+    async def write_files(self, files: dict[str, bytes]) -> None:
+        for path, data in files.items():
+            await self.write_bytes(path, data)
+
+    async def existing(self, paths: list[str]) -> set[str]:
+        return await asyncio.to_thread(lambda: {p for p in paths if self._map(p).exists()})
 
     async def delete_file(self, path: str) -> None:
         def _delete():
@@ -320,6 +339,24 @@ class OpenSandboxBackend:
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         await self._sandbox.files.write_file(path, data)
+
+    async def write_files(self, files: dict[str, bytes]) -> None:
+        from opensandbox.models.filesystem import WriteEntry
+
+        parents = sorted({posixpath.dirname(p) for p in files})
+        for group in batched(parents, 64):
+            await self._sandbox.files.create_directories([WriteEntry(path=p) for p in group])
+        for group in batched(files.items(), 64):
+            await self._sandbox.files.write_files([WriteEntry(path=p, data=data) for p, data in group])
+
+    async def existing(self, paths: list[str]) -> set[str]:
+        # 缺文件是常态;不走会打印 404 ERROR 的 SDK。只解析定长标志,不解析路径文本。
+        command = f'for p in {shlex.join(paths)}; do if test -e "$p"; then echo 1; else echo 0; fi; done'
+        code, output = await self.run(command, 10)
+        flags = output.split()
+        if code != 0 or len(flags) != len(paths) or not set(flags) <= {"0", "1"}:
+            raise OSError("sandbox file probe failed")
+        return {path for path, flag in zip(paths, flags) if flag == "1"}
 
     async def delete_file(self, path: str) -> None:
         await self._sandbox.files.delete_files([path])

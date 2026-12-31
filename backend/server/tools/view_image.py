@@ -1,25 +1,34 @@
 """view_image 工具:支持工作区 path / 公开 url / 本会话 attachment_id 互斥三参看图与 GIF 抽帧。"""
 
 import asyncio
+import hashlib
+from collections import OrderedDict
 from collections.abc import Callable
-import io
 from urllib.parse import urljoin
+from weakref import WeakValueDictionary
 
 import httpx
-from PIL import Image
 
 from server.attachments.image_ops import (
     DEFAULT_GIF_MAX_FRAMES,
     MAX_UPLOAD_BYTES,
     NormalizedImage,
     extract_gif_keyframes,
+    has_gif_header,
     normalize_static_image,
 )
 from server.db import attachments as att_store
 from server.db.models import Attachment
 from server.llm.openai_client import TextDelta
 from server.tools.dispatcher import ExecutionContext, Tool, ToolResultWithAttachments
-from server.tools.web_url import DEFAULT_TIMEOUT, HostResolver, MAX_REDIRECTS, USER_AGENT, default_resolve, validate_public_url
+from server.tools.web_url import (
+    DEFAULT_TIMEOUT,
+    MAX_REDIRECTS,
+    USER_AGENT,
+    HostResolver,
+    default_resolve,
+    validate_public_url,
+)
 
 _DEFAULT_VISION_PROMPT = (
     "Describe the visual content accurately and concisely, including any visible text, UI elements, "
@@ -79,9 +88,7 @@ def _detect_and_process(
     start_sec: float | None,
     end_sec: float | None,
 ) -> tuple[list[NormalizedImage], bool, dict]:
-    with Image.open(io.BytesIO(raw)) as img:
-        fmt = (img.format or "").upper()
-    if fmt == "GIF":
+    if has_gif_header(raw):
         frames, meta = extract_gif_keyframes(raw, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec)
         return frames, True, meta
     norm = normalize_static_image(raw)
@@ -94,11 +101,10 @@ async def _persist_frames(
     attachment_store = ctx.attachment_store
     if attachment_store is None:
         raise RuntimeError("图片存储尚未配置（未配置 S3），无法保存查看的图片。")
-    refs: list[dict] = []
-    rows: list[Attachment] = []
-    for frame in frames:
+
+    async def upload(frame):
         aid, key = await attachment_store.put_image(frame.data, ext=frame.ext)
-        row = Attachment(
+        return Attachment(
             id=aid,
             user_id=ctx.user_id,
             session_id=ctx.session_id or None,
@@ -110,12 +116,21 @@ async def _persist_frames(
             height=frame.height,
             sha256=frame.sha256,
         )
-        rows.append(row)
-        refs.append(att_store.attachment_to_ref(row, label=frame.label))
+
+    if len(frames) == 1:
+        rows = [await upload(frames[0])]
+    else:
+        # AttachmentStore 统一限制并发。全部成功后才按原顺序入库;失败的不可变对象交离线 GC。
+        try:
+            async with asyncio.TaskGroup() as tg:
+                uploads = [tg.create_task(upload(frame)) for frame in frames]
+        except ExceptionGroup as errors:
+            raise errors.exceptions[0] from errors
+        rows = [task.result() for task in uploads]
     if ctx.session_factory is not None:
         async with ctx.session_factory() as s:
             await att_store.create_attachments_batch(s, rows)
-    return refs
+    return [att_store.attachment_to_ref(row, label=frame.label) for row, frame in zip(rows, frames)]
 
 
 async def _analyze_with_vision_model(ctx: ExecutionContext, refs: list[dict], prompt: str) -> tuple[str, str]:
@@ -146,6 +161,27 @@ def make_view_image_tool(
 ) -> Tool:
     resolve_host = resolver or default_resolve
     blocked_urls = tuple(getattr(ctx.settings, "web_blocked_urls", ()) if ctx.settings is not None else ())
+    # 工具实例只属于本 Run。每次仍经围栏读文件/校验 URL/查附件归属,只复用成功提交的轻量引用。
+    recent: OrderedDict[tuple, tuple[list[dict], bool, dict]] = OrderedDict()
+    locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+
+    async def materialize(raw, max_frames, start_sec, end_sec):
+        digest = (await asyncio.to_thread(hashlib.sha256, raw)).digest()
+        key = (digest, max_frames, start_sec, end_sec) if has_gif_header(raw) else (digest,)
+        async with locks.setdefault(key, asyncio.Lock()):
+            cached = recent.get(key)
+            if cached is not None:
+                recent.move_to_end(key)
+                return cached
+            frames, is_gif, meta = await asyncio.to_thread(
+                _detect_and_process, raw, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
+            )
+            refs = await _persist_frames(ctx, frames)
+            if ctx.session_factory is not None:
+                recent[key] = refs, is_gif, meta
+                if len(recent) > 8:
+                    recent.popitem(last=False)
+            return refs, is_gif, meta
 
     async def fn(args: dict) -> ToolResultWithAttachments:
         path = (args.get("path") or "").strip() if isinstance(args.get("path"), str) else ""
@@ -160,7 +196,7 @@ def make_view_image_tool(
         start_sec = args.get("start_sec")
         end_sec = args.get("end_sec")
 
-        reused_refs: list[dict] | None = None
+        raw = None
         is_gif = False
         meta: dict = {}
         source_info: dict = {}
@@ -172,19 +208,11 @@ def make_view_image_tool(
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise ValueError("image exceeds 10MB size limit")
             source_info = {"source": "path", "path": path}
-            frames, is_gif, meta = await asyncio.to_thread(
-                _detect_and_process, raw, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
-            )
-            refs = await _persist_frames(ctx, frames)
         elif url:
             raw, final_url = await _fetch_public_image_bytes(
                 url, resolver=resolve_host, blocked_urls=blocked_urls, client_factory=client_factory,
             )
             source_info = {"source": "url", "url": final_url}
-            frames, is_gif, meta = await asyncio.to_thread(
-                _detect_and_process, raw, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
-            )
-            refs = await _persist_frames(ctx, frames)
         else:
             if ctx.session_factory is None or ctx.attachment_store is None:
                 raise RuntimeError("attachment storage is not available")
@@ -195,14 +223,14 @@ def make_view_image_tool(
             source_info = {"source": "attachment_id", "attachment_id": attachment_id}
             if att.media_type == "image/gif":
                 raw = await ctx.attachment_store.get_bytes(att.storage_key)
-                frames, is_gif, meta = await asyncio.to_thread(
-                    _detect_and_process, raw, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
-                )
-                refs = await _persist_frames(ctx, frames)
             else:
-                reused_refs = [att_store.attachment_to_ref(att)]
-                refs = reused_refs
+                refs = [att_store.attachment_to_ref(att)]
                 meta = {"width": att.width, "height": att.height, "media_type": att.media_type}
+
+        if raw is not None:
+            refs, is_gif, meta = await materialize(raw, max_frames, start_sec, end_sec)
+            del raw  # 视觉模型等待期间只保留规范化的不可变附件
+            refs = [dict(r) for r in refs]
 
         frame_summaries = [
             {

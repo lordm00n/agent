@@ -104,6 +104,13 @@ async def stage_initial_messages(
     return [row.seq for row in rows]
 
 
+def _require_active(run, owner_instance_id: str | None) -> None:
+    if run is None or run.status != "running":
+        raise RunInactive(run.status if run else None)
+    if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
+        raise RunInactive(None)
+
+
 async def append_message(
     session: AsyncSession, session_id: str, run_id: str, message: dict, usage_tokens: int | None = None,
     *, owner_instance_id: str | None = None,
@@ -116,11 +123,7 @@ async def append_message(
             select(Run.status, Run.owner_instance_id).where(Run.id == run_id, Run.session_id == session_id)
             .with_for_update()
         )
-        run = result.one_or_none()
-        if run is None or run.status != "running":
-            raise RunInactive(run.status if run else None)
-        if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
-            raise RunInactive(None)
+        _require_active(result.one_or_none(), owner_instance_id)
         row.seq = await _next_seq(session, session_id)
         session.add(row)
     return row
@@ -136,20 +139,19 @@ async def deliver_task_results_in_tx(
 ) -> tuple[list[Message], list[BackgroundTask]]:
     """忙时安全点原子领取:按 sessions → Run → background_tasks → messages 锁序同事务落回执并标已投递。"""
     written: list[Message] = []
-    claimed: list[BackgroundTask] = []
+    run_query = select(Run.status, Run.owner_instance_id).where(Run.id == run_id, Run.session_id == session_id)
+    if not session.in_transaction():
+        # 仅在新快照下走空路径。命中时仍须先锁父行,再当前读复验属主和任务,不拿预检结果写库。
+        probe = (await session.execute(
+            run_query.add_columns(task_store.pending_results(session_id).exists().label("pending"))
+        )).one_or_none()
+        _require_active(probe, owner_instance_id)
+        if not probe.pending:
+            return [], []
     async with session_write(session, session_id):
-        result = await session.execute(
-            select(Run.status, Run.owner_instance_id)
-            .where(Run.id == run_id, Run.session_id == session_id)
-            .with_for_update()
-        )
-        run = result.one_or_none()
-        if run is None or run.status != "running":
-            raise RunInactive(run.status if run else None)
-        if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
-            raise RunInactive(None)
-
-        claimed = await task_store.list_undelivered_task_results(session, session_id)
+        result = await session.execute(run_query.with_for_update())
+        _require_active(result.one_or_none(), owner_instance_id)
+        claimed = await task_store.list_undelivered_task_results(session, session_id, current=True)
         if not claimed:
             return [], []
 
@@ -166,10 +168,35 @@ async def deliver_task_results_in_tx(
     return written, claimed
 
 
-async def list_session_messages(session: AsyncSession, session_id: str) -> list[Message]:
-    result = await session.execute(
-        select(Message).where(Message.session_id == session_id).order_by(Message.seq)
+async def history_rows(session: AsyncSession, session_id: str, after_seq: int):
+    """按轮次读取保留段与修补所需状态。空尾段也要区分合法末尾和越界检查点。"""
+    rows = (await session.execute(
+        select(Message, Run.status).join(Run, Run.id == Message.run_id)
+        .where(Message.session_id == session_id, Run.session_id == session_id, Message.seq > after_seq)
+        .order_by(Run.seq, Message.seq)
+    )).all()
+    if after_seq and not rows and not await session.scalar(
+        select(Message.id).where(Message.session_id == session_id, Message.seq == after_seq)
+    ):
+        return None
+    return rows
+
+
+async def usage_by_seq(session: AsyncSession, session_id: str, after_seq: int) -> dict:
+    rows = await session.execute(
+        select(Message.seq, Message.usage_tokens, Message.created_at)
+        .where(Message.session_id == session_id, Message.seq > after_seq, Message.usage_tokens.is_not(None))
     )
+    return {seq: (tokens, created_at) for seq, tokens, created_at in rows}
+
+
+async def list_session_messages(
+    session: AsyncSession, session_id: str, *, after_seq: int = 0, through_seq: int | None = None,
+) -> list[Message]:
+    stmt = select(Message).where(Message.session_id == session_id, Message.seq > after_seq)
+    if through_seq is not None:
+        stmt = stmt.where(Message.seq <= through_seq)
+    result = await session.execute(stmt.order_by(Message.seq))
     return list(result.scalars())
 
 

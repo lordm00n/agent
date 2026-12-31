@@ -11,12 +11,12 @@ from redis.asyncio.lock import Lock
 from redis.exceptions import ConnectionError as RedisUnavailable
 
 from server.agent import runner
-from server.agent.events import CancelledEvent, DoneEvent, ErrorEvent, TextDeltaEvent
+from server.agent.events import CancelledEvent, DoneEvent, ErrorEvent, TextDeltaEvent, ToolStartEvent
 from server.api.app import create_app
 from server.api.deps import get_current_user
 from server.api.routes.sessions import _sse_stream
 from server.db import agents, messages, sessions, tasks
-from server.llm.openai_client import Finish, TextDelta
+from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
 from server.tests.test_api_sessions import GatedLLM, _parse_sse, _run_asgi_post, _settings
 from server.tests.test_runner import GatedSandboxManager
 
@@ -48,6 +48,78 @@ async def nodes(session_factory, tmp_path, monkeypatch):
 async def _collect(stream):
     async with asyncio.timeout(3):
         return [item async for item in stream]
+
+
+# 快流不能逐 token 往返 DB/Redis;首个非空片和慢流尾片无需后继片,重放与异常前内容逐字一致。
+async def test_burst_deltas_flush_before_stall_and_error(nodes, monkeypatch):
+    a, b, agent_id, _ = nodes
+    first, tail, fail = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    burst = "一二三\n" * 64
+
+    async def stream(*args):
+        yield TextDelta("首段")
+        await first.wait()
+        for ch in burst:
+            yield TextDelta(ch)
+        await tail.wait()
+        yield TextDelta("尾")
+        await fail.wait()
+        yield TextDelta("仍可见")
+        raise RuntimeError("model disconnected")
+
+    monkeypatch.setattr(a.state.llm, "stream", stream)
+    _, rid = await a.state.run_manager.start_run("u", agent_id, None, "q")
+    remote = b.state.run_manager
+    events = remote.subscribe(rid)
+    async with asyncio.timeout(3):
+        assert await anext(events) == (1, TextDeltaEvent("首段"))
+        first.set()
+        text = ""
+        while len(text) < len(burst):
+            seq, ev = await anext(events)
+            text += ev.content
+        assert text == burst and seq < 32
+        tail.set()
+        assert await anext(events) == (seq + 1, TextDeltaEvent("尾"))
+        fail.set()
+        rest = [entry async for entry in events]
+    assert rest[0] == (seq + 2, TextDeltaEvent("仍可见"))
+    assert isinstance(rest[1][1], ErrorEvent)
+    replay = await _collect(remote.subscribe(rid, after_seq=1))
+    assert [s for s, _ in replay] == list(range(2, seq + 4))
+    assert "".join(ev.content for _, ev in replay[:-1]) == burst + "尾仍可见"
+
+
+# 读模型可领先,执行工具不能领先;首帧之后失去属主时不再发后续文本或启动工具,且回收模型读协程。
+async def test_buffered_model_stops_before_tools_on_revocation(nodes, session_factory, monkeypatch):
+    a, _, agent_id, _ = nodes
+    rm = a.state.run_manager
+    closed = asyncio.Event()
+    called = AsyncMock(return_value={"ok": True})
+
+    async def stream(*args):
+        try:
+            yield TextDelta("first")
+            await a.state.llm.gate.wait()
+            yield TextDelta("second")
+            yield ToolCallDelta(0, "tool", "write", "{}")
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(a.state.llm, "stream", stream)
+    _, rid = await rm.start_run("u", agent_id, None, "q")
+    state = rm._runs[rid]
+    monkeypatch.setattr(state.registry, "execute_with_attachments", called)
+    sub = rm.subscribe(rid)
+    assert await asyncio.wait_for(anext(sub), 2) == (1, TextDeltaEvent("first"))
+    async with session_factory() as s:
+        await sessions.interrupt_runs_by_ids(s, [rid])
+    a.state.llm.gate.set()
+    await asyncio.wait_for(state.task, 2)
+    assert closed.is_set()
+    called.assert_not_called()
+    assert not any(isinstance(ev, (TextDeltaEvent, ToolStartEvent)) for _, ev in await _collect(sub))
 
 
 # A 发布的事件在 B 上先重放再阻塞读取;断开只取消订阅,终局后游标不重不漏,过期才从 DB 补终局

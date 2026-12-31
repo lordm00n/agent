@@ -334,6 +334,7 @@ export interface Conversation {
   backgroundTasks: BackgroundTask[]
   runningTaskCount: number
   streamingWakeup?: boolean
+  wakeupEntryStart?: number // 唤醒详情在途时,本轮已收到的 SSE 条目起点
   deleteError?: string
 }
 

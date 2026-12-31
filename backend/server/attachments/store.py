@@ -2,11 +2,21 @@
 
 import asyncio
 import base64
-from collections import OrderedDict
 import uuid
+from collections import OrderedDict
+from weakref import WeakValueDictionary
 
 from server.attachments.image_ops import extract_gif_keyframes
 from server.storage.base import ObjectStorage
+
+
+def _data_url(data: bytes, media_type: str) -> str:
+    return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _gif_urls(raw: bytes) -> list[tuple[str, str | None]]:
+    frames, _ = extract_gif_keyframes(raw)
+    return [(_data_url(f.data, f.media_type), f.label) for f in frames]
 
 
 class AttachmentStore:
@@ -24,7 +34,10 @@ class AttachmentStore:
         self._max_cache_bytes = max(1024, max_cache_bytes)
         self._bytes_cache: OrderedDict[str, bytes] = OrderedDict()
         self._bytes_total = 0
-        self._gif_wire_cache: OrderedDict[str, list[tuple[str, str | None]]] = OrderedDict()
+        self._wire_cache: OrderedDict[tuple[str, str], list[tuple[str, str | None]]] = OrderedDict()
+        self._wire_total = 0
+        self._wire_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+        self._uploads = asyncio.Semaphore(4)
 
     def _cache_get(self, key: str) -> bytes | None:
         val = self._bytes_cache.get(key)
@@ -49,7 +62,8 @@ class AttachmentStore:
         aid = attachment_id or str(uuid.uuid4())
         clean_ext = ext.lstrip(".").lower()
         key = self._storage.full_key(f"attachments/{aid}.{clean_ext}")
-        await self._storage.put(key, data)
+        async with self._uploads:
+            await self._storage.put(key, data)
         self._cache_put(key, data)
         return aid, key
 
@@ -63,27 +77,29 @@ class AttachmentStore:
 
     async def get_data_url(self, storage_key: str, media_type: str) -> str:
         data = await self.get_bytes(storage_key)
-        encoded = base64.b64encode(data).decode("ascii")
-        return f"data:{media_type};base64,{encoded}"
+        return await asyncio.to_thread(_data_url, data, media_type)
 
     async def get_wire_frames(self, ref: dict) -> list[tuple[str, str | None]]:
         """将附件引用转为可直发 VLM 的 [(data_url, label), ...];GIF 自动拆为静态 PNG 关键帧。"""
         storage_key = ref["storage_key"]
         media_type = ref.get("media_type", "image/png")
-        if media_type != "image/gif":
-            data_url = await self.get_data_url(storage_key, media_type)
-            return [(data_url, ref.get("label"))]
-        cached_frames = self._gif_wire_cache.get(storage_key)
-        if cached_frames is not None:
-            self._gif_wire_cache.move_to_end(storage_key)
-            return cached_frames
-        raw = await self.get_bytes(storage_key)
-        keyframes, _ = await asyncio.to_thread(extract_gif_keyframes, raw)
-        wire_frames = [
-            (f"data:{f.media_type};base64,{base64.b64encode(f.data).decode('ascii')}", f.label)
-            for f in keyframes
-        ]
-        self._gif_wire_cache[storage_key] = wire_frames
-        while len(self._gif_wire_cache) > self._max_entries:
-            self._gif_wire_cache.popitem(last=False)
-        return wire_frames
+        key = (storage_key, media_type)
+        # 同一不可变对象在窗口内可以出现多次。只合并相同键的冷读,不阻塞其他图片。
+        async with self._wire_locks.setdefault(key, asyncio.Lock()):
+            frames = self._wire_cache.get(key)
+            if frames is not None:
+                self._wire_cache.move_to_end(key)
+            else:
+                if media_type == "image/gif":
+                    frames = await asyncio.to_thread(_gif_urls, await self.get_bytes(storage_key))
+                else:
+                    frames = [(await self.get_data_url(storage_key, media_type), None)]
+                size = sum(len(url) for url, _ in frames)
+                if size <= self._max_cache_bytes:
+                    self._wire_cache[key] = frames
+                    self._wire_total += size
+                    while len(self._wire_cache) > self._max_entries or self._wire_total > self._max_cache_bytes:
+                        _, evicted = self._wire_cache.popitem(last=False)
+                        self._wire_total -= sum(len(url) for url, _ in evicted)
+        # 静态帧的时间戳属于本次引用,不属于对象。
+        return list(frames) if media_type == "image/gif" else [(frames[0][0], ref.get("label"))]

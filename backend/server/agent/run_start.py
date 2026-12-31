@@ -64,16 +64,13 @@ class RunSetup:
         if self.mode == "sandbox":
             bindings = await skill_store.list_agent_skills(s, self.agent_id)
             self.binding_pairs = [(skill, version) for _b, skill, version in bindings]
-            self.binding = await sandbox_store.get_binding(s, self.session_id)
+            if self.session is not None:
+                self.binding = await sandbox_store.get_binding(s, self.session_id)
             targets = await agent_store.list_orchestration_targets(s, self.agent_id)
-            self.orchestration_targets = []
-            for t in targets:
-                t_bindings = await skill_store.list_agent_skills(s, t.id)
-                self.orchestration_targets.append({
-                    "id": t.id,
-                    "name": t.name,
-                    "skills": [{"name": sk.name, "description": sk.description} for _b, sk, _v in t_bindings],
-                })
+            summaries = await skill_store.skill_summaries(s, [t.id for t in targets])
+            self.orchestration_targets = [
+                {"id": t.id, "name": t.name, "skills": summaries[t.id]} for t in targets
+            ]
         self.agents_md_hash = agents_md_hash
 
     async def cleanup_unregistered_run(self, session_factory, run_id: str) -> None:
@@ -149,21 +146,15 @@ async def user_setup(
 
 
 async def wakeup_setup(s, session_id: str) -> RunSetup | None:
-    session = await s.get(ChatSession, session_id)
-    if session is None:
+    context = await task_store.wakeup_context(s, session_id)
+    if context is None:
         return None
-    agent = await agent_store.get_agent(s, session.agent_id)
-    if agent is None or await store.has_running_run(s, session_id):
-        return None
-    undelivered = await task_store.list_wakeup_eligible_tasks(s, session_id)
-    # cancelled / interrupted 不主动唤醒,至少有一条 completed/failed 才启动 wakeup run
-    if not any(t.status in ("completed", "failed") for t in undelivered):
-        return None
+    session, agents_md_hash = context
     setup = RunSetup(
         session_id, session.user_id, session.agent_id, session.mode, session.workspace_dir, session,
         trigger="task_wakeup",
     )
-    await setup.load(s, agent.agents_md_hash)
+    await setup.load(s, agents_md_hash)
     return setup
 
 
@@ -176,6 +167,24 @@ class PreparedWorkspace:
     agents_md_base: str = ""
     agents_md_remote: str = ""
     orchestration_targets: list[dict] = field(default_factory=list)
+    manifest: dict | None = None
+
+    async def stage_records(self, s, setup: RunSetup) -> None:
+        """只在验租后暂存,随建 run 同事务提交;失败/取消的准备不留下侧表记录。"""
+        handle = self.sandbox_handle
+        if handle is None:
+            return
+        new = setup.session is None
+        with s.no_autoflush:
+            await sandbox_store.upsert_binding(
+                s, setup.session_id, setup.user_id, setup.agent_id, handle.provider_sandbox_id,
+                handle.host_path, self.workspace.root, commit=False, new_session=new,
+            )
+            if self.manifest is not None:
+                await sandbox_store.upsert_skill_state(
+                    s, setup.session_id, self.manifest, manifest_hash(self.manifest),
+                    commit=False, new_session=new,
+                )
 
     def system_prefix(self) -> list:
         sections = [
@@ -213,6 +222,10 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
 
     sid, user_id, agent_id = setup.session_id, setup.user_id, setup.agent_id
     try:
+        if setup.binding_pairs and storage is None:
+            raise RunSetupFailed("object storage is not configured for skill sync")
+        if setup.agents_md_hash and storage is None:
+            raise RunSetupFailed("object storage is not configured for AGENTS.md")
         binding = setup.binding
         if binding and isinstance(sandbox_manager, SandboxManager) and not sandbox_manager.matches_mount(binding):
             # connect 无法改变旧实例的挂载;缓存和 DB 的旧 id 都不能再复用。
@@ -222,24 +235,13 @@ async def prepare_workspace(setup: RunSetup, *, session_factory, sandbox_manager
         handle = await sandbox_manager.ensure(sid, user_id, agent_id, binding.provider_sandbox_id if binding else None)
         await setup.workspace_lease.enter_async_context(handle.lease())
         workspace = handle.workspace
-        async with session_factory() as s:
-            await sandbox_store.upsert_binding(
-                s, sid, user_id, agent_id, handle.provider_sandbox_id, handle.host_path, workspace.root,
-            )
-        if setup.binding_pairs and storage is None:
-            raise RunSetupFailed("object storage is not configured for skill sync")
-        if storage is not None:
-            manifest = await sync_skills(workspace, storage, setup.binding_pairs)
-            async with session_factory() as s:
-                await sandbox_store.upsert_skill_state(s, sid, manifest, manifest_hash(manifest))
-        catalog = await scan_workspace_catalog(workspace)
-        if setup.agents_md_hash and storage is None:
-            raise RunSetupFailed("object storage is not configured for AGENTS.md")
-        text, base = await sync_agents_md_down(workspace, storage, session_factory, agent_id)
-        async with session_factory() as s:
-            refreshed = await agent_store.get_agent(s, agent_id)
-        remote = refreshed.agents_md_hash if refreshed else setup.agents_md_hash
-        return PreparedWorkspace(workspace, catalog, text, handle, base, remote, setup.orchestration_targets)
+        # 两棵独立文件树;必须等本轮同步完成再扫 catalog,任一失败都在归还租期前收完另一支。
+        async with asyncio.TaskGroup() as tg:
+            agents = tg.create_task(sync_agents_md_down(workspace, storage, session_factory, agent_id))
+            manifest = await sync_skills(workspace, storage, setup.binding_pairs) if storage is not None else None
+            catalog = await scan_workspace_catalog(workspace)
+        text, base, remote = agents.result()
+        return PreparedWorkspace(workspace, catalog, text, handle, base, remote, setup.orchestration_targets, manifest)
     except RunSetupFailed:
         raise
     except SandboxUnavailable as e:

@@ -200,6 +200,9 @@ export function groupConversations(
 /** 发送前置校验:Local 模式未选目录时禁用发送并给用户明确提示。 */
 export function canSendInConversation(conv: Conversation | null): { ok: boolean; reason?: string } {
   if (!conv) return { ok: false, reason: '请先新建或选择一个对话' }
+  if (conv.phase === 'interrupted' && conv.activeRunId) {
+    return { ok: false, reason: '尚未确认生成已结束，请重新打开会话恢复进度' }
+  }
   if (conv.mode === 'local' && !conv.workspaceDir) {
     return { ok: false, reason: '请先在下方选择本地项目目录后再发送' }
   }
@@ -412,7 +415,7 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
 
   switch (event.type) {
     case 'text_delta': {
-      if (last?.kind === 'assistant') {
+      if (last?.kind === 'assistant' && entries.length !== conv.wakeupEntryStart) {
         entries[entries.length - 1] = { ...last, content: last.content + event.content }
       } else if (event.content.trim()) {
         entries.push({
@@ -536,18 +539,22 @@ export function applyEvent(conv: Conversation, event: SseEvent): Conversation {
       break
     }
   }
+  if (!next.streamingWakeup) next.wakeupEntryStart = undefined
   return next
 }
 
 /** 会话级 SSE 事件 → 更新 backgroundTasks / runningTaskCount / 对应 ToolCallCard 原地状态与唤醒流式态。 */
 export function applySessionEvent(conv: Conversation, event: SessionSseEvent): Conversation {
   if (event.type === 'wakeup_run_started') {
+    if (conv.streamingWakeup && conv.activeRunId === event.run_id) return conv
     return {
       ...conv,
       activeRunId: event.run_id,
       phase: 'streaming',
       runStatus: 'running',
       streamingWakeup: true,
+      wakeupEntryStart: conv.entries.length,
+      compacting: false,
       lastSeq: 0,
     }
   }
@@ -583,6 +590,18 @@ export function applySessionEvent(conv: Conversation, event: SessionSseEvent): C
     runningTaskCount: nextRunningCount,
     entries: nextEntries,
   }
+}
+
+/** 唤醒的详情与订阅并行:用 DB 补回历史和开头的回执,保留已到达的本轮流,按任务 ID 去重。 */
+export function entriesForDetail(runs: RunRecord[], tasks: BackgroundTask[], live?: Conversation): Entry[] {
+  if (!live) return entriesFromRuns(runs, tasks)
+  if (live.wakeupEntryStart === undefined) return live.entries
+  const tail = live.entries.slice(live.wakeupEntryStart)
+  const seen = new Set(tail.flatMap((e) => e.kind === 'task_result' ? e.tasks.map((t) => t.task_id) : []))
+  const history = entriesFromRuns(runs, tasks).filter(
+    (e) => e.kind !== 'task_result' || !e.tasks.every((t) => seen.has(t.task_id)),
+  )
+  return [...history, ...tail]
 }
 
 const RUN_NOTICE: Record<Exclude<RunStatus, 'completed' | 'running'>, { tone: 'error' | 'stopped'; fallback: string }> = {
