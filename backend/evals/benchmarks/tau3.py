@@ -75,7 +75,7 @@ def history(ready):
         yield item
 
 
-async def simulate(case, directory, settings, count, user_model):
+async def simulate(case, directory, settings, count, user_model, captured=None):
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "UV_CACHE_DIR") if k in os.environ}
     env.update(TAU2_DATA_DIR=str(Path(os.environ["TAU2_DATA_DIR"]).resolve()),
                OPENAI_API_KEY=os.environ["TAU3_API_KEY"], LITELLM_LOCAL_MODEL_COST_MAP="True",
@@ -122,6 +122,8 @@ async def simulate(case, directory, settings, count, user_model):
             proxy = ProxyTools(msg["tools"], exchange, list(history(msg)))
             start = monotonic()
             async with open_agent(path, settings, registry=proxy) as agent:
+                if captured is not None:
+                    captured.append((agent, start))
                 msg = await receive()
                 while msg["type"] == "user" and msg["trial"] == trial:
                     turn = await agent.run(msg["content"])

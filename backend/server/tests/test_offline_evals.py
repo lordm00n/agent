@@ -442,3 +442,172 @@ def test_eval_settings_blocks_benchmark_mirrors_and_allows_extra(monkeypatch):
     monkeypatch.setenv("EVAL_WEB_BLOCKED_URLS", " mirror.example.com/gaia , huggingface.co/datasets , ")
     custom = eval_settings()
     assert custom.web_blocked_urls == (*DEFAULT_WEB_BLOCKED_URLS, "mirror.example.com/gaia")
+
+
+# 导入后端应用与 A2A 客户端时，默认禁用 a2a-sdk 旧版埋点，不产生 DeprecationWarning。
+def test_a2a_import_no_legacy_tracing_warning():
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k != "OTEL_INSTRUMENTATION_A2A_SDK_ENABLED"}
+    res = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", "import server.api.app"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+# Run 失败（如撞穿 max_turns）仍保留内存真实 Trace、导出到 Opik 并附带 error_info 与失败原因；脱敏模式不泄正文。
+async def test_failed_run_reports_real_trace_and_reason(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace.export import SpanExportResult
+    from evals import opik_reporter, test_evals
+    from evals.agent import open_agent
+    from server.agent import loop as agent_loop_mod
+    from server.agent import runner as runner_mod
+    from server.settings import load_settings
+
+    # 压小主循环上限为 1 轮，持续请求工具以稳定触发 max_turns 熔断。
+    orig_loop = agent_loop_mod.agent_loop
+    monkeypatch.setattr(runner_mod, "agent_loop", lambda *a, **kw: orig_loop(*a, max_turns=1, **kw))
+
+    class LoopModel:
+        async def stream(self, messages, tools):
+            yield ToolCallDelta(0, "c1", "read", '{"path":"README.md"}')
+            yield Finish("tool_calls", 10)
+
+    case = next(c for c in business_cases() if c.id == "workspace.read-only")
+    orig_open = test_evals.open_agent
+    monkeypatch.setattr(test_evals, "open_agent", lambda p, s, **kw: orig_open(p, s, llm=LoopModel(), **kw))
+
+    reporter = object.__new__(opik_reporter.Reporter)
+    reporter.project = "eval-proj"
+    reporter.capture_content = False
+    reporter.client = Mock()
+    reporter.client.search_traces.return_value = []
+    reporter.exporter = Mock()
+    reporter.exporter.export.return_value = SpanExportResult.SUCCESS
+    exp = Mock(id="exp-1")
+    reporter.experiments = {"regression": (exp, {case.id: "item-1"})}
+    reporter.expected = {"regression": {}}
+
+    def fake_search(**kw):
+        rid = kw["filter_string"].split('"')[3]
+        return [SimpleNamespace(id="trace-1", thread_id=captured_sid[0])]
+
+    captured_sid = []
+    orig_export = reporter._export_agent_trace
+
+    def spy_export(agent):
+        captured_sid.append(agent.session_id)
+        return orig_export(agent)
+
+    reporter._export_agent_trace = spy_export
+    reporter.client.search_traces.side_effect = fake_search
+
+    config = SimpleNamespace(option=SimpleNamespace(profile="smoke"), eval_directory=tmp_path, eval_records=[])
+    with pytest.raises(pytest.fail.Exception) as exc:
+        await test_evals.test_case(case, tmp_path, (load_settings(), "m", reporter), config)
+    assert exc.value.__context__ is None
+    assert "run_failed:max_turns_exceeded" in str(exc.value)
+    assert config.eval_records[0]["outcome"] == "error"
+    assert config.eval_records[0]["error"] == "run_failed:max_turns_exceeded"
+    assert config.eval_records[0]["session_id"] == captured_sid[0]
+
+    # OTLP 导出的 root span 保留 error.type，且通过 REST update_trace 与 eval.error 上报原因并关联实验项。
+    exported_spans = reporter.exporter.export.call_args.args[0]
+    root = next(s for s in exported_spans if s.name == "invoke_agent")
+    assert root.attributes["error.type"] == "max_turns_exceeded"
+    update_kw = reporter.client.rest_client.traces.update_trace.call_args.kwargs
+    assert update_kw["error_info"].exception_type == "run_failed:max_turns_exceeded"
+    scores_arg = reporter.client.log_traces_feedback_scores.call_args.args[0]
+    err_score = next(s for s in scores_arg if s["name"] == "eval.error")
+    assert err_score["value"] == 1.0 and err_score["reason"] == "run_failed:max_turns_exceeded"
+    exp.insert.assert_called_once()
+
+
+# Run 启动前即异常时，仍创建兜底 eval.error Trace 关联实验项；脱敏模式不泄异常正文，开启 capture_content 才带详情。
+async def test_pre_run_error_reports_fallback_trace_and_reason(tmp_path, monkeypatch):
+    from evals import opik_reporter, test_evals
+
+    async def broken(*args):
+        raise RuntimeError("secret-boom")
+
+    monkeypatch.setattr(test_evals, "execute", broken)
+    case = business_cases()[0]
+
+    for capture, expect_secret in ((False, False), (True, True)):
+        reporter = object.__new__(opik_reporter.Reporter)
+        reporter.project = "eval-proj"
+        reporter.capture_content = capture
+        reporter.client = Mock()
+        reporter.client.trace.return_value = SimpleNamespace(id=f"fallback-{capture}")
+        exp = Mock(id="exp-1")
+        reporter.experiments = {"regression": (exp, {case.id: "item-1"})}
+        reporter.expected = {"regression": {}}
+
+        out_dir = tmp_path / f"cap_{capture}"
+        out_dir.mkdir()
+        config = SimpleNamespace(option=SimpleNamespace(profile="smoke"), eval_directory=out_dir, eval_records=[])
+        with pytest.raises(pytest.fail.Exception) as exc:
+            await test_evals.test_case(case, out_dir, (None, None, reporter), config)
+        assert exc.value.__context__ is None
+        assert "secret-boom" not in (out_dir / "results.jsonl").read_text()
+
+        trace_kw = reporter.client.trace.call_args.kwargs
+        assert trace_kw["name"] == "eval.error"
+        assert trace_kw["error_info"]["exception_type"] == "execute:RuntimeError"
+        assert ("secret-boom" in trace_kw["error_info"]["message"]) is expect_secret
+        scores_arg = reporter.client.log_traces_feedback_scores.call_args.args[0]
+        err_score = next(s for s in scores_arg if s["name"] == "eval.error")
+        assert err_score["value"] == 1.0
+        assert ("secret-boom" in err_score["reason"]) is expect_secret
+        exp.insert.assert_called_once()
+
+
+# 计划运行 6 条但实际只上报 3 条时，verify 必须拒绝并将实验标为 failed 而非 completed。
+def test_verify_experiment_rejects_missing_planned_trials():
+    from evals import opik_reporter
+
+    reporter = object.__new__(opik_reporter.Reporter)
+    reporter.client = Mock()
+    reporter.exporter = Mock()
+    exp = Mock(id="exp-1")
+    reporter.experiments = {"gaia": (exp, {})}
+    reporter.planned = {"gaia": 6}
+    reporter.expected = {"gaia": {"t1": ("i1", {"eval.accuracy": 1.0})}}
+
+    with pytest.raises(RuntimeError, match="expected 6 trials, recorded 1"):
+        reporter.verify()
+    exp.experiments_rest_client.update_experiment.assert_called_once_with("exp-1", status="failed")
+
+
+# 终端汇总输出独立标题、pytest 与评测结果的区分说明、pass/fail/error 与 scored 计数及失败明细。
+def test_terminal_summary_distinguishes_pytest_and_eval_outcomes(tmp_path):
+    from evals import conftest
+
+    lines = []
+    sections = []
+    terminal = SimpleNamespace(
+        section=lambda title, **kw: sections.append(title),
+        write_line=lines.append,
+    )
+    config = SimpleNamespace(
+        eval_directory=tmp_path,
+        eval_links=["http://localhost:5293/exp"],
+        eval_records=[
+            {"dataset": "gaia-2023-validation", "group": "1", "case_id": "c1", "trial": 1,
+             "outcome": "pass", "scores": {"accuracy": 1.0}},
+            {"dataset": "gaia-2023-validation", "group": "2", "case_id": "c2", "trial": 1,
+             "outcome": "fail", "scores": {"accuracy": 0.0}, "reason": "answer_mismatch"},
+            {"dataset": "gaia-2023-validation", "group": "2", "case_id": "c3", "trial": 1,
+             "outcome": "error", "scores": {}, "error": "run_failed:max_turns_exceeded"},
+        ],
+    )
+    conftest.pytest_terminal_summary(terminal, config)
+    output = "\n".join(lines)
+    assert sections == ["Evaluation Summary (评测实际结果)"]
+    assert "pytest PASSED/FAILED" in output
+    assert "gaia-2023-validation: 1/3 pass, 1 fail, 1 error  scored=2/3  accuracy=0.500" in output
+    assert "[fail] c2 trial=1 answer_mismatch" in output
+    assert "[error] c3 trial=1 run_failed:max_turns_exceeded" in output
+

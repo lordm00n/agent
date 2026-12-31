@@ -58,7 +58,10 @@ def pytest_collection_modifyitems(config, items):
     count = sum(len(rows) * trials(source, profile) for source, rows in selected.items())
     terminal = config.pluginmanager.get_plugin("terminalreporter")
     if terminal:
-        terminal.write_line(f"eval: {profile}, {sum(map(len, selected.values()))} cases, {count} trials")
+        terminal.write_line(
+            f"eval: {profile}, {sum(map(len, selected.values()))} cases, {count} trials "
+            "(pytest PASSED/FAILED 仅反映评测流程是否无异常; 题目实际成绩见末尾 Evaluation Summary)"
+        )
     if "gaia" in selected:
         try:
             gaia.scorer()
@@ -125,23 +128,37 @@ def evaluation(request):
 def pytest_terminal_summary(terminalreporter, config):
     if not hasattr(config, "eval_directory"):
         return
+    terminalreporter.section("Evaluation Summary (评测实际结果)")
     write = terminalreporter.write_line
+    write("Note: pytest PASSED/FAILED = 评测流程是否无异常（Benchmark 答错不标红 pytest）；以下为各题实际评测结果。")
     write(f"Local: {config.eval_directory}")
     for url in config.eval_links:
         write(f"Opik: {url}")
     groups = defaultdict(list)
+    non_pass = []
     for row in config.eval_records:
         groups[row["dataset"]].append(row)
         if row["group"]:
             groups[row["dataset"] + "/" + row["group"]].append(row)
         if row["outcome"] != "pass":
-            write(f"{row['outcome']}: {row['case_id']} trial={row['trial']} {row.get('error', '')}")
+            non_pass.append(row)
     for name, rows in groups.items():
         values = defaultdict(list)
         for row in rows:
             for key, value in row["scores"].items():
                 values[key].append(value)
         passed = sum(r["outcome"] == "pass" for r in rows)
+        failed = sum(r["outcome"] == "fail" for r in rows)
         errors = sum(r["outcome"] == "error" for r in rows)
-        write(f"{name}: {passed}/{len(rows)} passed, {errors} errors  "
-              + " ".join(f"{k}={mean(v):.3f}" for k, v in values.items()))
+        scored = passed + failed
+        parts = [f"{name}: {passed}/{len(rows)} pass, {failed} fail, {errors} error"]
+        if errors:
+            parts.append(f"scored={scored}/{len(rows)}")
+        if values:
+            parts.append(" ".join(f"{k}={mean(v):.3f}" for k, v in values.items()))
+        write("  ".join(parts))
+    if non_pass:
+        write("Non-pass cases:")
+        for row in non_pass:
+            detail = row.get("error") or row.get("reason") or ""
+            write(f"  [{row['outcome']}] {row['case_id']} trial={row['trial']} {detail}".rstrip())

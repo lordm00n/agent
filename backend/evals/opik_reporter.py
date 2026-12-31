@@ -4,6 +4,7 @@ import math
 import os
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
@@ -24,6 +25,7 @@ ATTRS = {
     "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.total_tokens",
     "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.reasoning.output_tokens",
     "gen_ai.response.time_to_first_chunk", "opik.metadata.app.tool.backgrounded",
+    "error.type",
 }
 CONTENT_ATTRS = {"input", "output", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"}
 
@@ -99,6 +101,15 @@ def find_trace(client, session_id, run_id, project=PROJECT):
     return hits[0].id
 
 
+def _has_run_trace(agent):
+    return bool(
+        agent is not None
+        and agent.session_id
+        and agent.turns
+        and any(s.name == "invoke_agent" for s in agent.memory.get_finished_spans())
+    )
+
+
 class Reporter:
     def __init__(self, project=None, *, capture_content=None):
         os.environ["OPIK_USAGE_REPORT_ENABLED"] = "false"
@@ -114,6 +125,7 @@ class Reporter:
                                          headers=build_otlp_headers(cfg), timeout=10)
         self.experiments = {}
         self.expected = defaultdict(dict)
+        self.planned = {}
 
     def start(self, source, cases, plan, run):
         from opik.url_helpers import get_experiment_url_by_id
@@ -128,32 +140,77 @@ class Reporter:
         # SDK 2.5.7 的 create_experiment 未暴露 status，服务端默认标为 completed，会导致长评测中途提前触发聚合表。
         experiment.experiments_rest_client.update_experiment(experiment.id, status="running")
         self.experiments[source] = experiment, ids
+        planned = getattr(self, "planned", None)
+        if planned is None:
+            planned = self.planned = {}
+        if "count" in plan and "trials" in plan:
+            planned[source] = plan["count"] * plan["trials"]
         url = get_experiment_url_by_id(dataset.id, experiment.id, self.host, self.workspace)
         # SDK 2.5.7 仍生成旧的 workspace 路径；2.x 对比页在项目下。
         project = experiment.get_experiment_data().project_id
         return url.replace("/experiments/", f"/projects/{project}/experiments/", 1)
 
-    def record(self, case, agent, scores, duration, total):
-        from opik.api_objects.experiment.experiment_item import ExperimentItemReferences
+    def _error_info(self, code, detail):
+        text = (detail or code)[:1000] if self.capture_content else code
+        return {"exception_type": code, "message": text, "traceback": text}
 
-        experiment, ids = self.experiments[case.source]
+    def _export_agent_trace(self, agent):
         spans = sorted(agent.memory.get_finished_spans(), key=lambda s: s.start_time)
         for i in range(0, len(spans), 128):
             batch = [sanitize(s, self.project, capture_content=self.capture_content) for s in spans[i:i+128]]
             if self.exporter.export(batch) != SpanExportResult.SUCCESS:
                 raise RuntimeError("OTLP export failed")
-        tid = find_trace(self.client, agent.session_id, agent.turns[-1].run_id, self.project)
+        return find_trace(self.client, agent.session_id, agent.turns[-1].run_id, self.project)
+
+    def _log_item(self, case, tid, metrics, *, reasons=None):
+        from opik.api_objects.experiment.experiment_item import ExperimentItemReferences
+
+        experiment, ids = self.experiments[case.source]
         expected = self.expected[case.source]
         if tid in expected:
             raise ValueError("duplicate trace")
-        metrics = {**scores, "duration_ms": duration}
+        scores = {f"eval.{k}": float(v) for k, v in metrics.items()}
+        expected[tid] = ids[case.id], scores
+        reasons = reasons or {}
+        payload = [
+            {"id": tid, "name": k, "value": v, **({"reason": reasons[k]} if k in reasons else {})}
+            for k, v in scores.items()
+        ]
+        self.client.log_traces_feedback_scores(payload, project_name=self.project)
+        experiment.insert([ExperimentItemReferences(dataset_item_id=ids[case.id], trace_id=tid, project_name=self.project)])
+
+    def record(self, case, agent, scores, duration, total, *, reason=None):
+        tid = self._export_agent_trace(agent)
+        metrics = {**scores, "error": 0.0, "duration_ms": duration}
         if total is not None:
             metrics["tokens"] = total
-        metrics = {f"eval.{k}": float(v) for k, v in metrics.items()}
-        expected[tid] = ids[case.id], metrics
-        self.client.log_traces_feedback_scores(
-            [{"id": tid, "name": k, "value": v} for k, v in metrics.items()], project_name=self.project)
-        experiment.insert([ExperimentItemReferences(dataset_item_id=ids[case.id], trace_id=tid, project_name=self.project)])
+        reasons = {f"eval.{k}": reason for k, v in scores.items() if not v} if reason else None
+        self._log_item(case, tid, metrics, reasons=reasons)
+
+    def record_error(self, case, error_code, error_detail, duration, *, agent=None, total=None):
+        from opik.rest_api.types.error_info import ErrorInfo
+
+        info = self._error_info(error_code, error_detail)
+        if _has_run_trace(agent):
+            tid = self._export_agent_trace(agent)
+            self.client.rest_client.traces.update_trace(
+                tid, project_name=self.project, error_info=ErrorInfo(**info),
+            )
+        else:
+            now = datetime.now(timezone.utc)
+            trace = self.client.trace(
+                name="eval.error",
+                project_name=self.project,
+                start_time=now - timedelta(milliseconds=max(duration, 0)),
+                end_time=now,
+                metadata={"eval.case_id": case.id, "eval.error_code": error_code},
+                error_info=info,
+            )
+            tid = trace.id
+        metrics = {"error": 1.0, "duration_ms": duration}
+        if total is not None:
+            metrics["tokens"] = total
+        self._log_item(case, tid, metrics, reasons={"eval.error": info["message"]})
 
     def verify(self):
         completed = set()
@@ -163,6 +220,9 @@ class Reporter:
                 raise RuntimeError("Opik flush failed")
             for source, (experiment, _) in self.experiments.items():
                 expected = self.expected[source]
+                planned = getattr(self, "planned", {}).get(source)
+                if planned is not None and len(expected) != planned:
+                    raise RuntimeError(f"Opik {source}: expected {planned} trials, recorded {len(expected)}")
                 deadline = time.monotonic() + 20
                 while True:
                     items = experiment.get_items()

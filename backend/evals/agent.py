@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from server.agent.events import ToolStartEvent
+from server.agent.loop import is_max_turns_error
 from server.api.app import create_app
 from server.db import agents, messages, sessions, tasks, users
 from server.llm.openai_client import OpenAIClient
@@ -117,6 +118,21 @@ class Turn:
     tool_calls: list[str]
     total_tokens: int | None
     duration_ms: int
+    error: str | None = None
+
+
+class RunFailedError(RuntimeError):
+    """单次 Agent Run 未正常 completed（如超 max_turns、模型异常或取消）。"""
+
+    def __init__(self, turn: Turn):
+        self.turn = turn
+        self.code = (
+            "run_failed:max_turns_exceeded"
+            if turn.status == "failed" and is_max_turns_error(turn.error)
+            else f"run_{turn.status}"
+        )
+        self.detail = turn.error or f"Run {turn.run_id}: {turn.status}"
+        super().__init__(self.detail)
 
 
 class EvalAgent:
@@ -153,10 +169,10 @@ class EvalAgent:
                             if m.run_id == rid and m.role == "assistant"]
                 usage = sum(m.usage_tokens for m in rows) if rows and all(m.usage_tokens for m in rows) else None
                 turn = Turn(self.session_id, rid, run.status, (rows[-1].content or "") if rows else "",
-                            calls, usage, int((monotonic() - started) * 1000))
+                            calls, usage, int((monotonic() - started) * 1000), error=run.error)
                 self.turns.append(turn)
                 if turn.status != "completed":
-                    raise RuntimeError(f"Run {rid}: {turn.status}")
+                    raise RunFailedError(turn)
                 started = monotonic()
                 # 后台工具可能在父 Run 结束后才投递结果或启动唤醒 Run。
                 while True:
@@ -173,6 +189,16 @@ class EvalAgent:
                     await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             await asyncio.wait_for(manager.cancel(self.user_id, rid), 10)
+            status, error = "cancelled", None
+            try:
+                async with self.state.session_factory() as db:
+                    run = await sessions.get_run(db, rid)
+                if run is not None:
+                    status, error = run.status, run.error
+            except Exception:
+                pass
+            self.turns.append(Turn(self.session_id, rid, status, "", calls, None,
+                                   int((monotonic() - started) * 1000), error=error))
             raise
 
     async def check(self, expect):
