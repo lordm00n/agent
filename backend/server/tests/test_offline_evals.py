@@ -379,21 +379,50 @@ async def test_result_failure(tmp_path, monkeypatch):
     assert "secret" not in (tmp_path / "results.jsonl").read_text()
 
 
-# 即使 SDK flush 成功，回读缺分、重复 Trace 或 Item 关联错误都不能静默通过。
+# start 必须在首次读取实验前把状态置为 running，避免 Opik 默认 completed 在长评测中途提前触发聚合表。
+def test_start_marks_experiment_running_before_read(monkeypatch):
+    from evals import opik_reporter
+
+    calls = []
+    exp = Mock(id="exp-1")
+    exp.experiments_rest_client.update_experiment.side_effect = lambda eid, **kw: calls.append(("update", eid, kw))
+    exp.get_experiment_data.side_effect = lambda: (calls.append(("get_data",)), SimpleNamespace(project_id="proj-1"))[1]
+
+    reporter = object.__new__(opik_reporter.Reporter)
+    reporter.client = Mock()
+    reporter.client.create_experiment.return_value = exp
+    reporter.host = "http://localhost:5293/api"
+    reporter.workspace = "default"
+    reporter.project = "lordmoon-agent-eval"
+    reporter.experiments = {}
+
+    monkeypatch.setattr(opik_reporter, "get_or_create_project_dataset", Mock(return_value=SimpleNamespace(id="ds-1")))
+    monkeypatch.setattr(opik_reporter, "sync_index", Mock(return_value=("ver-1", {"c1": "item-1"})))
+
+    url = reporter.start("gaia", [], {"profile": "smoke"}, "run-1")
+    assert "/projects/proj-1/experiments/" in url
+    assert calls == [("update", "exp-1", {"status": "running"}), ("get_data",)]
+
+
+# 即使 SDK flush 成功，回读缺分、重复 Trace 或 Item 关联错误都不能静默通过；校验通过标 completed，失败标 failed。
 def test_verify_experiment(monkeypatch):
     from evals import opik_reporter
 
     reporter = object.__new__(opik_reporter.Reporter)
     reporter.client = Mock()
     reporter.exporter = Mock()
-    exp = Mock()
+    exp = Mock(id="exp-1")
     reporter.experiments = {"gaia": (exp, {})}
     reporter.expected = {"gaia": {"t": ("i", {"eval.accuracy": 1})}}
     item = SimpleNamespace(trace_id="t", dataset_item_id="i", feedback_scores=[{"name": "eval.accuracy", "value": 1}])
     exp.get_items.return_value = [item]
     reporter.verify()
+    exp.experiments_rest_client.update_experiment.assert_called_once_with("exp-1", status="completed")
+
     monkeypatch.setattr(opik_reporter, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 21, 0, 21])))
     for bad in ([item, item], [SimpleNamespace(trace_id="t", dataset_item_id="i", feedback_scores=[])]):
+        exp.experiments_rest_client.update_experiment.reset_mock()
         exp.get_items.return_value = bad
         with pytest.raises(RuntimeError, match="readback"):
             reporter.verify()
+        exp.experiments_rest_client.update_experiment.assert_called_once_with("exp-1", status="failed")

@@ -125,6 +125,8 @@ class Reporter:
             dataset_name=name, dataset_version_id=version, project_name=self.project,
             name=f"{source}-{plan['profile']}-{run}", experiment_config=plan,
         )
+        # SDK 2.5.7 的 create_experiment 未暴露 status，服务端默认标为 completed，会导致长评测中途提前触发聚合表。
+        experiment.experiments_rest_client.update_experiment(experiment.id, status="running")
         self.experiments[source] = experiment, ids
         url = get_experiment_url_by_id(dataset.id, experiment.id, self.host, self.workspace)
         # SDK 2.5.7 仍生成旧的 workspace 路径；2.x 对比页在项目下。
@@ -154,24 +156,35 @@ class Reporter:
         experiment.insert([ExperimentItemReferences(dataset_item_id=ids[case.id], trace_id=tid, project_name=self.project)])
 
     def verify(self):
-        self.exporter.shutdown()
-        if not self.client.flush(timeout=30):
-            raise RuntimeError("Opik flush failed")
-        for source, (experiment, _) in self.experiments.items():
-            expected = self.expected[source]
-            deadline = time.monotonic() + 20
-            while True:
-                items = experiment.get_items()
-                actual = {item.trace_id: item for item in items}
-                if len(items) == len(expected) and actual.keys() == expected.keys():
-                    for tid, (case_id, scores) in expected.items():
-                        values = {s["name"]: s["value"] for s in actual[tid].feedback_scores}
-                        if actual[tid].dataset_item_id != case_id or not all(
-                            math.isclose(values.get(k, math.nan), v, rel_tol=1e-5) for k, v in scores.items()
-                        ):
+        completed = set()
+        try:
+            self.exporter.shutdown()
+            if not self.client.flush(timeout=30):
+                raise RuntimeError("Opik flush failed")
+            for source, (experiment, _) in self.experiments.items():
+                expected = self.expected[source]
+                deadline = time.monotonic() + 20
+                while True:
+                    items = experiment.get_items()
+                    actual = {item.trace_id: item for item in items}
+                    if len(items) == len(expected) and actual.keys() == expected.keys():
+                        for tid, (case_id, scores) in expected.items():
+                            values = {s["name"]: s["value"] for s in actual[tid].feedback_scores}
+                            if actual[tid].dataset_item_id != case_id or not all(
+                                math.isclose(values.get(k, math.nan), v, rel_tol=1e-5) for k, v in scores.items()
+                            ):
+                                break
+                        else:
                             break
-                    else:
-                        break
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Opik {source}: item/trace/score readback mismatch")
-                time.sleep(1)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"Opik {source}: item/trace/score readback mismatch")
+                    time.sleep(1)
+                experiment.experiments_rest_client.update_experiment(experiment.id, status="completed")
+                completed.add(source)
+        finally:
+            for source, (experiment, _) in self.experiments.items():
+                if source not in completed:
+                    try:
+                        experiment.experiments_rest_client.update_experiment(experiment.id, status="failed")
+                    except Exception:
+                        pass
