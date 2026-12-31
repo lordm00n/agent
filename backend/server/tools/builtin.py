@@ -20,6 +20,7 @@ from .write import make_write_tool
 from ..a2a.tool import make_a2a_call_agent_tool
 from ..skills.tool import make_skill_tool
 from .sub_agent import make_sub_agent_tool
+from .web_extract import make_web_extract_tool
 from .web_fetch import make_web_fetch_tool
 from .web_search import make_web_search_tool
 
@@ -39,7 +40,8 @@ def available_subagent_tool_names(settings=None) -> tuple[str, ...]:
     """返回当前环境允许 SubAgent 使用的内置工具名集合(单一事实源,不含 sub_agent / a2a_call_agent)。"""
     names = list(_SUBAGENT_BASE_TOOLS)
     if settings is not None and getattr(settings, "tavily_api_key", ""):
-        names.insert(names.index("codemode"), "web_search")
+        idx = names.index("codemode")
+        names[idx:idx] = ["web_search", "web_extract"]
     return tuple(names)
 
 
@@ -70,12 +72,15 @@ def build_registry(
         reg.register(make_write_tool(workspace, file_guard=file_guard))
     if allowed is None or "skill" in allowed:
         reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
-    if allowed is None or "web_fetch" in allowed:
-        reg.register(make_web_fetch_tool())
-    # 仅配置了 TAVILY_API_KEY 时注入 web_search(Key 仅留后端,沙箱不可见)
+    # 仅配置了 TAVILY_API_KEY 时注入 web_search 与 web_extract(Key 仅留后端,沙箱不可见)
     tavily_key = getattr(ctx.settings, "tavily_api_key", "") if ctx.settings is not None else ""
+    has_web_extract = bool(tavily_key) and (allowed is None or "web_extract" in allowed)
+    if allowed is None or "web_fetch" in allowed:
+        reg.register(make_web_fetch_tool(suggest_web_extract=has_web_extract))
     if tavily_key and (allowed is None or "web_search" in allowed):
         reg.register(make_web_search_tool(tavily_key))
+    if has_web_extract:
+        reg.register(make_web_extract_tool(tavily_key))
     # 仅 Sandbox 模式且非子实例且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
     if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets and (allowed is None or "a2a_call_agent" in allowed):
         reg.register(make_a2a_call_agent_tool(ctx))

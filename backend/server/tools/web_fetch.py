@@ -1,4 +1,4 @@
-"""web_fetch tool:宿主侧抓取公开网页正文并提取可读文本,带基础 SSRF 防护与大小上限。"""
+"""web_fetch tool:宿主侧抓取公开网页并将 HTML 转为 Markdown,带基础 SSRF 防护与大小上限。"""
 
 import asyncio
 import ipaddress
@@ -6,6 +6,7 @@ import re
 import socket
 from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -17,14 +18,23 @@ MIN_MAX_CHARS = 500
 MAX_CHARS_LIMIT = 100_000
 MAX_RAW_BYTES = 1 * 1024 * 1024  # 1MB:防止大文件/流媒体撑爆后端内存
 MAX_REDIRECTS = 5
-_USER_AGENT = "agent-web-fetch/1.0"
+_MAX_TAG_DEPTH = 256
+_RETRY_WITH_EXTRACT_STATUSES = frozenset({403, 429, 503})
+_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0)
-_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
-_BLOCK_TAGS = frozenset({
-    "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-    "section", "article", "header", "footer", "main", "nav", "aside",
-    "pre", "blockquote", "dt", "dd", "hr",
+_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "iframe", "object", "embed"})
+_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
 })
+_BLOCK_TAGS = frozenset({
+    "p", "div", "section", "article", "header", "footer", "main", "nav", "aside", "dt", "dd",
+})
+_HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_INLINE_MARKERS = {"strong": "**", "b": "**", "em": "*", "i": "*", "del": "~~", "s": "~~"}
 _TEXT_MEDIA_TYPES = frozenset({
     "", "application/json", "application/xml", "application/xhtml+xml", "application/javascript",
 })
@@ -32,53 +42,251 @@ _TEXT_MEDIA_TYPES = frozenset({
 HostResolver = Callable[[str, int], Awaitable[list[str]]]
 
 
-class _HTMLTextExtractor(HTMLParser):
-    def __init__(self):
+def _is_hidden(tag: str, attrs: dict[str, str | None]) -> bool:
+    if "hidden" in attrs or (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    if tag == "input" and (attrs.get("type") or "").strip().lower() == "hidden":
+        return True
+    for decl in (attrs.get("style") or "").split(";"):
+        if ":" not in decl:
+            continue
+        prop, val = decl.split(":", 1)
+        prop = prop.strip().lower()
+        val = re.sub(r"\s*!important\s*$", "", val.strip().lower())
+        if (prop == "display" and val == "none") or (prop == "visibility" and val in ("hidden", "collapse")):
+            return True
+    return False
+
+
+class _HTMLToMarkdown(HTMLParser):
+    """将常见 HTML 结构转为干净 Markdown,剔除脚本与隐藏元素。"""
+
+    def __init__(self, base_url: str = ""):
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        self._base_url = base_url
+        self._skip_stack: list[str] = []
         self._in_title = False
         self._title_parts: list[str] = []
-        self._parts: list[str] = []
+        self._root: list[str] = []
+        # 嵌套标签缓冲栈:每项为 (tag, parts, meta)
+        self._frames: list[tuple[str, list[str], Any]] = []
+        self._list_stack: list[list[Any]] = []
+        self._table_stack: list[list[list[str]]] = []
+        self._in_pre = 0
 
-    def handle_starttag(self, tag: str, attrs) -> None:
+    def _emit(self, text: str) -> None:
+        if not text:
+            return
+        if self._frames:
+            self._frames[-1][1].append(text)
+        else:
+            self._root.append(text)
+
+    def _push_frame(self, tag: str, meta: Any = None) -> None:
+        if len(self._frames) < _MAX_TAG_DEPTH:
+            self._frames.append((tag, [], meta))
+
+    def _pop_frame(self, tag: str) -> tuple[str, Any] | None:
+        for idx in range(len(self._frames) - 1, -1, -1):
+            if self._frames[idx][0] == tag:
+                # 畸形未闭合内层标签的内容并回当前帧,不静默丢失文本
+                text = ""
+                meta = None
+                while len(self._frames) - 1 >= idx:
+                    _, parts, m = self._frames.pop()
+                    text = "".join(parts) + text
+                    meta = m
+                return text, meta
+        return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS:
-            self._skip_depth += 1
-        elif t == "title":
+        attr_map = {k.lower(): v for k, v in attrs}
+        if self._skip_stack:
+            if t not in _VOID_TAGS:
+                self._skip_stack.append(t)
+            return
+        if t in _SKIP_TAGS or _is_hidden(t, attr_map):
+            if t not in _VOID_TAGS:
+                self._skip_stack.append(t)
+            return
+        if t == "title":
             self._in_title = True
-        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
-            self._parts.append("\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
+        elif t in _HEADING_TAGS:
+            self._push_frame(t, _HEADING_TAGS[t])
+        elif t == "a":
+            href = (attr_map.get("href") or "").strip()
+            resolved = ""
+            if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                resolved = urljoin(self._base_url, href) if self._base_url else href
+            self._push_frame("a", resolved)
+        elif t == "pre":
+            self._in_pre += 1
+            self._push_frame("pre")
+        elif t == "code":
+            if self._in_pre == 0:
+                self._push_frame("code")
+        elif t in _INLINE_MARKERS:
+            self._push_frame(t, _INLINE_MARKERS[t])
+        elif t == "blockquote":
+            self._push_frame("blockquote")
+        elif t in ("ul", "ol"):
+            if not self._list_stack:
+                self._emit("\n\n")
+            self._list_stack.append([t, 0])
+        elif t == "li":
+            if self._list_stack:
+                kind, count = self._list_stack[-1]
+                self._list_stack[-1][1] = count + 1
+                indent = "  " * (len(self._list_stack) - 1)
+                prefix = f"{count + 1}. " if kind == "ol" else "- "
+                self._emit(f"\n{indent}{prefix}")
+            else:
+                self._emit("\n- ")
+        elif t == "table":
+            self._table_stack.append([])
+        elif t == "tr":
+            if self._table_stack:
+                self._table_stack[-1].append([])
+        elif t in ("th", "td"):
+            if self._table_stack:
+                if not self._table_stack[-1]:
+                    self._table_stack[-1].append([])
+                self._push_frame(t)
+        elif t in _BLOCK_TAGS:
+            self._emit("\n\n" if t == "p" else "\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._skip_stack:
+            return
+        if t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif t == "title":
+        if self._skip_stack:
+            if t in self._skip_stack:
+                while self._skip_stack.pop() != t:
+                    pass
+            return
+        if t == "title":
             self._in_title = False
-        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
-            self._parts.append("\n")
-
-    def handle_startendtag(self, tag: str, attrs) -> None:
-        if self._skip_depth == 0 and tag.lower() in _BLOCK_TAGS:
-            self._parts.append("\n")
+        elif t in _HEADING_TAGS:
+            popped = self._pop_frame(t)
+            if popped is not None:
+                text = " ".join(popped[0].split())
+                if text:
+                    self._emit(f"\n\n{'#' * popped[1]} {text}\n\n")
+        elif t == "a":
+            popped = self._pop_frame("a")
+            if popped is not None:
+                label = " ".join(popped[0].split())
+                href = popped[1]
+                if label and href and label != href:
+                    self._emit(f"[{label}]({href})")
+                elif label or href:
+                    self._emit(label or href)
+        elif t == "pre":
+            if self._in_pre > 0:
+                self._in_pre -= 1
+            popped = self._pop_frame("pre")
+            if popped is not None:
+                code = popped[0].strip("\n")
+                if code:
+                    fence = "````" if "```" in code else "```"
+                    self._emit(f"\n\n{fence}\n{code}\n{fence}\n\n")
+        elif t == "code":
+            if self._in_pre == 0:
+                popped = self._pop_frame("code")
+                if popped is not None:
+                    code = " ".join(popped[0].split())
+                    if code:
+                        ticks = "``" if "`" in code else "`"
+                        self._emit(f"{ticks}{code}{ticks}")
+        elif t in _INLINE_MARKERS:
+            popped = self._pop_frame(t)
+            if popped is not None:
+                raw, marker = popped
+                inner = raw.strip()
+                if inner:
+                    lead = " " if raw[:1].isspace() else ""
+                    trail = " " if raw[-1:].isspace() else ""
+                    self._emit(f"{lead}{marker}{inner}{marker}{trail}")
+        elif t == "blockquote":
+            popped = self._pop_frame("blockquote")
+            if popped is not None:
+                lines = [ln.strip() for ln in popped[0].strip().splitlines()]
+                if any(lines):
+                    quoted = "\n".join(f"> {ln}" if ln else ">" for ln in lines)
+                    self._emit(f"\n\n{quoted}\n\n")
+        elif t in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            if not self._list_stack:
+                self._emit("\n\n")
+        elif t in ("th", "td"):
+            popped = self._pop_frame(t)
+            if popped is not None and self._table_stack and self._table_stack[-1]:
+                cell = " ".join(popped[0].split()).replace("|", "\\|")
+                self._table_stack[-1][-1].append(cell)
+        elif t == "table":
+            if self._table_stack:
+                rows = [r for r in self._table_stack.pop() if r]
+                if rows:
+                    cols = max(len(r) for r in rows)
+                    norm = [r + [""] * (cols - len(r)) for r in rows]
+                    lines = [
+                        "| " + " | ".join(norm[0]) + " |",
+                        "| " + " | ".join("---" for _ in range(cols)) + " |",
+                        *("| " + " | ".join(r) + " |" for r in norm[1:]),
+                    ]
+                    self._emit("\n\n" + "\n".join(lines) + "\n\n")
+        elif t in _BLOCK_TAGS:
+            self._emit("\n\n" if t == "p" else "\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._in_title:
             self._title_parts.append(data)
+        elif self._in_pre > 0:
+            self._emit(data)
         else:
-            self._parts.append(data)
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            if collapsed:
+                self._emit(collapsed)
 
     def result(self) -> tuple[str, str]:
+        while self._frames:
+            _, parts, _ = self._frames.pop()
+            self._emit("".join(parts))
         title = " ".join("".join(self._title_parts).split())
-        lines = [" ".join(line.split()) for line in "".join(self._parts).splitlines()]
-        text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        raw = "".join(self._root)
+        # 仅清理非围栏代码块内的行尾空白与多余空行,保留代码块缩进
+        out_lines: list[str] = []
+        in_fence = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                out_lines.append(stripped)
+            elif in_fence:
+                out_lines.append(line.rstrip())
+            else:
+                out_lines.append(line.rstrip() if re.match(r"^\s*([-*]|\d+\.)\s", line) else stripped)
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
         return title, text
 
 
-def _extract_html_text(html: str) -> tuple[str, str]:
-    parser = _HTMLTextExtractor()
+def html_to_markdown(html: str, *, base_url: str = "") -> tuple[str, str]:
+    parser = _HTMLToMarkdown(base_url=base_url)
     parser.feed(html)
     parser.close()
     return parser.result()
@@ -99,13 +307,13 @@ def _is_text_media_type(media_type: str) -> bool:
     )
 
 
-async def _default_resolve(host: str, port: int) -> list[str]:
+async def default_resolve(host: str, port: int) -> list[str]:
     loop = asyncio.get_running_loop()
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
-async def _validate_public_url(url: str, resolver: HostResolver) -> str:
+async def validate_public_url(url: str, resolver: HostResolver) -> str:
     # ponytail: pre-connect DNS check; pin resolved IP in a custom transport if defending against active DNS rebinding.
     cleaned = url.strip()
     parts = urlsplit(cleaned)
@@ -139,18 +347,20 @@ async def _validate_public_url(url: str, resolver: HostResolver) -> str:
 
 def make_web_fetch_tool(
     *,
+    suggest_web_extract: bool = False,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     resolver: HostResolver | None = None,
 ) -> Tool:
-    resolve_host = resolver or _default_resolve
+    resolve_host = resolver or default_resolve
 
     async def fn(args: dict) -> dict:
         max_chars = max(MIN_MAX_CHARS, min(args.get("max_chars", DEFAULT_MAX_CHARS), MAX_CHARS_LIMIT))
-        current_url = await _validate_public_url(args["url"], resolve_host)
+        current_url = await validate_public_url(args["url"], resolve_host)
 
         headers = {
             "User-Agent": _USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.1",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,application/json;q=0.8,*/*;q=0.1",
+            "Accept-Language": "en-US,en;q=0.9",
         }
         client = (
             client_factory()
@@ -158,57 +368,74 @@ def make_web_fetch_tool(
             else httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT, follow_redirects=False)
         )
         async with client:
-            for _ in range(MAX_REDIRECTS + 1):
-                async with client.stream("GET", current_url, headers=headers, follow_redirects=False) as resp:
-                    if resp.is_redirect:
-                        location = resp.headers.get("location")
-                        if not location:
-                            raise RuntimeError("redirect response missing Location header")
-                        current_url = await _validate_public_url(urljoin(str(resp.url), location), resolve_host)
-                        continue
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"HTTP {resp.status_code} fetching {resp.url}")
+            try:
+                for _ in range(MAX_REDIRECTS + 1):
+                    async with client.stream("GET", current_url, headers=headers, follow_redirects=False) as resp:
+                        if resp.is_redirect:
+                            location = resp.headers.get("location")
+                            if not location:
+                                raise RuntimeError("redirect response missing Location header")
+                            current_url = await validate_public_url(urljoin(str(resp.url), location), resolve_host)
+                            continue
+                        if resp.status_code >= 400:
+                            hint = (
+                                " (blocked or rate-limited; retry this URL with web_extract)"
+                                if suggest_web_extract and resp.status_code in _RETRY_WITH_EXTRACT_STATUSES
+                                else ""
+                            )
+                            raise RuntimeError(f"HTTP {resp.status_code} fetching {resp.url}{hint}")
 
-                    raw_ct = resp.headers.get("content-type", "")
-                    media_type = raw_ct.split(";", 1)[0].strip().lower()
-                    if not _is_text_media_type(media_type):
-                        raise ValueError(f"unsupported content type: {media_type}")
+                        raw_ct = resp.headers.get("content-type", "")
+                        media_type = raw_ct.split(";", 1)[0].strip().lower()
+                        if not _is_text_media_type(media_type):
+                            raise ValueError(f"unsupported content type: {media_type}")
 
-                    chunks: list[bytes] = []
-                    total = 0
-                    raw_truncated = False
-                    async for chunk in resp.aiter_bytes():
-                        remaining = MAX_RAW_BYTES - total
-                        if len(chunk) > remaining:
-                            chunks.append(chunk[:remaining])
-                            raw_truncated = True
-                            break
-                        chunks.append(chunk)
-                        total += len(chunk)
+                        chunks: list[bytes] = []
+                        total = 0
+                        raw_truncated = False
+                        async for chunk in resp.aiter_bytes():
+                            remaining = MAX_RAW_BYTES - total
+                            if len(chunk) > remaining:
+                                chunks.append(chunk[:remaining])
+                                raw_truncated = True
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
 
-                    decoded = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-                    if media_type in ("text/html", "application/xhtml+xml"):
-                        title, text = _extract_html_text(decoded)
-                    else:
-                        title, text = "", decoded.strip()
+                        decoded = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                        if media_type in ("text/html", "application/xhtml+xml"):
+                            title, text = html_to_markdown(decoded, base_url=str(resp.url))
+                        else:
+                            title, text = "", decoded.strip()
 
-                    truncated = raw_truncated or len(text) > max_chars
-                    return {
-                        "url": str(resp.url),
-                        "status_code": resp.status_code,
-                        "content_type": media_type,
-                        "title": title,
-                        "content": text[:max_chars],
-                        "truncated": truncated,
-                    }
-            raise RuntimeError(f"too many redirects (max {MAX_REDIRECTS})")
+                        truncated = raw_truncated or len(text) > max_chars
+                        return {
+                            "url": str(resp.url),
+                            "status_code": resp.status_code,
+                            "content_type": media_type,
+                            "title": title,
+                            "content": text[:max_chars],
+                            "truncated": truncated,
+                        }
+                raise RuntimeError(f"too many redirects (max {MAX_REDIRECTS})")
+            except httpx.TimeoutException as e:
+                if suggest_web_extract:
+                    raise RuntimeError(
+                        f"timed out fetching {current_url} (retry this URL with web_extract)"
+                    ) from e
+                raise
+
+    description = (
+        "Fetch a public http(s) URL directly and return its readable content "
+        "({url, status_code, content_type, title, content, truncated}). "
+        "HTML pages are converted to Markdown; binary files and private/localhost addresses are rejected."
+    )
+    if suggest_web_extract:
+        description += " If blocked or the returned Markdown is an empty JS shell, retry this URL with web_extract."
 
     return Tool(
         name="web_fetch",
-        description=(
-            "Fetch a public http(s) URL and return its readable text ({url, status_code, content_type, title, content, truncated}). "
-            "HTML pages are stripped to plain text; binary files and private/localhost addresses are rejected."
-        ),
+        description=description,
         parameters={
             "type": "object",
             "properties": {

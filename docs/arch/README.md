@@ -128,7 +128,7 @@ flowchart TB
 - `[sandbox]`：`local_simulation`（默认 `false`）、`domain`、`api_key`、`image`、`host_root`、`workspace_root`、`idle_timeout_seconds`、`handle_cache_size`、`handle_idle_seconds`
 - `[s3]`：`endpoint_url`、`region`、`bucket`、`prefix`、`access_key`、`secret_key`
 - `[a2a]`：`base_url`、`max_depth`（默认 3）
-- `[tools.tavily]`：`api_key`（非空自动注册 `web_search`）
+- `[tools.tavily]`：`api_key`（非空自动注册 `web_search` 与 `web_extract`）
 - `[telemetry]`（可选，默认关闭）：`enabled`、`otlp_endpoint`、`api_key`、`workspace`、`project_name`、`environment`、`service_name`、`service_namespace`、`service_version`、`attribute_mode`（`"opik"` / `"otel"`）、`capture_content`、`max_attr_chars`、`export_batch_size`、`a2a_trust_incoming_trace`；由 `server/telemetry.py` 单点收口 OTel OTLP/HTTP 导出（兼容 Opik）
 
 ### 2.4 离线评测（独立 pytest 进程）

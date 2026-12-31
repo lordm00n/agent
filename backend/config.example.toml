@@ -95,7 +95,7 @@ max_depth = 3
 
 # ---------------- 工具集成（可选） ----------------
 [tools.tavily]
-# 非空时自动注册 web_search 工具，仅后端持有
+# 非空时自动注册 web_search 与 web_extract 工具，仅后端持有
 api_key = "${TAVILY_API_KEY:-}"
 
 # ---------------- 观测与评测 (OpenTelemetry / Opik，可选) ----------------
