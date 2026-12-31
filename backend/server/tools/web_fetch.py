@@ -2,12 +2,13 @@
 
 import asyncio
 import ipaddress
+import posixpath
 import re
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
@@ -313,7 +314,46 @@ async def default_resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
-async def validate_public_url(url: str, resolver: HostResolver) -> str:
+def parse_block_rule(rule: str) -> tuple[str, str] | None:
+    """将域名或 host/path 屏蔽规则规范化为 (host, path_prefix);无效规则返回 None。"""
+    cleaned = rule.strip()
+    if not cleaned:
+        return None
+    if "://" not in cleaned:
+        cleaned = "https://" + cleaned
+    parts = urlsplit(cleaned)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    raw_path = unquote(parts.path or "").strip("/")
+    path = posixpath.normpath("/" + raw_path).lower() if raw_path else ""
+    return host, "" if path == "/" else path
+
+
+def is_blocked_url(url: str, rules: Sequence[str]) -> bool:
+    """按域名(含子域)或路径段前缀判断 URL 是否命中屏蔽规则。"""
+    if not rules:
+        return False
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    path = posixpath.normpath("/" + unquote(parts.path or "").lstrip("/")).lower()
+    for rule in rules:
+        parsed = parse_block_rule(rule)
+        if parsed is None:
+            continue
+        rule_host, rule_path = parsed
+        if host != rule_host and not host.endswith("." + rule_host):
+            continue
+        if not rule_path or path == rule_path or path.startswith(rule_path + "/"):
+            return True
+    return False
+
+
+async def validate_public_url(
+    url: str, resolver: HostResolver, *, blocked_urls: Sequence[str] = (),
+) -> str:
     # ponytail: pre-connect DNS check; pin resolved IP in a custom transport if defending against active DNS rebinding.
     cleaned = url.strip()
     parts = urlsplit(cleaned)
@@ -324,6 +364,8 @@ async def validate_public_url(url: str, resolver: HostResolver) -> str:
     host = parts.hostname
     if not host:
         raise ValueError("url must include a hostname")
+    if blocked_urls and is_blocked_url(cleaned, blocked_urls):
+        raise ValueError(f"blocked url: {host}")
     try:
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError as e:
@@ -348,14 +390,16 @@ async def validate_public_url(url: str, resolver: HostResolver) -> str:
 def make_web_fetch_tool(
     *,
     suggest_web_extract: bool = False,
+    blocked_urls: Sequence[str] = (),
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     resolver: HostResolver | None = None,
 ) -> Tool:
     resolve_host = resolver or default_resolve
+    rules = tuple(blocked_urls)
 
     async def fn(args: dict) -> dict:
         max_chars = max(MIN_MAX_CHARS, min(args.get("max_chars", DEFAULT_MAX_CHARS), MAX_CHARS_LIMIT))
-        current_url = await validate_public_url(args["url"], resolve_host)
+        current_url = await validate_public_url(args["url"], resolve_host, blocked_urls=rules)
 
         headers = {
             "User-Agent": _USER_AGENT,
@@ -375,7 +419,9 @@ def make_web_fetch_tool(
                             location = resp.headers.get("location")
                             if not location:
                                 raise RuntimeError("redirect response missing Location header")
-                            current_url = await validate_public_url(urljoin(str(resp.url), location), resolve_host)
+                            current_url = await validate_public_url(
+                                urljoin(str(resp.url), location), resolve_host, blocked_urls=rules,
+                            )
                             continue
                         if resp.status_code >= 400:
                             hint = (

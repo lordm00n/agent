@@ -74,13 +74,14 @@ def build_registry(
         reg.register(make_skill_tool(workspace, catalog or SkillCatalog(skills=[])))
     # 仅配置了 TAVILY_API_KEY 时注入 web_search 与 web_extract(Key 仅留后端,沙箱不可见)
     tavily_key = getattr(ctx.settings, "tavily_api_key", "") if ctx.settings is not None else ""
+    blocked_urls = getattr(ctx.settings, "web_blocked_urls", ()) if ctx.settings is not None else ()
     has_web_extract = bool(tavily_key) and (allowed is None or "web_extract" in allowed)
     if allowed is None or "web_fetch" in allowed:
-        reg.register(make_web_fetch_tool(suggest_web_extract=has_web_extract))
+        reg.register(make_web_fetch_tool(suggest_web_extract=has_web_extract, blocked_urls=blocked_urls))
     if tavily_key and (allowed is None or "web_search" in allowed):
-        reg.register(make_web_search_tool(tavily_key))
+        reg.register(make_web_search_tool(tavily_key, blocked_urls=blocked_urls))
     if has_web_extract:
-        reg.register(make_web_extract_tool(tavily_key))
+        reg.register(make_web_extract_tool(tavily_key, blocked_urls=blocked_urls))
     # 仅 Sandbox 模式且非子实例且配置了非空 orchestration_targets 时注入 a2a_call_agent;Local 模式绝不注入
     if not ctx.is_subagent and ctx.mode == "sandbox" and ctx.orchestration_targets and (allowed is None or "a2a_call_agent" in allowed):
         reg.register(make_a2a_call_agent_tool(ctx))

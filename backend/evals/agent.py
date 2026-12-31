@@ -27,8 +27,19 @@ from server.settings import Settings, TelemetryConfig
 from server.tests.db_fixture import temporary_db
 
 
+DEFAULT_WEB_BLOCKED_URLS = (
+    "datasets-server.huggingface.co",
+    "huggingface.co/datasets",
+)
+
+
 def capture_content_enabled():
     return os.getenv("EVAL_CAPTURE_CONTENT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def eval_web_blocked_urls() -> tuple[str, ...]:
+    extra = [item.strip() for item in os.getenv("EVAL_WEB_BLOCKED_URLS", "").split(",") if item.strip()]
+    return tuple(dict.fromkeys((*DEFAULT_WEB_BLOCKED_URLS, *extra)))
 
 
 def eval_settings(*, simulated_tools=False):
@@ -42,6 +53,7 @@ def eval_settings(*, simulated_tools=False):
         open_sandbox_api_key=os.getenv("EVAL_SANDBOX_API_KEY", ""),
         sandbox_image=os.getenv("EVAL_SANDBOX_IMAGE", "python:3.13-slim"),
         tavily_api_key=os.getenv("EVAL_TAVILY_API_KEY", ""),
+        web_blocked_urls=eval_web_blocked_urls(),
     )
 
 

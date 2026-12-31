@@ -426,3 +426,19 @@ def test_verify_experiment(monkeypatch):
         with pytest.raises(RuntimeError, match="readback"):
             reporter.verify()
         exp.experiments_rest_client.update_experiment.assert_called_once_with("exp-1", status="failed")
+
+
+# 评测默认屏蔽 HuggingFace 公开基准镜像，并支持通过 EVAL_WEB_BLOCKED_URLS 追加去重规则。
+def test_eval_settings_blocks_benchmark_mirrors_and_allows_extra(monkeypatch):
+    from evals.agent import DEFAULT_WEB_BLOCKED_URLS, eval_settings
+
+    monkeypatch.setenv("EVAL_API_KEY", "k")
+    monkeypatch.setenv("EVAL_MODEL", "m")
+    monkeypatch.setenv("EVAL_SANDBOX_DOMAIN", "localhost:8080")
+    monkeypatch.delenv("EVAL_WEB_BLOCKED_URLS", raising=False)
+    default = eval_settings()
+    assert default.web_blocked_urls == DEFAULT_WEB_BLOCKED_URLS
+
+    monkeypatch.setenv("EVAL_WEB_BLOCKED_URLS", " mirror.example.com/gaia , huggingface.co/datasets , ")
+    custom = eval_settings()
+    assert custom.web_blocked_urls == (*DEFAULT_WEB_BLOCKED_URLS, "mirror.example.com/gaia")

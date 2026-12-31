@@ -147,6 +147,7 @@ class Settings:
     a2a_base_url: str = ""
     a2a_max_depth: int = 3
     tavily_api_key: str = ""
+    web_blocked_urls: tuple[str, ...] = ()
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
 
     @property

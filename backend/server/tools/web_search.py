@@ -1,10 +1,11 @@
 """web_search tool:宿主侧调用 Tavily REST API 执行联网搜索(API key 仅留后端)。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import httpx
 
 from .registry import Tool
+from .web_fetch import is_blocked_url, parse_block_rule
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DEFAULT_MAX_RESULTS = 5
@@ -22,9 +23,15 @@ def _truncate(text: str, limit: int) -> str:
 def make_web_search_tool(
     api_key: str,
     *,
+    blocked_urls: Sequence[str] = (),
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
     endpoint: str = TAVILY_SEARCH_URL,
 ) -> Tool:
+    rules = tuple(blocked_urls)
+    exclude_domains = list(dict.fromkeys(
+        parsed[0] for rule in rules if (parsed := parse_block_rule(rule)) is not None and not parsed[1]
+    ))
+
     async def fn(args: dict) -> dict:
         query = args["query"].strip()
         if not query:
@@ -37,13 +44,15 @@ def make_web_search_tool(
         if search_depth not in _VALID_DEPTHS:
             raise ValueError(f"search_depth must be one of {', '.join(_VALID_DEPTHS)}")
 
-        payload = {
+        payload: dict = {
             "query": query,
             "max_results": max_results,
             "topic": topic,
             "search_depth": search_depth,
             "include_answer": False,
         }
+        if exclude_domains:
+            payload["exclude_domains"] = exclude_domains
         client = client_factory() if client_factory is not None else httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT)
         async with client:
             resp = await client.post(
@@ -62,17 +71,22 @@ def make_web_search_tool(
         data = resp.json()
         raw_results = data.get("results") if isinstance(data, dict) else None
         results = []
-        for item in (raw_results or [])[:max_results]:
+        for item in raw_results or ():
             if not isinstance(item, dict):
+                continue
+            item_url = str(item.get("url") or "")
+            if rules and is_blocked_url(item_url, rules):
                 continue
             raw_score = item.get("score")
             score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
             results.append({
                 "title": str(item.get("title") or ""),
-                "url": str(item.get("url") or ""),
+                "url": item_url,
                 "content": _truncate(str(item.get("content") or ""), MAX_SNIPPET_CHARS),
                 "score": score,
             })
+            if len(results) >= max_results:
+                break
         return {"query": query, "results": results}
 
     return Tool(

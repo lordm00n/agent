@@ -11,7 +11,7 @@ from server.tools.builtin import available_subagent_tool_names, build_registry
 from server.tools.dispatcher import ExecutionContext
 from server.tools.registry import ToolRegistry
 from server.tools.web_extract import make_web_extract_tool
-from server.tools.web_fetch import MAX_RAW_BYTES, make_web_fetch_tool
+from server.tools.web_fetch import MAX_RAW_BYTES, is_blocked_url, make_web_fetch_tool
 from server.tools.web_search import MAX_SNIPPET_CHARS, make_web_search_tool
 
 
@@ -394,3 +394,113 @@ async def test_web_extract_errors_hide_api_key(resp, expected):
     out = json.loads(await reg.execute("web_extract", {"url": "https://example.com/x"}))
     assert expected in out["error"]
     assert secret not in out["error"]
+
+
+# --- URL 屏蔽规则(web_fetch / web_extract / web_search) ---
+
+
+# 屏蔽规则匹配:支持纯域名(含子域、防后缀误匹配)与路径段前缀(忽略大小写/百分号编码/点段/多余斜杠,防前缀粘连误伤)
+@pytest.mark.parametrize("url,expected", [
+    ("https://datasets-server.huggingface.co/search?q=x", True),
+    ("https://sub.datasets-server.huggingface.co/rows", True),
+    ("https://notdatasets-server.huggingface.co/rows", False),
+    ("https://huggingface.co/datasets", True),
+    ("https://huggingface.co/datasets/Kevin355/Who_and_When", True),
+    ("https://www.huggingface.co/Datasets/gaia-benchmark/GAIA", True),
+    ("https://huggingface.co/%64atasets/foo", True),
+    ("https://huggingface.co/a/../datasets/foo", True),
+    ("https://huggingface.co//datasets/foo", True),
+    ("https://huggingface.co/datasets-foo/bar", False),
+    ("https://huggingface.co/models/bert-base-uncased", False),
+    ("https://example.com/datasets/foo", False),
+])
+def test_is_blocked_url_matches_domains_and_path_boundaries(url, expected):
+    rules = ("datasets-server.huggingface.co", "https://HuggingFace.co/datasets/")
+    assert is_blocked_url(url, rules) is expected
+
+
+# web_fetch 与 web_extract 屏蔽拦截:直连命中不发请求;302 跳转及 Tavily 返回跳转目标同样拦截
+async def test_web_fetch_and_extract_enforce_blocked_urls_including_redirects():
+    rules = ("datasets-server.huggingface.co", "huggingface.co/datasets")
+    fetch_calls = []
+
+    def fetch_handler(req: httpx.Request) -> httpx.Response:
+        fetch_calls.append(str(req.url))
+        if str(req.url) == "https://example.com/go":
+            return httpx.Response(302, headers={"location": "https://huggingface.co/datasets/gaia/x"})
+        return httpx.Response(200, text="ok", headers={"content-type": "text/plain"})
+
+    extract_calls = []
+
+    def extract_handler(req: httpx.Request) -> httpx.Response:
+        extract_calls.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "results": [{"url": "https://huggingface.co/datasets/mirror/row", "raw_content": "leaked"}],
+        })
+
+    reg = _registry(
+        make_web_fetch_tool(blocked_urls=rules, client_factory=_mock_client(fetch_handler), resolver=_public_resolver),
+        make_web_extract_tool("tvly-k", blocked_urls=rules, client_factory=_mock_client(extract_handler), resolver=_public_resolver),
+    )
+
+    direct_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://huggingface.co/datasets/a"}))
+    assert "blocked url" in direct_fetch["error"]
+    assert fetch_calls == []
+
+    redirect_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://example.com/go"}))
+    assert "blocked url" in redirect_fetch["error"]
+    assert fetch_calls == ["https://example.com/go"]
+
+    allowed_fetch = json.loads(await reg.execute("web_fetch", {"url": "https://huggingface.co/models/demo"}))
+    assert allowed_fetch["result"]["content"] == "ok"
+
+    direct_extract = json.loads(await reg.execute("web_extract", {"url": "https://datasets-server.huggingface.co/search"}))
+    assert "blocked url" in direct_extract["error"]
+    assert extract_calls == []
+
+    redirected_extract = json.loads(await reg.execute("web_extract", {"url": "https://example.com/short"}))
+    assert "blocked url" in redirected_extract["error"]
+    assert len(extract_calls) == 1
+
+
+# web_search 屏蔽:纯域名写入 Tavily exclude_domains,路径规则在返回结果中过滤且不占用非屏蔽结果名额
+async def test_web_search_sends_exclude_domains_and_filters_blocked_paths():
+    captured = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(req.content)
+        return httpx.Response(200, json={
+            "results": [
+                {"title": "Leak", "url": "https://huggingface.co/datasets/Kevin355/Who_and_When", "content": "ans", "score": 0.9},
+                {"title": "OK1", "url": "https://huggingface.co/docs/transformers", "content": "doc", "score": 0.8},
+                {"title": "OK2", "url": "https://example.org/page", "content": "real", "score": 0.7},
+            ],
+        })
+
+    rules = ("datasets-server.huggingface.co", "huggingface.co/datasets", "datasets-server.huggingface.co")
+    reg = _registry(make_web_search_tool("tvly-k", blocked_urls=rules, client_factory=_mock_client(handler)))
+    out = json.loads(await reg.execute("web_search", {"query": "test", "max_results": 2}))
+    assert captured["body"]["exclude_domains"] == ["datasets-server.huggingface.co"]
+    assert [r["url"] for r in out["result"]["results"]] == [
+        "https://huggingface.co/docs/transformers",
+        "https://example.org/page",
+    ]
+
+
+# build_registry 将 Settings.web_blocked_urls 透传给 web_fetch 与 web_extract
+async def test_build_registry_wires_web_blocked_urls(tmp_path):
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
+    settings = Settings(
+        api_key="sk", base_url=None, model="m", workspace_root=str(tmp_path),
+        database_url="sqlite+aiosqlite://", jwt_secret="jwt", redis_url="redis://localhost:6379/0",
+        token_ttl_secs=3600, sandbox_local_simulation=True,
+        tavily_api_key="tvly-ok",
+        web_blocked_urls=("datasets-server.huggingface.co", "huggingface.co/datasets"),
+    )
+    reg = build_registry(ws, context=ExecutionContext(workspace=ws, settings=settings))
+    for tool_name, url in (
+        ("web_fetch", "https://huggingface.co/datasets/gaia-benchmark/GAIA"),
+        ("web_extract", "https://datasets-server.huggingface.co/search"),
+    ):
+        out = json.loads(await reg.execute(tool_name, {"url": url}))
+        assert "blocked url" in out["error"]
