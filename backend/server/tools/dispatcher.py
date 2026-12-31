@@ -41,7 +41,7 @@ class Tool:
     output_schema: dict | None = None
     # 白名单耗时工具(bash/codemode/a2a_call_agent)开启原地转后台;默认关闭防文件并发写坏
     backgroundable: bool = False
-    background_timeout: float = 5.0
+    background_timeout: float = 15.0
 
 
 @dataclass(frozen=True)

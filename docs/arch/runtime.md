@@ -104,14 +104,14 @@ flowchart LR
 |---|---|---|---|
 | `read` | `parallel` | 否 | 行式读取（上限 2000 行），经 `FileGuard` 记录版本基线与已读行区间 |
 | `write` / `edit` | `sequential` | 否 | 经 `FileGuard` 持 Redis 写锁校验全量 SHA-256 与覆盖区间后写入 |
-| `bash` | `sequential` | 5s `adopt` | 在工作区执行命令，默认超时 30s，输出截断 64KB |
+| `bash` | `sequential` | 15s `adopt` | 在工作区执行命令，默认超时 30s，输出截断 64KB |
 | `skill` | `parallel` | 否 | 读本 Run `SkillCatalog` 快照或该 skill 目录内资源文件 |
 | `web_fetch` | `parallel` | 否 | 宿主侧直抓公开网页并将 HTML 转为 Markdown（常规浏览器头，DNS 拦截非公网 IP，原始响应限 1MB，不做启发式回退） |
 | `web_search` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Search API |
 | `web_extract` | `parallel` | 否 | 仅当 `tools.tavily.api_key` 非空时注册，宿主侧调 Tavily Extract API（默认 `advanced`），由模型在遇反爬或 JS 空壳时主动调用 |
-| `a2a_call_agent` | `parallel` | 5s `adopt` | 仅 Sandbox 模式 + 非 SubAgent + 配置了非空编排目标时注入 |
+| `a2a_call_agent` | `parallel` | 15s `adopt` | 仅 Sandbox 模式 + 非 SubAgent + 配置了非空编排目标时注入 |
 | `sub_agent` | `parallel` | 立即登记 | 仅主 Run / `task_wakeup`（Local 与 Sandbox 均可用）；子实例与 A2A 禁止 |
-| `codemode` | `parallel` | 5s `adopt` | 沙箱/本机跑 Python 异步脚本，经 WebSocket 回调同一 `ToolDispatcher`；per-run 单锁串行 |
+| `codemode` | `parallel` | 15s `adopt` | 沙箱/本机跑 Python 异步脚本，经 WebSocket 回调同一 `ToolDispatcher`；per-run 单锁串行 |
 
 批并发规则（`agent_loop`）：单轮调用中只要包含任意 `sequential` 工具，**整批降级为串行**；全为 `parallel` 时并发执行，但 `tool` 消息仍严格按批内原始顺序落库。
 
@@ -131,7 +131,7 @@ flowchart LR
 flowchart TB
     MAIN["主会话 Run (trigger=user / task_wakeup)"]
 
-    MAIN -->|"超 5s 未完 (asyncio.wait)<br/>bash / codemode / a2a_call_agent"| ADOPT["BackgroundTaskManager.adopt()<br/>原地移交原协程，返回 backgrounded 占位"]
+    MAIN -->|"超 15s 未完 (asyncio.wait)<br/>bash / codemode / a2a_call_agent"| ADOPT["BackgroundTaskManager.adopt()<br/>原地移交原协程，返回 backgrounded 占位"]
     MAIN -->|"立即登记<br/>sub_agent"| LAUNCH["BackgroundTaskManager.launch_subagent()<br/>父→子行锁同事务建隐藏子会话/子Run/任务"]
 
     ADOPT -->|"a2a_call_agent 经 HTTP SSE"| A2ASRV["/a2a/agents/{target_id}<br/>目标 Agent 独立 Sandbox 会话 (trigger=a2a)"]
@@ -140,18 +140,18 @@ flowchart TB
     ADOPT --> WATCH["watcher 落库 CAS + 广播 session:events:{sid}"]
     SUB --> WATCH
 
-    WATCH -->|"父 Run 忙时安全点 (仅 sub_agent)"| SAFE["before_request 领取回执<br/>写 subtype=task_result + 推 TaskResultEvent"]
+    WATCH -->|"父 Run 忙时安全点 (completed/failed)"| SAFE["before_request 领取回执<br/>写 subtype=task_result + 推 TaskResultEvent"]
     WATCH -->|"会话空闲时 (completed/failed)"| WAKE["start_wakeup_run (trigger=task_wakeup)<br/>合并所有未投递终局任务唤醒主 Agent"]
 ```
 
 | 维度 | 通用后台工具（`bash` / `codemode`） | SubAgent（`sub_agent`） | A2A 编排（`a2a_call_agent`） |
 |---|---|---|---|
-| 触发方式 | 前台等 5s，超时原地 `adopt`（绝不用 `wait_for` 取消原协程） | 专用立即后台登记，直接返回句柄 | 前台等 5s，超时原地 `adopt`；首帧即回调 `context_id` / `task_id` |
+| 触发方式 | 前台等 15s，超时原地 `adopt`（绝不用 `wait_for` 取消原协程） | 专用立即后台登记，直接返回句柄 | 前台等 15s，超时原地 `adopt`；首帧即回调 `context_id` / `task_id` |
 | 运行环境 | 与主会话一致 | Local 与 Sandbox 均可用，**与父会话共享工作区** | **仅 Sandbox**，目标 Agent 拥有独立沙箱与独立会话 |
 | 会话与历史 | 无独立会话 | 隐藏子会话 `trigger="subagent"`（复用 `sessions`/`runs`/`messages`/`compactions`/`RunStream`） | 正常可见子会话 `trigger="a2a"`，记录 `parent_session_id`/`parent_agent_id` |
 | 追问与额度 | 无 | 按 `subagent_id` 追问最多 5 次；并发上限 4、单轮上限 8、单轮最多 20 turns、输出截断 32K | 传 `context_id` 续聊；`call_depth` 受 `a2a.max_depth`（默认 3）防环限制 |
 | 权限与递归 | 沿用主 Run | 支持 `tools` / `skills` 子集白名单；禁用 `sub_agent`/`a2a_call_agent` 及内部转后台 | 仅白名单 `agent_orchestrations` 目标；站内 `typ="a2a"` JWT |
-| 结果回传 | 会话空闲触发 `task_wakeup`；或在下次用户消息前置合并 | **双路径**：父 Run 忙时在每轮 `before_request` 安全点领取注入；空闲时触发 `task_wakeup`（Reaper 兜底漏唤醒） | 同通用后台工具 |
+| 结果回传 | **双路径**：父 Run 忙时在每轮 `before_request` 安全点领取注入；空闲触发 `task_wakeup`；静默终局下次用户消息前置合并 | **双路径**：同通用后台工具（另由 Reaper 兜底漏唤醒） | **双路径**：同通用后台工具 |
 | 取消联动 | 停父 Run 级联取消本轮所有存活后台任务；可单独 `/tasks/{id}/cancel` | 同左；取消子任务同步终局子 Run 并广播 `RunStream` | 同左；取消时客户端向目标端点发 `tasks/cancel` 联动取消子 Run |
 
 ## 5. 多实例协同、事件流与容错

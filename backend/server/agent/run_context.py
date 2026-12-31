@@ -84,13 +84,13 @@ class RunContext:
             logger.exception("message persistence failed for run %s", state.run_id)
             raise RuntimeError(f"message persistence failed: {e}") from e
 
-    async def _deliver_pending_subagent_results(self, messages: list) -> None:
-        """忙时安全点(每次 client.stream 前):同事务领取已完成/失败的 sub_agent 结果并注入上下文。"""
+    async def _deliver_pending_task_results(self, messages: list) -> None:
+        """忙时安全点(每次 client.stream 前):同事务领取已完成/失败的后台任务结果并注入上下文。"""
         state = self._state
         if state.trigger in ("a2a", "subagent"):
             return
         async with self._run_write(state, message=True) as s:
-            rows, claimed = await msg_store.deliver_subagent_results_in_tx(
+            rows, claimed = await msg_store.deliver_task_results_in_tx(
                 s,
                 session_id=state.session_id,
                 run_id=state.run_id,
@@ -111,8 +111,8 @@ class RunContext:
                 await self._task_manager.notify_task_updated(t.id)
 
     async def before_request(self, messages: list) -> None:
-        """先在安全点领取已终局 SubAgent 回执,再按阈值做上下文压缩。"""
-        await self._deliver_pending_subagent_results(messages)
+        """先在安全点领取已终局后台任务回执,再按阈值做上下文压缩。"""
+        await self._deliver_pending_task_results(messages)
         state = self._state
         profile = self._profile
         if profile is None:

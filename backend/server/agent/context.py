@@ -24,12 +24,17 @@ def context_message(content: str) -> dict:
 
 
 def backgrounded_placeholder(task_id: str, tool_name: str) -> dict:
-    """工具超 5 秒转后台后的标准闭合占位 payload(进 role=tool)。"""
+    """工具超后台阈值转后台后的标准闭合占位 payload(进 role=tool)。"""
     return {
         "status": "backgrounded",
         "task_id": task_id,
         "tool": tool_name,
-        "message": "Tool is still running in the background. Do not poll; you will be woken when it finishes.",
+        "message": (
+            "Tool is still running in the background. Continue other independent work if you have any; "
+            "results will be delivered automatically on your next turn or via automatic wakeup. "
+            "If you must wait for this result before proceeding, end your turn now with a brief status reply "
+            "and NO tool calls — do not sleep, poll, or re-run the same command."
+        ),
     }
 
 
@@ -40,7 +45,10 @@ def subagent_placeholder(task_id: str, subagent_id: str | None = None) -> dict:
         "tool": "sub_agent",
         "task_id": task_id,
         "subagent_id": subagent_id or task_id,
-        "message": "已派发；继续其他工作，结果会自动回传，无需轮询。",
+        "message": (
+            "已派发；可继续其他独立工作，结果会自动回传。"
+            "若必须等待结果再继续，请直接简短回复且不调用任何工具来结束本轮，切勿 sleep 或轮询。"
+        ),
     }
 
 

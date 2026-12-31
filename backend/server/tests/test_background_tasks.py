@@ -178,7 +178,10 @@ async def test_openai_client_strips_task_result_subtype_and_prefixes():
     # 原始内存消息未被就地改写
     assert original[0]["subtype"] == "task_result"
     assert original[0]["content"] == payload
-    assert backgrounded_placeholder("t1", "bash")["status"] == "backgrounded"
+    placeholder = backgrounded_placeholder("t1", "bash")
+    assert placeholder["status"] == "backgrounded"
+    assert "end your turn" in placeholder["message"].lower()
+    assert "sleep" in placeholder["message"].lower()
 
 
 # 场景 6:5 秒边界 —— 超时内完成走原同步路径不落库;超阈值原地转后台、立即释放 sequential 锁、返回标准占位
@@ -238,7 +241,9 @@ async def test_whitelist_and_codemode_nesting_never_background(session_factory, 
     ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
     reg = build_registry(ws)
     assert reg.dispatcher.tools["bash"].backgroundable is True
+    assert reg.dispatcher.tools["bash"].background_timeout == 15.0
     assert reg.dispatcher.tools["codemode"].backgroundable is True
+    assert reg.dispatcher.tools["codemode"].background_timeout == 15.0
     for name in ("read", "write", "edit", "skill"):
         assert reg.dispatcher.tools[name].backgroundable is False
 
@@ -483,6 +488,96 @@ async def test_wakeup_idle_and_busy_merge(session_factory, tmp_path):
     merged_tasks = json.loads(llm2.requests[-1][-1]["content"])["tasks"]
     assert len(merged_tasks) == 2
     assert {t["status"] for t in merged_tasks} == {"completed", "failed"}
+
+
+# 场景 10b:通用后台工具(codemode)在父 Run 忙时完成 —— 下一轮 before_request 立即注入 task_result,不再等到 Run 结束才唤醒
+async def test_busy_run_delivers_finished_general_background_task_before_next_turn(session_factory, tmp_path):
+    from server.agent.events import TaskResultEvent
+    from server.agent.runner import RunManager
+    from server.agent.tasks import BackgroundTaskManager
+    from server.auth.password import hash_password
+    from server.db import agents as agent_store
+    from server.db import users as user_store
+    from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+    from server.tools.dispatcher import ExecutionContext, Tool, ToolDispatcher
+    from server.tools.registry import ToolRegistry
+
+    async with session_factory() as s:
+        user = await user_store.create_user(s, "u_busy_gen", hash_password("pw"))
+        agent = await agent_store.create_agent(s, name="a_busy_gen")
+
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow_codemode(_args):
+        await gate.wait()
+        return {"status": "completed", "output": "cid=4192"}
+
+    async def quick_side_tool(_args):
+        # 在父 Run 执行其他工具期间,后台 codemode 跑完并落库 completed
+        gate.set()
+        await finished.wait()
+        return {"note": "side work done"}
+
+    class ThreeTurnLLM:
+        def __init__(self):
+            self.requests = []
+            self._turn = 0
+
+        async def stream(self, messages, _tools):
+            self.requests.append([dict(m) for m in messages])
+            turn = self._turn
+            self._turn += 1
+            if turn == 0:
+                yield ToolCallDelta(0, "c_cm", "codemode", "{}")
+                yield Finish("tool_calls")
+            elif turn == 1:
+                yield ToolCallDelta(0, "c_side", "side", "{}")
+                yield Finish("tool_calls")
+            else:
+                yield TextDelta("拿到了 4192")
+                yield Finish("stop")
+
+    llm = ThreeTurnLLM()
+    fixed_sid = "sess-busy-general"
+    tm = BackgroundTaskManager(session_factory)
+    disp = ToolDispatcher(ExecutionContext(user_id=user.id, agent_id=agent.id, session_id=fixed_sid, run_id="r", task_manager=tm))
+    disp.register(Tool(name="codemode", description="cm", parameters={"type": "object"}, fn=slow_codemode, execution_mode="parallel", backgroundable=True, background_timeout=0.03))
+    disp.register(Tool(name="side", description="side", parameters={"type": "object"}, fn=quick_side_tool, execution_mode="parallel"))
+    rm = RunManager(session_factory=session_factory, llm=llm, registry=ToolRegistry(disp), workspace_root=str(tmp_path), task_manager=tm)
+
+    async def _wait_bg_terminal():
+        for _ in range(100):
+            async with session_factory() as s:
+                rows = await task_store.list_session_tasks(s, fixed_sid)
+            if rows and rows[0].status == "completed":
+                finished.set()
+                return
+            await asyncio.sleep(0.01)
+
+    async with session_factory() as s:
+        await session_store.create_session_and_run(
+            s, user_id=user.id, agent_id=agent.id, session_id=fixed_sid, title="t", prompt="init",
+            initial_messages=[{"role": "user", "content": "init"}],
+        )
+        await session_store.finish_run(s, (await session_store.list_runs(s, fixed_sid))[0].id, "completed")
+
+    watcher = asyncio.create_task(_wait_bg_terminal())
+    _, run_id = await rm.start_run(user.id, agent.id, fixed_sid, "查 PubChem")
+    events = [ev async for _, ev in rm.subscribe(run_id)]
+    await watcher
+    await tm.wait_all_idle(timeout=2.0)
+
+    # 第 3 轮(turn 2)在同一个 Run 内直接收到了 codemode 的 task_result,无额外 task_wakeup run
+    assert len(llm.requests) == 3
+    last_msg = llm.requests[2][-1]
+    assert last_msg["role"] == "user" and last_msg["subtype"] == "task_result"
+    items = json.loads(last_msg["content"])["tasks"]
+    assert len(items) == 1 and items[0]["tool"] == "codemode" and items[0]["status"] == "completed"
+    assert any(isinstance(ev, TaskResultEvent) and ev.wakeup is False for ev in events)
+    async with session_factory() as s:
+        runs = await session_store.list_runs(s, fixed_sid)
+    assert len(runs) == 2  # init + 当前 run,未多余唤醒
 
 
 # 场景 11:手动终止与服务重启中断均不主动唤醒,且在用户下次发消息时同事务前置静默回执且仅投递一次
@@ -1077,8 +1172,10 @@ async def test_max_turns_exceeded_cancels_background_tasks_and_suppresses_wakeup
             bg_cancelled = True
             raise
 
+    release_quick = asyncio.Event()
+
     async def quick_bg(_args):
-        await asyncio.sleep(0.05)
+        await release_quick.wait()
         quick_finished.set()
         return {"ok": True}
 
@@ -1094,8 +1191,9 @@ async def test_max_turns_exceeded_cancels_background_tasks_and_suppresses_wakeup
                 yield ToolCallDelta(1, "c_endless", "endless_bg", "{}")
                 yield Finish("tool_calls")
             else:
-                if self.calls == 2:
-                    # 等 quick_bg 在 run 仍忙时落库 completed,验证 max_turns 后也不会被 on_session_idle 唤醒
+                if self.calls == 3:
+                    # 在最后一轮(已过本轮 before_request)放行 quick_bg 落库 completed,验证 max_turns 失败后不会被 on_session_idle 唤醒
+                    release_quick.set()
                     await quick_finished.wait()
                     await asyncio.sleep(0.05)
                 # 后续轮次持续调工具直到撞穿 max_turns=3

@@ -4,7 +4,7 @@ from server.a2a.client import stream_agent_task
 from server.auth.jwt import issue_a2a_token
 from server.tools.dispatcher import ExecutionContext, Tool, current_tool_meta_cb
 
-A2A_BACKGROUND_TIMEOUT = 5.0
+A2A_BACKGROUND_TIMEOUT = 15.0
 
 
 def render_orchestration_section(targets: list[dict] | tuple[dict, ...]) -> str:

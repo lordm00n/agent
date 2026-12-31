@@ -303,8 +303,8 @@ async def test_subagent_quota_enforced_across_runs_and_per_origin_run(session_fa
             )
 
 
-# 场景 4:忙时同事务领取只取 sub_agent 的 completed/failed,不抢 bash 也不吞 cancelled
-async def test_deliver_subagent_results_in_tx_only_claims_completed_and_failed(session_factory):
+# 场景 4:忙时同事务领取所有 completed/failed 后台任务(含 sub_agent/bash),不吞 cancelled 也不提前抢 running
+async def test_deliver_task_results_in_tx_claims_all_completed_and_failed_tasks(session_factory):
     user, agent, sess, run = await _seed_run(session_factory, username="u_deliver")
     async with session_factory() as s:
         t_ok = await task_store.create_task(
@@ -322,26 +322,33 @@ async def test_deliver_subagent_results_in_tx_only_claims_completed_and_failed(s
             origin_run_id=run.id, tool_call_id="c3", tool_name="bash",
             args={"command": "echo hi"},
         )
+        t_running = await task_store.create_task(
+            s, session_id=sess.id, user_id=user.id, agent_id=agent.id,
+            origin_run_id=run.id, tool_call_id="c4", tool_name="codemode",
+            args={"code": "return 1"},
+        )
         await task_store.finish_task(s, t_ok.id, status="completed", result='{"subagent_id":"s1","output":"ok"}')
         await task_store.finish_task(s, t_cancel.id, status="cancelled", error="cancelled by user")
-        await task_store.finish_task(s, t_bash.id, status="completed", result='{"exit_code":0}')
+        await task_store.finish_task(s, t_bash.id, status="failed", error="exit 1")
 
     async with session_factory() as s:
-        msgs, claimed = await msg_store.deliver_subagent_results_in_tx(
+        msgs, claimed = await msg_store.deliver_task_results_in_tx(
             s,
             session_id=sess.id,
             run_id=run.id,
             owner_instance_id="inst-1",
             pack_messages=lambda rows: [task_result_message(rows)],
         )
-    assert [t.id for t in claimed] == [t_ok.id]
+    assert {t.id for t in claimed} == {t_ok.id, t_bash.id}
     assert len(msgs) == 1 and msgs[0].subtype == "task_result"
 
     async with session_factory() as s:
         assert (await task_store.get_task(s, t_ok.id)).notice_delivered is True
         assert (await task_store.get_task(s, t_ok.id)).wakeup_run_id == run.id
+        assert (await task_store.get_task(s, t_bash.id)).notice_delivered is True
+        assert (await task_store.get_task(s, t_bash.id)).wakeup_run_id == run.id
         assert (await task_store.get_task(s, t_cancel.id)).notice_delivered is False
-        assert (await task_store.get_task(s, t_bash.id)).notice_delivered is False
+        assert (await task_store.get_task(s, t_running.id)).notice_delivered is False
 
 
 # 场景 5:新建不传 skills/tools 时 sessions.meta 为 NULL;传入(含 [])时写入 sessions.meta(不写 background_tasks.meta),追问不传复用、显式传新值覆盖并沿用

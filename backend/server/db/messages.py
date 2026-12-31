@@ -110,7 +110,7 @@ async def append_message(
     return row
 
 
-async def deliver_subagent_results_in_tx(
+async def deliver_task_results_in_tx(
     session: AsyncSession,
     *,
     session_id: str,
@@ -133,7 +133,7 @@ async def deliver_subagent_results_in_tx(
         if owner_instance_id is not None and run.owner_instance_id != owner_instance_id:
             raise RunInactive(None)
 
-        claimed = await task_store.list_undelivered_subagent_results(session, session_id)
+        claimed = await task_store.list_undelivered_task_results(session, session_id)
         if not claimed:
             return [], []
 
@@ -146,7 +146,7 @@ async def deliver_subagent_results_in_tx(
         session.add_all(written)
         ok = await task_store.stage_mark_delivered(session, session_id, [t.id for t in claimed], run_id)
         if not ok:
-            raise SessionBusy("Subagent task results changed; retry delivery.")
+            raise SessionBusy("Background task results changed; retry delivery.")
     return written, claimed
 
 

@@ -160,7 +160,7 @@ async def test_subagent_async_dispatch_busy_inject_and_idle_wakeup(session_facto
                     # 给 watcher 一点时间把 A 的终局写进 DB
                     for _ in range(50):
                         async with session_factory() as s:
-                            rows = await task_store.list_undelivered_subagent_results(s, sid_holder[0])
+                            rows = await task_store.list_undelivered_task_results(s, sid_holder[0])
                         if rows:
                             break
                         await asyncio.sleep(0.02)

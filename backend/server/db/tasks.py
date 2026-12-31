@@ -402,13 +402,12 @@ async def list_run_tasks_to_stop(session: AsyncSession, session_id: str, origin_
     return list(rows)
 
 
-async def list_undelivered_subagent_results(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
-    """忙时安全点专用:仅查本会话未投递且已 completed/failed 的 sub_agent 任务。"""
+async def list_undelivered_task_results(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
+    """忙时安全点专用:查本会话所有未投递且已 completed/failed 的后台任务(不含 cancelled/interrupted 静默终局)。"""
     rows = await session.scalars(
         select(BackgroundTask)
         .where(
             BackgroundTask.session_id == session_id,
-            BackgroundTask.tool_name == "sub_agent",
             BackgroundTask.status.in_(("completed", "failed")),
             BackgroundTask.notice_delivered.is_(False),
         )
