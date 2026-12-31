@@ -1,8 +1,8 @@
 """图片魔数校验、防解压炸弹、等比缩放与 GIF RGBA 合成去重抽帧(Pillow 纯函数)。"""
 
-from dataclasses import dataclass
 import hashlib
 import io
+from dataclasses import dataclass
 
 from PIL import Image, ImageChops, ImageOps, ImageStat, UnidentifiedImageError
 
@@ -64,7 +64,8 @@ def _encode_image(img: Image.Image, fmt: str) -> bytes:
     elif fmt == "WEBP":
         img.save(buf, format="WEBP", quality=85)
     else:
-        img.save(buf, format="PNG", optimize=True)
+        # PNG 仍无损;避免每次看图都做最高压缩级别的搜索。
+        img.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
 
 
@@ -79,21 +80,13 @@ def normalize_static_image(raw: bytes, *, max_edge: int = MAX_IMAGE_EDGE) -> Nor
         fmt = (img.format or "").upper()
         if fmt not in _STATIC_FORMATS:
             raise ImageValidationError("仅支持 PNG、JPEG 或 WebP 静态图片")
-        img.load()
-        img = ImageOps.exif_transpose(img)
-        if fmt == "JPEG":
-            converted = img.convert("RGB")
-            out_fmt = "JPEG"
-        elif _has_alpha(img):
-            converted = img.convert("RGBA")
-            out_fmt = fmt
-        else:
-            converted = img.convert("RGB")
-            out_fmt = fmt
+        ImageOps.exif_transpose(img, in_place=True)  # 内部先 load;常见 RGB 截图无需两次整图拷贝
+        mode = "RGBA" if fmt != "JPEG" and _has_alpha(img) else "RGB"
+        converted = img if img.mode == mode else img.convert(mode)
         if max(converted.size) > max_edge:
             converted.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-        out = _encode_image(converted, out_fmt)
-        media_type, ext = _STATIC_FORMATS[out_fmt]
+        out = _encode_image(converted, fmt)
+        media_type, ext = _STATIC_FORMATS[fmt]
         return NormalizedImage(
             data=out,
             media_type=media_type,
@@ -128,16 +121,16 @@ def validate_gif_upload(raw: bytes) -> NormalizedImage:
         img.close()
 
 
+def has_gif_header(raw: bytes) -> bool:
+    """只做分流,格式、字节数和像素仍由 _open_checked 和解码器校验。"""
+    return raw.startswith((b"GIF87a", b"GIF89a"))
+
+
 def normalize_uploaded_image(raw: bytes, *, max_edge: int = MAX_IMAGE_EDGE) -> NormalizedImage:
     """统一上传入口:静态图缩放规范化,GIF 校验后原样持久化供预览与抽帧。"""
-    img = _open_checked(raw)
-    fmt = (img.format or "").upper()
-    img.close()
-    if fmt == "GIF":
+    if has_gif_header(raw):
         return validate_gif_upload(raw)
-    if fmt in _STATIC_FORMATS:
-        return normalize_static_image(raw, max_edge=max_edge)
-    raise ImageValidationError("仅支持 PNG、JPEG、WebP 或 GIF 图片格式")
+    return normalize_static_image(raw, max_edge=max_edge)
 
 
 def _frame_diff(prev_thumb: Image.Image, cur_thumb: Image.Image) -> float:
@@ -166,52 +159,57 @@ def extract_gif_keyframes(
     try:
         if (img.format or "").upper() != "GIF":
             raise ImageValidationError("输入不是 GIF 图片")
-        n_frames = min(getattr(img, "n_frames", 1), _MAX_GIF_SCAN_FRAMES)
-        # 逐帧顺序 seek 并合成 RGBA,避免增量/局部 disposal 帧产生残影
-        all_frames: list[tuple[float, Image.Image]] = []
-        t_ms = 0
-        for idx in range(n_frames):
-            img.seek(idx)
-            rgba = img.convert("RGBA")
-            all_frames.append((t_ms / 1000.0, rgba))
-            dur = img.info.get("duration", 100)
-            t_ms += dur if isinstance(dur, (int, float)) and dur > 0 else 100
-        total_sec = t_ms / 1000.0
+        return _sample_gif(img, target_n, start_sec, end_sec, max_edge)
     finally:
         img.close()
 
-    # 按时间窗筛选候选帧;若窗口内无帧则取最接近 start_sec 的单帧兜底
-    in_window = [
-        (t, fr)
-        for t, fr in all_frames
-        if (start_sec is None or t >= start_sec - 1e-6) and (end_sec is None or t <= end_sec + 1e-6)
-    ]
-    if not in_window:
-        anchor = start_sec if start_sec is not None else 0.0
-        in_window = [min(all_frames, key=lambda item: abs(item[0] - anchor))]
 
-    # 64x64 灰度帧差去重,保留变化分数供关键帧挑选
-    unique: list[tuple[float, Image.Image, float]] = []
+def _sample_gif(img, target_n, start_sec, end_sec, max_edge):
+    # Pillow 的 n_frames 会预扫完整文件。顺序合成时直接计时、去重,候选只保留时间/帧号/分数。
+    times: list[float] = []
+    unique: list[tuple[float, int, float]] = []
+    retained: dict[int, Image.Image] = {}
+    remaining_pixels = MAX_DECODE_PIXELS
     prev_thumb: Image.Image | None = None
-    for t, fr in in_window:
-        thumb = fr.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
-        if prev_thumb is None:
-            unique.append((t, fr, 0.0))
+    last = None
+    t_ms = 0
+    for idx in range(_MAX_GIF_SCAN_FRAMES):
+        try:
+            img.seek(idx)
+        except EOFError:
+            break
+        pixels = img.width * img.height
+        if pixels > MAX_DECODE_PIXELS:
+            raise ImageValidationError("GIF 帧分辨率超出像素限制")
+        img.load()
+        t = t_ms / 1000.0
+        times.append(t)
+        dur = img.info.get("duration", 100)
+        t_ms += dur if isinstance(dur, (int, float)) and dur > 0 else 100
+        if (start_sec is not None and t < start_sec - 1e-6) or (end_sec is not None and t > end_sec + 1e-6):
+            continue
+        rgba = img.convert("RGBA")
+        thumb = rgba.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
+        score = _frame_diff(prev_thumb, thumb) if prev_thumb is not None else 0.0
+        last = (t, idx, score)
+        if prev_thumb is None or score >= _MIN_GIF_FRAME_DIFF:
+            unique.append(last)
             prev_thumb = thumb
-        else:
-            score = _frame_diff(prev_thumb, thumb)
-            if score >= _MIN_GIF_FRAME_DIFF:
-                unique.append((t, fr, score))
-                prev_thumb = thumb
-    # 窗口末帧若被去重但与首帧时间不同,保留末帧方便呈现终态
-    if len(in_window) > 1 and unique[-1][0] != in_window[-1][0]:
-        last_t, last_fr = in_window[-1]
-        last_thumb = last_fr.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
-        last_score = _frame_diff(prev_thumb, last_thumb) if prev_thumb is not None else 0.0
-        if last_score >= 0.3:
-            unique.append((last_t, last_fr, last_score))
+            # 短动画一次解码即可;超过约 64 MiB 时只对最终入选帧重新 seek,不持有 600 张大图。
+            if pixels <= remaining_pixels:
+                retained[idx] = rgba
+                remaining_pixels -= pixels
+    total_sec = t_ms / 1000.0
+    if not unique:
+        anchor = start_sec or 0.0
+        nearest = min(range(len(times)), key=lambda i: abs(times[i] - anchor))
+        unique.append((times[nearest], nearest, 0.0))
+    elif last and unique[-1][1] != last[1] and last[2] >= 0.3:
+        unique.append(last)  # 窗口末帧保留微小但可见的变化
 
-    if len(unique) <= target_n:
+    if target_n == 1:
+        chosen = unique[:1]
+    elif len(unique) <= target_n:
         chosen = unique
     else:
         chosen_idx: set[int] = {0, len(unique) - 1}
@@ -239,8 +237,11 @@ def extract_gif_keyframes(
 
     results: list[NormalizedImage] = []
     total_selected = len(chosen)
-    for rank, (t, fr, _score) in enumerate(chosen, start=1):
-        out_img = fr.copy()
+    for rank, (t, idx, _score) in enumerate(chosen, start=1):
+        out_img = retained.pop(idx, None)
+        if out_img is None:
+            img.seek(idx)
+            out_img = img.convert("RGBA")
         if max(out_img.size) > max_edge:
             out_img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         # 若无有效透明像素,转 RGB 缩小 PNG 体积
@@ -261,7 +262,7 @@ def extract_gif_keyframes(
         )
 
     meta = {
-        "total_frames": n_frames,
+        "total_frames": len(times),
         "duration_sec": round(total_sec, 2),
         "selected_frames": total_selected,
         "window_start_sec": round(start_sec, 2) if start_sec is not None else 0.0,

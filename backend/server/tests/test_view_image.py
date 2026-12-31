@@ -1,7 +1,10 @@
 """view_image 工具、web_extract 图片提示、双轨路由与 agent_loop 附件透传测试。"""
 
+import asyncio
 import io
 import json
+from dataclasses import replace
+from unittest.mock import Mock
 
 import httpx
 from PIL import Image, ImageDraw
@@ -123,6 +126,95 @@ async def test_view_image_mutex_args_and_workspace_path(tmp_path, session_factor
     assert outcome.attachments[0]["height"] == 640
     assert "data:image/" not in json.dumps(outcome.value)
     assert await storage.exists(outcome.attachments[0]["storage_key"])
+
+
+# 常用 path:首次只打开一次,同一内容并发/重复查看只存一次;同路径换图、换会话不得命中旧引用。
+async def test_repeated_static_path_checks_content_and_ownership(tmp_path, session_factory, monkeypatch):
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path))
+    raw = _png_bytes()
+    await ws.write_bytes("shot.png", raw)
+    storage = MemoryObjectStorage()
+    ctx = ExecutionContext(
+        user_id="u", session_id="s", workspace=ws, session_factory=session_factory,
+        attachment_store=AttachmentStore(storage), model_supports_image=True,
+    )
+    tool = make_view_image_tool(ctx)
+    view = tool.fn
+    opened = Mock(wraps=Image.open)
+    monkeypatch.setattr(Image, "open", opened)
+    args = {"path": "shot.png"}
+    a, b = await asyncio.gather(view(args), view(args))
+    assert a.attachments == b.attachments == (await view(args)).attachments
+    assert len(storage.objects) == 1 and opened.call_count == 1
+    assert (await make_view_image_tool(replace(ctx, session_id="other")).fn(args)).attachments != a.attachments
+    await ws.write_bytes("shot.png", _png_bytes(color=(200, 90, 30)))
+    c = await view(args)
+    assert c.attachments != a.attachments
+    with Image.open(io.BytesIO(storage.objects[c.attachments[0]["storage_key"]])) as img:
+        assert img.getpixel((0, 0)) == (200, 90, 30)
+    await ws.delete_file("shot.png")
+    disp = ToolDispatcher(ctx)
+    disp.register(tool)
+    assert not (await disp.dispatch("view_image", args)).ok
+
+
+# GIF:上传有界并发,反序完成不影响标签和图片顺序;任一失败先收完所有上传,不建半批 DB 记录。
+async def test_gif_uploads_overlap_keep_order_and_drain_failure(tmp_path, session_factory, monkeypatch):
+    from server.attachments.image_ops import extract_gif_keyframes
+
+    raw = _gif_bytes()
+    frames, _ = extract_gif_keyframes(raw, max_frames=5)
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path))
+    await ws.write_bytes("demo.gif", raw)
+    storage = MemoryObjectStorage()
+    ctx = ExecutionContext(
+        user_id="u", session_id="s", workspace=ws, session_factory=session_factory,
+        attachment_store=AttachmentStore(storage), model_supports_image=True,
+    )
+    active = peak = 0
+    fail = False
+    put = storage.put
+
+    async def upload(key, data):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            if fail and data == frames[1].data:
+                raise OSError("S3 unavailable")
+            await asyncio.sleep(0.01 if data == frames[0].data else 0)
+            await put(key, data)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(storage, "put", upload)
+    disp = ToolDispatcher(ctx)
+    disp.register(make_view_image_tool(ctx))
+    result = await disp.dispatch("view_image", {"path": "demo.gif", "max_frames": 5})
+    assert result.ok and 1 < peak <= 4
+    assert [(r["label"], storage.objects[r["storage_key"]]) for r in result.attachments] == [
+        (f.label, f.data) for f in frames
+    ]
+    fail = True
+    monkeypatch.setattr(att_store, "create_attachments_batch", Mock(side_effect=AssertionError("partial commit")))
+    failed = await disp.dispatch("view_image", {"path": "demo.gif", "max_frames": 4})
+    assert not failed.ok and "S3 unavailable" in failed.error and active == 0
+    att_store.create_attachments_batch.assert_not_called()
+
+
+# 纯文本兜底:复用持久化后的静图,但每个新问题必须重新调用 vision_model。
+async def test_repeat_path_reuses_image_not_vision_prompt(tmp_path, session_factory):
+    ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path))
+    await ws.write_bytes("shot.png", _png_bytes())
+    llm, storage = _FakeVisionLLM(), MemoryObjectStorage()
+    view = make_view_image_tool(ExecutionContext(
+        user_id="u", session_id="s", workspace=ws, session_factory=session_factory,
+        attachment_store=AttachmentStore(storage), llm=llm, settings=_settings(main_vision=False, vision_model="vl"),
+    )).fn
+    a = await view({"path": "shot.png", "prompt": "标题?"})
+    b = await view({"path": "shot.png", "prompt": "金额?"})
+    assert a.attachments == b.attachments and len(storage.objects) == 1
+    assert [(model, messages[-1]["content"]) for model, messages in llm.calls] == [("vl", "标题?"), ("vl", "金额?")]
 
 
 # URL 抓取安全与 GIF 关键帧:拦截私网 SSRF 与 blocked_urls,公网 GIF 抽帧带时间戳并入库
@@ -291,8 +383,8 @@ async def test_agent_loop_propagates_tool_attachments_and_event_serialization(tm
 
 # 回归测试:当 ctx.llm 是绑定纯文本主模型的 _BoundModelClient 时,view_image 必须经 for_model 切到 vision_model 并发送真实 image_url 而非占位文本
 async def test_view_image_switches_from_bound_text_client_to_vision_model(tmp_path, session_factory, monkeypatch):
-    from types import SimpleNamespace as NS
     from server.llm.openai_client import OpenAIClient
+    from server.tests.test_llm_client import FakeStream, _text_chunk
 
     ws = SandboxWorkspace(LocalWorkspaceBackend(tmp_path), root="/workspace")
     storage = MemoryObjectStorage()
@@ -310,14 +402,9 @@ async def test_view_image_switches_from_bound_text_client_to_vision_model(tmp_pa
 
     captured = {}
 
-    class _Stream:
-        async def __aiter__(self):
-            yield NS(choices=[NS(delta=NS(content="画面是示例问题列表", tool_calls=None), finish_reason=None)], usage=None)
-            yield NS(choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason="stop")], usage=None)
-
     async def fake_create(**kw):
         captured.update(kw)
-        return _Stream()
+        return FakeStream([_text_chunk("画面是示例问题列表"), _text_chunk(None, "stop")])
 
     monkeypatch.setattr(root_client._client.chat.completions, "create", fake_create)
 

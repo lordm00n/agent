@@ -177,8 +177,8 @@ export async function fetchSessions(agentId?: string): Promise<SessionSummary[]>
 }
 
 /** GET /api/v1/sessions/{id}:session + 全部 run(历史重建数据源)。 */
-export async function fetchSessionDetail(id: string): Promise<SessionDetail> {
-  const res = await authedFetch(`/api/v1/sessions/${id}`)
+export async function fetchSessionDetail(id: string, signal?: AbortSignal): Promise<SessionDetail> {
+  const res = await authedFetch(`/api/v1/sessions/${id}`, { signal })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
 }

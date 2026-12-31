@@ -6,6 +6,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
+from itertools import batched
 
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -195,9 +196,6 @@ class BackgroundTaskManager:
         gate = asyncio.Event()
         reg_holder: list[task_store.SubagentRegistration] = []
 
-        async def _on_meta_updated(tid: str, _meta: dict) -> None:
-            await self.notify_task_updated(tid)
-
         async def _run_gated() -> dict:
             await gate.wait()
             reg = reg_holder[0]
@@ -228,7 +226,7 @@ class BackgroundTaskManager:
                 register_state=self._register_subagent_state,
                 unregister_state=self._unregister_subagent_state,
                 is_cancelled=lambda: handle.cancel_requested,
-                on_meta_updated=_on_meta_updated,
+                on_meta_updated=self.notify_task_updates,
             )
 
         coro_task = asyncio.create_task(_run_gated())
@@ -275,15 +273,21 @@ class BackgroundTaskManager:
         gate.set()
         return task_id, final_meta
 
-    async def notify_task_updated(self, task_id: str) -> dict | None:
-        """读取最新任务快照并广播 task_updated(用于子动作刷新与忙时领取后清理后台栏)。"""
-        async with self._factory() as s:
-            row = await task_store.get_task(s, task_id)
-        if row is None:
-            return None
-        payload = serialize_task(row)
-        await self._emit(row.session_id, {"type": "task_updated", "task": payload})
-        return payload
+    async def notify_task_updates(self, rows: list[BackgroundTask]) -> None:
+        """复用刚提交的子动作/投递快照。按原顺序发布,一批只等一次 Redis 往返。"""
+        for group in batched(rows, 32):
+            if self._redis is None or len(group) == 1:
+                for row in group:
+                    await self._emit(row.session_id, {"type": "task_updated", "task": serialize_task(row)})
+                continue
+            try:
+                async with asyncio.timeout(_REDIS_TIMEOUT), self._redis.pipeline(transaction=False) as pipe:
+                    for row in group:
+                        event = {"type": "task_updated", "task": serialize_task(row)}
+                        pipe.publish(f"session:events:{row.session_id}", json.dumps(event, ensure_ascii=False))
+                    await pipe.execute()
+            except (RedisError, OSError):
+                logger.warning("failed to publish task updates for %s", group[0].session_id, exc_info=True)
 
     async def update_meta(self, task_id: str, meta: dict) -> dict | None:
         """持久化后台任务运行期结构化元数据(如 A2A 首帧 contextId),并推 task_updated 会话事件。"""
@@ -327,9 +331,11 @@ class BackgroundTaskManager:
             return
         if status == "interrupted":
             return
-        await self._emit(handle.session_id, {"type": "task_finished", "task": task_payload})
-        if not handle.suppress_wakeup:
-            await self._try_wakeup(handle.session_id)
+        finished = {"type": "task_finished", "task": task_payload}
+        if handle.suppress_wakeup:
+            await self._emit(handle.session_id, finished)
+        else:
+            await self._try_wakeup(handle.session_id, finished=finished)
 
     async def _finish(self, task_id: str, status: str, result: str | None, error: str | None) -> dict | None:
         """工具只执行一次。写库断线时保留结果并退避重试,不占用其他任务的写锁。"""
@@ -349,14 +355,23 @@ class BackgroundTaskManager:
                 delay = min(2 * delay, 2) if delay else 0.1
                 await asyncio.sleep(delay)
 
-    async def _try_wakeup(self, session_id: str) -> str | None:
-        if self._shutting_down or self._wakeup_fn is None:
-            return None
-        try:
-            run_id = await self._wakeup_fn(session_id)
-        except Exception:
-            logger.exception("wakeup run failed to start for session %s", session_id)
-            return None
+    async def _try_wakeup(self, session_id: str, *, finished: dict | None = None) -> str | None:
+        # 完成已落库,通知和准备可以重叠;wakeup_run_started 仍在 task_finished 之后。
+        async with asyncio.TaskGroup() as tg:
+            if finished is not None:
+                tg.create_task(self._emit(session_id, finished))
+            if self._shutting_down or self._wakeup_fn is None:
+                return None
+            try:
+                if finished is None:
+                    # 普通 Run 结束绝大多数没有积压,无需争抢下一轮的会话租约。
+                    async with self._factory() as s:
+                        if not await task_store.has_wakeup(s, session_id):
+                            return None
+                run_id = await self._wakeup_fn(session_id)
+            except Exception:
+                logger.exception("wakeup run failed to start for session %s", session_id)
+                return None
         if run_id:
             await self._emit(session_id, {"type": "wakeup_run_started", "session_id": session_id, "run_id": run_id})
         return run_id

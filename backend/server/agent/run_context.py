@@ -2,6 +2,7 @@
 
 import json
 import logging
+from itertools import groupby
 
 from server.agent import compaction as comp
 from server.agent.context import pack_task_result_messages, repair_run_messages, task_result_item
@@ -9,7 +10,6 @@ from server.agent.events import CompactionEndEvent, CompactionStartEvent, TaskRe
 from server.agent.run_state import RunState
 from server.db import compactions as comp_store
 from server.db import messages as msg_store
-from server.db import sessions as store
 from server.llm.openai_client import Finish, TextDelta
 from server.telemetry import trace_compaction
 
@@ -22,26 +22,20 @@ async def history_view(s, session_id: str):
     返回 (messages, seqs, latest_compaction);摘要以一条 user 消息置于最前,
     修补占位与摘要的 seq 为 None,真实消息带各自 DB seq 供压缩对齐。
     """
-    rows = await msg_store.list_session_messages(s, session_id)
-    runs = await store.list_runs(s, session_id)
     latest = await comp_store.latest_compaction(s, session_id)
-    boundary = 0
-    if latest is not None:
-        if latest.boundary_seq > (rows[-1].seq if rows else 0):
-            logger.warning("ignore compaction %s: boundary beyond history in session %s", latest.id, session_id)
-            latest = None
-        else:
-            boundary = latest.boundary_seq
+    rows = await msg_store.history_rows(s, session_id, latest.boundary_seq if latest else 0)
+    if rows is None:
+        logger.warning("ignore compaction %s: boundary beyond history in session %s", latest.id, session_id)
+        latest = None
+        rows = await msg_store.history_rows(s, session_id, 0)
     history: list = []
     seqs: list = []
-    for run in runs:
-        run_rows = [r for r in rows if r.run_id == run.id and r.seq > boundary]
-        if not run_rows:
-            continue
+    for (run_id, status), group in groupby(rows, key=lambda row: (row[0].run_id, row[1])):
+        run_rows = [row for row, _ in group]
         dicts = [msg_store.message_to_dict(r) for r in run_rows]
-        repaired = repair_run_messages(dicts, run.status)
+        repaired = repair_run_messages(dicts, status)
         if repaired is None:
-            logger.warning("skip damaged run %s in session %s context", run.id, session_id)
+            logger.warning("skip damaged run %s in session %s context", run_id, session_id)
             continue
         seq_by_obj = {id(d): r.seq for d, r in zip(dicts, run_rows)}
         history.extend(repaired)
@@ -107,8 +101,7 @@ class RunContext:
             TaskResultEvent(tasks=[task_result_item(t) for t in claimed], wakeup=False),
         )
         if self._task_manager is not None:
-            for t in claimed:
-                await self._task_manager.notify_task_updated(t.id)
+            await self._task_manager.notify_task_updates(claimed)
 
     async def before_request(self, messages: list) -> None:
         """先在安全点领取已终局后台任务回执,再按阈值做上下文压缩。"""
@@ -119,9 +112,10 @@ class RunContext:
             return
         prefix_len = 1 if messages and messages[0].get("role") == "system" else 0
         retained_start = prefix_len + (1 if state.summary is not None else 0)
-        async with self._factory() as s:
-            rows = await msg_store.list_session_messages(s, state.session_id)
-        usage_by_seq = {r.seq: (r.usage_tokens, r.created_at) for r in rows if r.usage_tokens}
+        usage_by_seq = {}
+        if any(m["role"] == "assistant" for m in messages):
+            async with self._factory() as s:
+                usage_by_seq = await msg_store.usage_by_seq(s, state.session_id, state.boundary_seq)
         registry = self._registry
         tools_tokens = comp.estimate_text(json.dumps(registry.schemas(), ensure_ascii=False)) if registry is not None else 0
         tokens = comp.estimate_context_tokens(
@@ -141,9 +135,11 @@ class RunContext:
             with trace_compaction(
                 session_id=state.session_id, run_id=state.run_id, tokens_before=tokens, boundary_seq=candidate,
             ):
-                segment = [
-                    msg_store.message_to_dict(r) for r in rows if state.boundary_seq < r.seq <= candidate
-                ]
+                async with self._factory() as s:
+                    rows = await msg_store.list_session_messages(
+                        s, state.session_id, after_seq=state.boundary_seq, through_seq=candidate,
+                    )
+                segment = [msg_store.message_to_dict(r) for r in rows]
                 summary = await self._generate_summary(state.summary, segment)
                 async with self._run_write(state) as s:
                     row = await comp_store.append_compaction(

@@ -154,6 +154,14 @@ async def get_run(session: AsyncSession, run_id: str) -> Run | None:
     return await session.get(Run, run_id, populate_existing=True)
 
 
+async def lock_run_owner(session: AsyncSession, run_id: str):
+    """流式发布只需属主和状态;共享锁一直持有到 XADD 完成。"""
+    result = await session.execute(
+        select(Run.status, Run.owner_instance_id).where(Run.id == run_id).with_for_update(read=True)
+    )
+    return result.one_or_none()
+
+
 async def get_owned_run(session: AsyncSession, user_id: str, run_id: str):
     """返回 (run, session);不存在或不属于该用户返回 None(路由统一 404)。"""
     run = await get_run(session, run_id)
@@ -200,16 +208,22 @@ async def resolve_session_origins(session: AsyncSession, sessions: list[ChatSess
 
 async def list_sessions(session: AsyncSession, user_id: str, agent_id: str | None = None):
     """返回 [(session, latest_run, active_run_id, running_task_count)],按 updated_at 倒序(排除隐藏 subagent 子会话)。"""
-    stmt = select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.trigger != "subagent")
+    # 走 (session_id, seq) 的末项,避免每个会话单独取回全部历史 prompt。
+    latest_id = (
+        select(Run.id).where(Run.session_id == ChatSession.id)
+        .order_by(Run.seq.desc()).limit(1).correlate(ChatSession).scalar_subquery()
+    )
+    stmt = (
+        select(ChatSession, Run).outerjoin(Run, Run.id == latest_id)
+        .where(ChatSession.user_id == user_id, ChatSession.trigger != "subagent")
+    )
     if agent_id:
         stmt = stmt.where(ChatSession.agent_id == agent_id)
     result = await session.execute(stmt.order_by(ChatSession.updated_at.desc(), ChatSession.id))
-    sessions = list(result.scalars())
-    running_counts = await task_store.count_running_by_session(session, [s.id for s in sessions])
+    sessions = result.all()
+    running_counts = await task_store.count_running_by_session(session, [s.id for s, _ in sessions])
     rows = []
-    for sess in sessions:
-        runs = await list_runs(session, sess.id)
-        latest = runs[-1] if runs else None
+    for sess, latest in sessions:
         active_id = latest.id if latest is not None and latest.status == "running" else None
         rows.append((sess, latest, active_id, running_counts.get(sess.id, 0)))
     return rows

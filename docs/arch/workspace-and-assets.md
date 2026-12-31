@@ -48,7 +48,7 @@ flowchart TB
 - **复用与重建判定**：
   1. 若 `sandbox_bindings` 中的 `host_path` / `workspace_path` 与当前配置不符（挂载变更），先 `release(session_id)` 丢弃旧句柄直接新建。
   2. 命中进程内 `_handles` 缓存且 DB 中的 `provider_sandbox_id` 未变、且 `is_healthy()` 为真 → 复用。
-  3. 未命中或缓存已换新 ID → 用 DB `provider_sandbox_id` 调 `Sandbox.connect` + `is_healthy()`；失败或不健康则关闭旧客户端，按同一 `host_path` 调 `Sandbox.create` 重挂重建（实例换新，文件不丢）。
+  3. 未命中或缓存已换新 ID → 用 DB `provider_sandbox_id` 调 `Sandbox.connect`。OpenSandbox SDK 1.2 默认已等待 execd 就绪，重连不再紧接着重复探活；失败或取消由 SDK 关闭临时 transport，只有失败时按同一 `host_path` 调 `Sandbox.create` 重挂重建，取消则中止。
 - **有界缓存与 `SandboxHandle.lease()`**：缓存受 `sandbox.handle_cache_size`（默认 128）与 `sandbox.handle_idle_seconds`（默认 300s）限制，按插入顺序 LRU 优先淘汰空闲项。准备阶段、运行中 Run、转后台工具、SubAgent 分别进入 `handle.lease()` 递增 `users` 计数；被淘汰或停机 `close()` 只标记 `retired=True`，由**最后一个归还者**关闭本机客户端——且**只 `close()` 本机客户端，绝不 `kill()` 远端沙箱**。远端实例回收统一由 OpenSandbox 服务端 `sandbox.idle_timeout_seconds`（默认 1800s）控制。
 
 ### 2.2 OpenSandbox 挂载与多节点持久化
@@ -60,6 +60,8 @@ flowchart TB
 ## 3. Skills 中央库与 Run 前同步
 
 权威分工：**MySQL 管元数据与版本关系，S3 对象存储管文件本体，沙箱内 `.agents/skills/.managed-skills.json` 是会话实际注入态真源**（`session_skill_states` 表只是镜像）。
+
+普通请求和任务唤醒共用准备流程：在会话租约和沙箱借用期内并行执行「同步 Skills → 扫描 catalog」与 `AGENTS.md` 同步。每轮重新读工作区；失败或取消时先收束并发协程再归还句柄。绑定与清单镜像在验租后随建 Run 一起提交，已有会话先锁父行；工作区和 S3 不参与数据库回滚。
 
 ```mermaid
 sequenceDiagram
@@ -84,13 +86,14 @@ sequenceDiagram
         RM-->>WS: 无变化，跳过下载与写入
     else 有增删改
         RM->>WS: 仅删除已解绑的受管目录（保留未受管手工目录）
-        RM->>S3: 下载变更 skill 的 artifact.tar.gz 并校验 artifact + 逐文件 SHA-256
-        RM->>WS: 写 .staging-{name} → 替换目标目录 → 最后写 .managed-skills.json
-        RM->>DB: upsert session_skill_states 镜像
+        RM->>S3: 每批至多 4 个变更 Skill，下载并校验 artifact + 逐文件 SHA-256
+        RM->>WS: 批写 .staging-{name} → 整目录移动替换 → 全部成功才写 .managed-skills.json
     end
-    RM->>WS: scan_workspace_catalog 扫描生成本 Run SkillCatalog 快照
+    RM->>WS: scan_workspace_catalog 按路径筛选叶目录，每批至多 8 个并发读，按路径顺序去重
+    RM->>DB: 随建 Run 提交 sandbox_bindings 和 session_skill_states 镜像
 ```
 
+- **远端批写**：`SandboxWorkspace.write_files` 先对所有路径执行根目录围栏校验；OpenSandbox 按父目录去重，分批调用 `create_directories`、`write_files`（每批至多 64 项），用 `move_files` 移动同级 staging 目录。工作区清单未变时仍扫描手工与受管 Skill，不用 DB 镜像替代沙箱内容。
 - **运行时注入与调用**：`system_prefix()` 将 `SkillCatalog` 渲染为 `<skills>` 提示段；用户消息中的 `/skill:<name>` 命令在建 Run 前由 `skills/expand.py:expand_skill_commands` 展开；模型也可通过 `skill` 工具按名称加载正文或读取该 skill 目录内资源文件（路径围栏限制在对应 `skill.root` 内）。
 - **并发编辑冲突**：`SkillDraft` 启用 SQLAlchemy `version_id_col = revision`，并发保存/删除/发布命中 `StaleDataError` 返回 409，前端保留本地修改提示刷新合并。
 
@@ -100,9 +103,10 @@ sequenceDiagram
 
 - **三方角色**：S3 `agents/{agent_id}/{sha256}/AGENTS.md` 是内容真源；MySQL `agents.agents_md_hash` 是当前发布指针；沙箱 `/workspace/AGENTS.md` 是模型可直接读改的工作副本，受管状态由 `.agents/.managed-agents-md.json` marker 标记。
 - **Run 前注入（`sync_down`）**：
+  - 并行读取 DB 指针与工作副本。下行和回写都用一次远端 `test -e` 批探测 marker 和正文，再并发读取存在的文件；命令失败或返回不完整不能推断文件已删除。
   - 若本地副本相对 marker 存在未提交改动（上轮回写失败留下的脏副本），先执行一次 `sync_up` 补交；
   - 若沙箱已有未受管同名项目文件（`marker is None`），不覆盖项目文件，系统提示词仍使用远端正文；
-  - 其余情况按远端 hash 拉取正文写入 `/workspace/AGENTS.md` 并刷新 marker，记录本轮基线 `base_hash` 与远端 `remote_hash`。
+  - 本地内容哈希已匹配就不下载，否则按远端 hash 拉取正文写入 `/workspace/AGENTS.md` 并刷新 marker。直接返回本轮正文、基线 `base_hash` 与同步时的 `remote_hash`（含补交结果），不再用同步后另一次查询推进基线。
 - **Run 结束回写（`sync_up`）**：在 `RunManager._do_finish_and_publish` 翻库终局与摘注册表**之前**执行（避免下一 Run 抢跑）。仅当本地内容相对 `base_hash` 有变化（且非未受管遮蔽文件）时，先 `put_verified` 上传新哈希对象，再对 `agents.agents_md_hash` 执行条件 CAS（期望原 `base_hash` / `remote_hash`）：
   - CAS 成功：刷新 marker，回写完成；
   - CAS 冲突（并发会话或管理页已更新）：先将本沙箱改动保存到 `/workspace/AGENTS.md.conflict`（写冲突副本失败绝不覆盖本地），再把 `/workspace/AGENTS.md` 与 marker 对齐到 DB 当前胜出版；

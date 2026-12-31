@@ -26,7 +26,7 @@ import {
   canSendInConversation,
   createConversation,
   deriveTitle,
-  entriesFromRuns,
+  entriesForDetail,
   formatCascadeCancelNotice,
   resolveAgentForNew,
 } from '@/lib/chat-state'
@@ -44,6 +44,7 @@ import type {
 
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
 const isTerminal = (e: SseEvent) => TERMINAL.has(e.type)
+const RUN_SUBSCRIPTION_DELAYS = [0, 250, 750, 1500]
 
 export function useSessionManager(
   tabActive: boolean,
@@ -86,6 +87,18 @@ export function useSessionManager(
   const activeSessionId = active && !active.isDraft ? active.id : null
 
   useEffect(() => {
+    const streams = subs.current
+    const runs = runBySession.current
+    const details = inFlightDetail.current
+    return () => {
+      for (const controller of streams.values()) controller.abort()
+      streams.clear()
+      runs.clear()
+      details.clear()
+    }
+  }, [])
+
+  useEffect(() => {
     conversationsRef.current = conversations
     activeIdRef.current = activeId
     activeSessionIdRef.current = activeSessionId
@@ -123,6 +136,10 @@ export function useSessionManager(
       const byId = new Map(prev.filter((c) => !c.isDraft).map((c) => [c.id, c]))
       const merged = summaries.map((s) => {
         const old = byId.get(s.id)
+        // 上轮终局触发的列表请求可能在唤醒后才返回,不能把正在接收的下一轮重置为空闲。
+        if (old?.activeRunId && old.activeRunId !== s.active_run_id && subs.current.has(old.activeRunId)) {
+          return old
+        }
         if (!old) {
           return {
             id: s.id,
@@ -185,16 +202,12 @@ export function useSessionManager(
 
   /** 拉详情并按 run 历史重建 entries;同会话并发请求去重,本地正流式订阅同一 run 时保留实时 entries 不被清空。 */
   const loadDetail = useCallback(
-    async (sessionId: string): Promise<RunRecord | null | undefined> => {
+    async (sessionId: string, fresh = false): Promise<RunRecord | null | undefined> => {
       const existing = inFlightDetail.current.get(sessionId)
-      if (existing) return existing
-      const req = (async () => {
-        let detail
-        try {
-          detail = await fetchSessionDetail(sessionId)
-        } catch {
-          return undefined // 已被删除等:列表刷新会收敛,这里不假装有内容
-        }
+      if (existing && !fresh) return existing
+      const signal = fresh ? AbortSignal.timeout(10_000) : undefined
+      const req: Promise<RunRecord | null | undefined> = fetchSessionDetail(sessionId, signal).then((detail) => {
+        if (inFlightDetail.current.get(sessionId) !== req) return null
         const latest = detail.runs[detail.runs.length - 1]
         const running = latest?.status === 'running'
         const bgTasks = detail.background_tasks ?? []
@@ -214,7 +227,8 @@ export function useSessionManager(
           parentAgentName: detail.parent_agent_name !== undefined ? detail.parent_agent_name : c.parentAgentName,
           parentSessionTitle: detail.parent_session_title !== undefined ? detail.parent_session_title : c.parentSessionTitle,
           parentSessionExists: detail.parent_session_exists !== undefined ? detail.parent_session_exists : c.parentSessionExists,
-          entries: streamingSameRun ? c.entries : entriesFromRuns(detail.runs, bgTasks),
+          entries: entriesForDetail(detail.runs, bgTasks, streamingSameRun ? c : undefined),
+          wakeupEntryStart: undefined,
           backgroundTasks: bgTasks,
           runningTaskCount: bgTasks.filter((t) => t.status === 'running').length,
           loaded: true,
@@ -230,8 +244,8 @@ export function useSessionManager(
               : 'interrupted',
         }))
         return latest ?? null
-      })().finally(() => {
-        inFlightDetail.current.delete(sessionId)
+      }, () => inFlightDetail.current.get(sessionId) === req ? undefined : null).finally(() => {
+        if (inFlightDetail.current.get(sessionId) === req) inFlightDetail.current.delete(sessionId)
       })
       inFlightDetail.current.set(sessionId, req)
       return req
@@ -239,49 +253,71 @@ export function useSessionManager(
     [update],
   )
 
-  /** 订阅某个 run 的事件流(重放 + 实时);终局后刷新列表与详情,以 DB 为准。 */
+  const onRunEvent = useCallback((sessionId: string, runId: string, event: SseEvent) => {
+    if (runBySession.current.get(sessionId) !== runId) return
+    update(sessionId, (c) => c.activeRunId === runId ? applyEvent(c, event) : c)
+    if (event.type === 'tool_meta') void refreshList()
+    if (isTerminal(event)) {
+      runBySession.current.delete(sessionId)
+      void refreshList()
+      void loadDetail(sessionId, true)
+    }
+  }, [loadDetail, refreshList, update])
+
+  /** 只重订 GET,不重发 POST。断流后保留订阅登记直到查库完成,避免 running 快照覆盖已显示的增量。 */
   const subscribe = useCallback(
-    (sessionId: string, runId: string) => {
+    function follow(sessionId: string, runId: string, afterSeq = 0) {
       if (subs.current.has(runId)) return
       const controller = new AbortController()
       subs.current.set(runId, controller)
+      runBySession.current.set(sessionId, runId)
+      const current = () => !controller.signal.aborted && runBySession.current.get(sessionId) === runId
       void (async () => {
         try {
-          await subscribeRunEvents(
-            runId,
-            0,
-            (event) => {
-              update(sessionId, (c) => applyEvent(c, event))
-              if (event.type === 'tool_meta') {
-                void refreshList()
-              }
-              if (isTerminal(event)) {
-                runBySession.current.delete(sessionId)
-                void refreshList()
-                void loadDetail(sessionId)
-              }
-            },
-            controller.signal,
-          )
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') return
-          void loadDetail(sessionId) // 订阅断了不猜状态,回 DB 对齐
+          for (const delay of RUN_SUBSCRIPTION_DELAYS) {
+            if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+            if (!current()) return
+            try {
+              await subscribeRunEvents(runId, afterSeq, (event) => {
+                if (!current() || event.seq <= afterSeq) return
+                afterSeq = event.seq
+                onRunEvent(sessionId, runId, event)
+              }, controller.signal)
+            } catch (err) {
+              if (err instanceof Error && err.name === 'AbortError') return
+              // 网络异常与无终局 EOF 共用恢复路径;传输错误不占用 seq。
+            }
+            if (!current()) return
+            const latest = await loadDetail(sessionId, true)
+            if (!current()) return
+            if (latest === undefined) continue
+            if (latest?.status !== 'running') return
+            if (latest.id !== runId) {
+              follow(sessionId, latest.id)
+              return
+            }
+          }
+          update(sessionId, (c) => c.activeRunId !== runId ? c : {
+            ...c, phase: 'interrupted', runStatus: null, compacting: false,
+            entries: [...c.entries, {
+              kind: 'notice', id: crypto.randomUUID(), tone: 'error',
+              content: '生成进度连接已断开，任务可能仍在运行。请检查网络，重新打开会话恢复进度。',
+            }],
+          })
         } finally {
-          subs.current.delete(runId)
+          if (subs.current.get(runId) === controller) subs.current.delete(runId)
+          if (runBySession.current.get(sessionId) === runId) runBySession.current.delete(sessionId)
         }
       })()
     },
-    [loadDetail, refreshList, update],
+    [loadDetail, onRunEvent, update],
   )
 
   /** 打开 session:先按 DB 重建 entries,最新 run 在跑则挂重放订阅续看;返回 latest(undefined 表示加载失败/已删)。 */
   const openSession = useCallback(
     async (sessionId: string) => {
       const latest = await loadDetail(sessionId)
-      if (latest?.status === 'running') {
-        runBySession.current.set(sessionId, latest.id)
-        subscribe(sessionId, latest.id)
-      }
+      if (latest?.status === 'running') subscribe(sessionId, latest.id)
       return latest
     },
     [loadDetail, subscribe],
@@ -604,7 +640,8 @@ export function useSessionManager(
     const resolved = resolveConversationModel(conv).selectedModel
     const localId = conv.id
     let boundId = conv.id // 草稿在 onStart 时换成真实 session id,后续事件按新 id 写回
-    let sawTerminal = false
+    let boundRunId: string | undefined
+    let lastSeq = 0
     const startController = new AbortController()
     startControllers.current.set(localId, startController)
     update(localId, (c) => ({
@@ -632,16 +669,9 @@ export function useSessionManager(
           conv.isDraft ? null : conv.id,
           text,
           (event) => {
-            update(boundId, (c) => applyEvent(c, event))
-            if (event.type === 'tool_meta') {
-              void refreshList()
-            }
-            if (isTerminal(event)) {
-              sawTerminal = true
-              runBySession.current.delete(boundId)
-              void refreshList()
-              void loadDetail(boundId)
-            }
+            if (!boundRunId || event.seq <= lastSeq) return
+            lastSeq = event.seq
+            onRunEvent(boundId, boundRunId, event)
           },
           {
             mode: conv.isDraft ? conv.mode : undefined,
@@ -651,8 +681,11 @@ export function useSessionManager(
             signal: startController.signal,
             onStart: (sessionId, runId) => {
               boundId = sessionId
+              boundRunId = runId
               startControllers.current.delete(localId)
+              inFlightDetail.current.delete(sessionId)
               runBySession.current.set(sessionId, runId)
+              subs.current.set(runId, startController)
               setConversations((prev) =>
                 prev.map((c) =>
                   c.id === localId
@@ -671,12 +704,8 @@ export function useSessionManager(
             },
           },
         )
-        // SSE 流在未收到终局事件的情况下意外结束:回 DB 对齐(若仍在跑则重挂订阅)
-        if (!sawTerminal) {
-          void refreshList()
-          if (boundId !== localId || !conv.isDraft) void openSession(boundId)
-        }
       } catch (err) {
+        if (boundRunId) return // 已建 Run 的传输异常由 finally 从游标恢复
         if (err instanceof Error && err.name === 'AbortError') {
           // 准备阶段(拿到 X-Run-Id 前)用户点击停止
           update(boundId, (c) => ({
@@ -705,7 +734,13 @@ export function useSessionManager(
         }))
         void refreshList()
       } finally {
-        startControllers.current.delete(localId)
+        if (boundRunId && subs.current.get(boundRunId) === startController) {
+          subs.current.delete(boundRunId)
+          if (!startController.signal.aborted && runBySession.current.get(boundId) === boundRunId) {
+            subscribe(boundId, boundRunId, lastSeq)
+          }
+        }
+        if (startControllers.current.get(localId) === startController) startControllers.current.delete(localId)
       }
     })()
   }
@@ -845,17 +880,28 @@ export function useSessionManager(
           await subscribeSessionEvents(
             activeSessionId,
             (event) => {
-              const current = conversationsRef.current.find((c) => c.id === activeSessionId)
-              const missingToolCard =
-                event.type !== 'wakeup_run_started' &&
-                !current?.entries.some(
-                  (e) => e.kind === 'tool' && (e.id === event.task.tool_call_id || e.taskId === event.task.id),
-                )
-              update(activeSessionId, (c) => applySessionEvent(c, event))
-              if (event.type === 'wakeup_run_started' || missingToolCard) {
-                void openSession(activeSessionId)
+              if (stopped) return
+              if (event.type === 'wakeup_run_started') {
+                const previous = runBySession.current.get(activeSessionId)
+                if (previous === event.run_id) return
+                if (previous) subs.current.get(previous)?.abort()
+                // 不复用旧轮的在途详情。立即从 seq=0 订阅,详情只负责补回执与历史。
+                inFlightDetail.current.delete(activeSessionId)
+                update(activeSessionId, (c) => applySessionEvent(c, event))
+                subscribe(activeSessionId, event.run_id)
+                void openSession(activeSessionId).then((latest) => {
+                  if (!stopped && latest === undefined) setNavigationError('唤醒详情加载失败，请重新打开会话查看任务回执。')
+                })
+                return
               }
-              void refreshList()
+              const current = conversationsRef.current.find((c) => c.id === activeSessionId)
+              const missingToolCard = !current?.entries.some(
+                (e) => e.kind === 'tool' && (e.id === event.task.tool_call_id || e.taskId === event.task.id),
+              )
+              update(activeSessionId, (c) => applySessionEvent(c, event))
+              if (missingToolCard) void openSession(activeSessionId)
+              // 任务数和卡片已就地更新;只有 A2A 可能在列表中新增可跳转的子会话。
+              if (event.task.tool_name === 'a2a_call_agent') void refreshList()
             },
             controller.signal,
           )
@@ -875,7 +921,7 @@ export function useSessionManager(
       stopped = true
       controller.abort()
     }
-  }, [tabActive, activeSessionId, openSession, refreshList, update])
+  }, [tabActive, activeSessionId, openSession, refreshList, subscribe, update])
 
   const cancelTask = useCallback(
     async (taskId: string) => {

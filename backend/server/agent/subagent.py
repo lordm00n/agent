@@ -185,7 +185,7 @@ async def run_subagent(
         try:
             async with session_factory() as s:
                 if not st.finished and not message:
-                    row = await session_store.get_run(s, st.run_id)
+                    row = await session_store.lock_run_owner(s, st.run_id)
                     if (
                         row is None
                         or row.status != "running"
@@ -235,7 +235,7 @@ async def run_subagent(
             async with session_factory() as s:
                 updated = await task_store.update_running_task_meta(s, task_id, meta)
             if updated is not None and on_meta_updated is not None:
-                await on_meta_updated(task_id, meta)
+                await on_meta_updated([updated])
         except Exception:
             logger.warning("failed to update subagent last_action for %s", task_id, exc_info=True)
 

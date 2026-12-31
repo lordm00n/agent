@@ -54,7 +54,7 @@ flowchart TB
     end
 
     subgraph infra["共享持久层与外部服务"]
-        MYSQL[("MySQL<br/>15 张业务表 · 唯一权威状态")]
+        MYSQL[("MySQL<br/>16 张业务表 · 唯一权威状态")]
         REDIS[("Redis<br/>JWT 白名单 · 租约/写锁 · Stream · Pub/Sub · 心跳")]
         S3[("S3 兼容对象存储<br/>Skills 产物/草稿 · AGENTS.md<br/>只追加、不原地覆盖")]
         OSB["OpenSandbox Server<br/>Session 隔离容器 + Volume 挂载"]
@@ -95,9 +95,9 @@ flowchart TB
 | `session_factory` | `server/db/base.py` | SQLAlchemy 异步会话工厂（MySQL 有界连接池） |
 | `redis` | `redis.asyncio` | 全实例共享 Redis 客户端 |
 | `sessions` | `server/auth/sessions.py` | `RedisSessionStore`，登录 JWT 白名单 |
-| `llm` | `server/llm/openai_client.py` | `OpenAIClient`，按 provider 复用 `AsyncOpenAI` 连接池，`for_model()` 绑定具体模型 |
+| `llm` | `server/llm/openai_client.py` | `OpenAIClient`，按 provider 复用 `AsyncOpenAI` 连接池，`for_model()` 绑定具体模型。倒序选取内联窗口，单图直接投影、多图并发；流结束或提前关闭时释放 SDK 响应 |
 | `storage` | `server/storage/s3.py` | S3 SigV4 对象存储（未配置时为 `None`，Skills/AGENTS.md/图片附件显式返回 503） |
-| `attachment_store` | `server/attachments/store.py` | 基于 S3 的不可变图片附件读写 + 有界 LRU 缓存（未配 S3 时为 `None`） |
+| `attachment_store` | `server/attachments/store.py` | S3 不可变图片附件；每实例同时最多 4 个上传。原字节和模型投影各有独立 LRU（各最多 64 项、32 MiB 数据），同键投影串行复用，不缓存权限判断。未配 S3 时为 `None` |
 | `hook_registry` | `server/agent/hooks.py` | 进程内串行 Hook 分发器（`before_session_start`、`run_done`） |
 | `liveness` | `server/liveness.py` | `InstanceLiveness`，心跳刷新 + Reaper 僵尸回收 + SubAgent 漏唤醒补偿 |
 | `task_manager` | `server/agent/tasks.py` | `BackgroundTaskManager`，后台任务与 SubAgent 生命周期及会话级 SSE |
@@ -168,6 +168,7 @@ erDiagram
 - **终局原子 CAS**：`finish_run`、`finish_task` 均用 `UPDATE ... WHERE id = ? AND status = 'running'` 检查 `rowcount == 1`（第一终局者胜）；业务时间统一使用 DB `func.now()`。
 - **会话三种 `trigger`**：`user`（用户主对话）、`a2a`（A2A 被编排子会话，列表可见且与父会话双向跳转）、`subagent`（隐藏子会话，列表与 `/sessions/{id}` 均不可直接访问，仅通过 `/tasks/{id}/subagent` 只读查看）。
 - **模型选择持久化**：会话当前模型存在 `sessions.meta["model"]`；SubAgent 的工具/Skill 白名单存在子会话 `sessions.meta["tools" / "skills"]`。
+- **会话摘要**：`list_sessions` 利用 `(session_id, seq)` 取各会话最后一个 Run，另批量统计运行中任务数；详情仍返回完整历史。`sandbox_bindings` 与 `session_skill_states` 在工作区准备成功、复核租约后随建 Run 的事务提交。
 - **启动建表与迁移**：`uv run server --init-only` 持 MySQL `GET_LOCK` 串行执行 `create_all` 与 `seed_default`；生产 Web 进程直接跑 `uvicorn server.api.app:create_app --factory`，代码中禁止运行时 `ALTER TABLE`。
 
 ### 3.2 Redis 键与频道空间
@@ -179,7 +180,7 @@ erDiagram
 | `reaper:lock` | String | `SET NX EX 25` | 集群 Reaper 30s 单主巡检锁（`liveness.py`） |
 | `lock:session:{session_id}` | Lock | 30s（10s 续期） | 覆盖启动准备/删会话长临界区，不覆盖模型运行期（`agent/run_lease.py`） |
 | `lock:file:{sha256(key)}` | Lock | 15s（5s 续期） | 共享工作区文件写互斥锁，fail-closed（`tools/file_versions.py`） |
-| `run:events:{run_id}` | Stream | 3600s | 跨实例 Run 事件缓冲与 `after_seq` 重放，ID 为 `{seq}-0`（`agent/run_stream.py`） |
+| `run:events:{run_id}` | Stream | 3600s | 跨实例 Run 事件缓冲与 `after_seq` 重放，ID 为 `{seq}-0`；`seq` 对应发布的事件，不对应模型分片数（`agent/run_stream.py`） |
 | `run:cancel:{instance_id}` | Pub/Sub | 实时指令 | 跨实例通知 Run 属主执行取消（`agent/run_control.py`） |
 | `session:events:{session_id}` | Pub/Sub | 实时通知 | 会话级后台任务状态变更与 `wakeup_run_started`（`agent/tasks.py`） |
 | `task:cancel:{instance_id}` | Pub/Sub | 实时指令 | 跨实例通知后台任务属主停止（`agent/tasks.py`） |

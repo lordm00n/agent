@@ -2,6 +2,7 @@ import { act, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
+import { canSendInConversation } from '@/lib/chat-state'
 import { useRoute } from '@/lib/routes'
 import { ConversationListItem } from './ConversationListItem'
 import { useSessionManager } from './useSessionManager'
@@ -12,6 +13,221 @@ const flush = () =>
     await Promise.resolve()
     await Promise.resolve()
   })
+
+// 唤醒直接订阅;旧详情/流终局晚到不覆盖新首段,新详情仅补回执,重复通知和 seq 不重复拼字。
+it('streams a wakeup before detail resolves and reconciles the receipt once', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = { id: 's', agent_id: 'a', title: '测试', updated_at: '2026-01-01', active_run_id: 'r' }
+  const parent = { id: 'r', prompt: '问', status: 'running', messages: [] }
+  const wake = { type: 'wakeup_run_started', session_id: 's', run_id: 'w' }
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>()
+  const emit = (id: string, frame: object) =>
+    streams.get(id)!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`))
+  const pending: ((response: Response) => void)[] = []
+  let initial = true
+  let listRequests = 0
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/agents')) return Response.json([{ id: 'a', name: 'bot' }])
+    if (path.endsWith('/models')) return Response.json({ models: [], default_model: 'm' })
+    if (path.endsWith('/sessions')) {
+      listRequests++
+      return Response.json([{ ...session, latest_run_status: 'running' }])
+    }
+    if (path.endsWith('/sessions/s')) {
+      if (!initial) return new Promise<Response>((resolve) => pending.push(resolve))
+      initial = false
+      return Response.json({ ...session, runs: [parent] })
+    }
+    const id = path.split('/').at(-2)!
+    return new Response(new ReadableStream({ start(controller) { streams.set(id, controller) } }))
+  })
+  const api: { current?: ReturnType<typeof useSessionManager> } = {}
+  function Harness() {
+    const manager = useSessionManager(true)
+    useEffect(() => { api.current = manager })
+    return null
+  }
+  const root = createRoot(document.createElement('div'))
+  const active = () => api.current!.active!
+  try {
+    await act(async () => root.render(<Harness />))
+    await flush()
+    await act(async () => emit('r', { type: 'text_delta', seq: 1, content: '上轮' }))
+    await act(async () => api.current!.onSelect('s')) // 上轮详情请求保持在途
+    await act(async () => emit('s', wake))
+    expect(streams.has('w')).toBe(true)
+    expect(pending).toHaveLength(2)
+    const first = { type: 'text_delta', seq: 1, content: '新' }
+    await act(async () => emit('w', first))
+    expect(active().entries.slice(-2)).toMatchObject([
+      { kind: 'assistant', content: '上轮' }, { kind: 'assistant', content: '新', wakeup: true },
+    ])
+    const completed = { ...parent, status: 'completed', messages: [{ role: 'assistant', content: '上轮' }] }
+    await act(async () => {
+      pending[0](Response.json({ ...session, runs: [completed] }))
+      emit('r', { type: 'done', seq: 2, status: 'completed' })
+      emit('s', wake)
+    })
+    expect(active().activeRunId).toBe('w')
+    expect(active().lastSeq).toBe(1)
+    const receipt = { role: 'user', subtype: 'task_result', content: '{"tasks":[{"task_id":"t"}]}' }
+    await act(async () => pending[1](Response.json({
+      ...session, runs: [completed, { id: 'w', status: 'running', trigger: 'task_wakeup', messages: [receipt] }],
+    })))
+    await act(async () => {
+      emit('w', first)
+      emit('w', { type: 'text_delta', seq: 2, content: '结果' })
+    })
+    expect(active().entries).toMatchObject([
+      { kind: 'user' }, { kind: 'assistant', content: '上轮' },
+      { kind: 'task_result', wakeup: true }, { kind: 'assistant', content: '新结果', wakeup: true },
+    ])
+    expect(listRequests).toBe(1)
+  } finally {
+    await act(async () => root.unmount())
+    streams.forEach((stream) => stream.close())
+    vi.unstubAllGlobals()
+  }
+})
+
+// 唤醒首个 running 详情已经落地后 GET 无终局退出:查库收尾或从最后的 seq 有界续订,旧流不能抢回新轮。
+it.each(['completed', 'eof', 'throw', 'exhausted', 'replaced'])('recovers a wakeup stream: %s', async (mode) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = { id: 's', agent_id: 'a', title: '测试', updated_at: '2026-01-01' }
+  const receipt = { role: 'user', subtype: 'task_result', content: '{"tasks":[{"task_id":"t"}]}' }
+  const requests: string[] = []
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>()
+  const emit = (id: string, frame: object) =>
+    streams.get(id)!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`))
+  let runId = ''
+  let complete = false
+  let details = 0
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/agents')) return Response.json([{ id: 'a' }])
+    if (path.endsWith('/models')) return Response.json({ models: [], default_model: 'm' })
+    if (path.endsWith('/sessions')) return Response.json([{ ...session, latest_run_status: 'completed' }])
+    if (path.endsWith('/sessions/s')) {
+      details++
+      const messages = complete ? [receipt, { role: 'assistant', content: '已完成' }] : [receipt]
+      return Response.json({ ...session, runs: runId ? [{
+        id: runId, trigger: 'task_wakeup', status: complete ? 'completed' : 'running', messages,
+      }] : [] })
+    }
+    if (path.includes('/runs/')) {
+      requests.push(path)
+      if (mode === 'exhausted' && requests.length > 1) throw new TypeError('offline')
+    }
+    return new Response(new ReadableStream({ start(c) { streams.set(path.split('/').at(-2)!, c) } }))
+  })
+  const api: { current?: ReturnType<typeof useSessionManager> } = {}
+  function Harness() {
+    const manager = useSessionManager(true)
+    useEffect(() => { api.current = manager })
+    return null
+  }
+  const root = createRoot(document.createElement('div'))
+  const active = () => api.current!.active!
+  const wake = (id: string) => {
+    runId = id
+    emit('s', { type: 'wakeup_run_started', session_id: 's', run_id: id })
+  }
+  try {
+    await act(async () => root.render(<Harness />))
+    await act(async () => wake('w'))
+    expect(active().entries[0]).toMatchObject({ kind: 'task_result', wakeup: true })
+    await act(async () => emit('w', { type: 'text_delta', seq: 1, content: '已' }))
+    complete = mode === 'completed'
+    await act(async () => {
+      if (mode === 'throw') streams.get('w')!.error(new TypeError('offline'))
+      else streams.get('w')!.close()
+    })
+    expect(details).toBe(3)
+    expect(requests).toHaveLength(1) // 不直接重连死循环
+    if (mode !== 'completed') expect(active().entries.at(-1)).toMatchObject({ content: '已' })
+    if (mode === 'replaced') await act(async () => wake('w2'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    if (mode === 'exhausted') {
+      expect(requests.length).toBeGreaterThan(1)
+      expect(requests.length).toBeLessThanOrEqual(4)
+      expect(active().phase).toBe('interrupted')
+      expect(active().entries.at(-2)).toMatchObject({ content: '已' })
+      expect(active().entries.at(-1)).toMatchObject({ kind: 'notice', content: expect.stringContaining('重新打开') })
+      expect(canSendInConversation(active()).ok).toBe(false)
+      complete = true
+      await act(async () => api.current!.onSelect('s'))
+      expect(active().phase).toBe('idle')
+      expect(canSendInConversation(active()).ok).toBe(true)
+    } else if (mode === 'replaced') {
+      expect(requests).toHaveLength(2)
+      expect(active().activeRunId).toBe('w2')
+    } else {
+      if (mode !== 'completed') {
+        expect(requests[1]).toBe('/api/v1/runs/w/events?after_seq=1')
+        await act(async () => {
+          emit('w', { type: 'text_delta', seq: 1, content: '已' })
+          emit('w', { type: 'text_delta', seq: 2, content: '完成' })
+        })
+        expect(active().entries.at(-1)).toMatchObject({ content: '已完成' })
+        complete = true
+        await act(async () => emit('w', { type: 'done', seq: 3, status: 'completed' }))
+      } else expect(requests).toHaveLength(1)
+      expect(active()).toMatchObject({ phase: 'idle', activeRunId: null, runStatus: 'completed' })
+      expect(active().entries).toHaveLength(2)
+      expect(active().entries.at(-1)).toMatchObject({ content: '已完成' })
+    }
+  } finally {
+    await act(async () => root.unmount())
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+// 首发 POST 已交付首段后断线:不重复发送用户输入,仅用 GET 从已消费游标续读。
+it('resumes an interrupted POST from the displayed text cursor', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let posts = 0
+  let resume = ''
+  let post!: ReadableStreamDefaultController<Uint8Array>
+  let get!: ReadableStreamDefaultController<Uint8Array>
+  vi.stubGlobal('fetch', async (path: string) => {
+    if (path.endsWith('/agents')) return Response.json([{ id: 'a', is_default: true }])
+    if (path.endsWith('/models')) return Response.json({ models: [], default_model: 'm' })
+    if (path.endsWith('/sessions')) return Response.json([])
+    if (path.endsWith('/runs')) {
+      posts++
+      return new Response(new ReadableStream({ start(c) { post = c } }), {
+        headers: { 'x-session-id': 's', 'x-run-id': 'r' },
+      })
+    }
+    if (path.includes('/runs/r/events')) {
+      resume = path
+      return new Response(new ReadableStream({ start(c) { get = c } }))
+    }
+    return new Response(new ReadableStream())
+  })
+  const api: { current?: ReturnType<typeof useSessionManager> } = {}
+  function Harness() {
+    const manager = useSessionManager(true)
+    useEffect(() => { api.current = manager })
+    return null
+  }
+  const root = createRoot(document.createElement('div'))
+  try {
+    await act(async () => root.render(<Harness />))
+    await act(async () => api.current!.onSend('问'))
+    await act(async () => post.enqueue(new TextEncoder().encode('data: {"type":"text_delta","seq":1,"content":"答"}\n\n')))
+    expect(api.current!.active?.entries.at(-1)).toMatchObject({ content: '答' })
+    await act(async () => post.error(new TypeError('offline')))
+    expect(resume).toBe('/api/v1/runs/r/events?after_seq=1')
+    await act(async () => get.enqueue(new TextEncoder().encode('data: {"type":"text_delta","seq":2,"content":"案"}\n\n')))
+    expect(api.current!.active?.entries.at(-1)).toMatchObject({ content: '答案' })
+    expect(posts).toBe(1)
+  } finally {
+    await act(async () => root.unmount())
+    vi.unstubAllGlobals()
+  }
+})
 
 // 远端清理超时或断网时,删除失败的对话仍可见、提示重试,再次删除成功才消失。
 it.each(['timeout', 'offline'])('restores the conversation after %s and allows retry', async (failure) => {

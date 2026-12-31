@@ -5,11 +5,13 @@
 未受管的手工文件保留;受管条目无变化时跳过下载与写入(spec §4.1)。
 """
 
+import asyncio
 import hashlib
 import json
+from itertools import batched
 
-from .library import build_artifact, unpack_artifact
-from .loader import MANIFEST_NAME, SKILLS_REL_ROOT
+from .library import unpack_artifact
+from .loader import MANIFEST_NAME, SKILLS_REL_ROOT, valid_name
 
 
 def _sha(data: bytes) -> str:
@@ -43,8 +45,22 @@ async def _read_managed(workspace) -> dict:
         raw = await workspace.read_text(path)
         data = json.loads(raw)
         return data if isinstance(data, dict) and isinstance(data.get("skills"), dict) else {"skills": {}}
-    except Exception:
+    except json.JSONDecodeError:
         return {"skills": {}}
+
+
+def _verified_files(name: str, entry: dict, artifact: bytes) -> dict[str, bytes]:
+    if _sha(artifact) != entry["content_hash"]:
+        raise ValueError(f"artifact hash mismatch for skill {name}")
+    files = unpack_artifact(artifact)
+    expected = {f["path"]: f for f in entry.get("files", [])}
+    if expected:
+        if set(files) != set(expected):
+            raise ValueError(f"artifact files mismatch manifest for skill {name}")
+        for path, meta in expected.items():
+            if _sha(files[path]) != meta.get("sha256"):
+                raise ValueError(f"file hash mismatch for skill {name}: {path}")
+    return files
 
 
 async def sync_skills(workspace, storage, bindings) -> dict:
@@ -56,31 +72,30 @@ async def sync_skills(workspace, storage, bindings) -> dict:
     current_skills = current.get("skills", {})
     # 删已解绑的受管目录;未受管的手工目录不在清单里,不碰
     for name in sorted(set(current_skills) - set(desired["skills"])):
+        if not valid_name(name):
+            raise ValueError("invalid managed skill directory")
         await workspace.delete_dir(f"{SKILLS_REL_ROOT}/{name}")
-    for name, entry in desired["skills"].items():
-        if current_skills.get(name) == entry:
-            continue  # 该 skill 未变,跳过
+
+    async def install(name, entry):
         artifact = await storage.get(entry["artifact_key"])
-        if _sha(artifact) != entry["content_hash"]:
-            raise ValueError(f"artifact hash mismatch for skill {name}")
-        files = unpack_artifact(artifact)
-        expected = {f["path"]: f for f in entry.get("files", [])}
-        if expected:
-            if set(files) != set(expected):
-                raise ValueError(f"artifact files mismatch manifest for skill {name}")
-            for path, meta in expected.items():
-                if _sha(files[path]) != meta.get("sha256"):
-                    raise ValueError(f"file hash mismatch for skill {name}: {path}")
+        files = await asyncio.to_thread(_verified_files, name, entry, artifact)
         # staging 写入 → 替换目标目录 → 最后才更新清单,半成品不算数
         staging = f"{SKILLS_REL_ROOT}/.staging-{name}"
         target = f"{SKILLS_REL_ROOT}/{name}"
         await workspace.delete_dir(staging)
-        for path in sorted(files):
-            await workspace.write_bytes(f"{staging}/{path}", files[path])
+        await workspace.write_files({f"{staging}/{p}": files[p] for p in sorted(files)})
         await workspace.delete_dir(target)
-        for path in sorted(files):
-            await workspace.move(f"{staging}/{path}", f"{target}/{path}")
-        await workspace.delete_dir(staging)
+        await workspace.move(staging, target)
+
+    changed = ((n, e) for n, e in desired["skills"].items() if current_skills.get(n) != e)
+    for group in batched(changed, 4):
+        if len(group) == 1:
+            await install(*group[0])
+        else:
+            async with asyncio.TaskGroup() as tg:
+                installs = [tg.create_task(install(name, entry)) for name, entry in group]
+            for task in installs:
+                task.result()  # TaskGroup 不会自动传播单个子任务的 CancelledError
     await workspace.write_text(
         f"{SKILLS_REL_ROOT}/{MANIFEST_NAME}",
         json.dumps(desired, ensure_ascii=False, sort_keys=True, indent=2),

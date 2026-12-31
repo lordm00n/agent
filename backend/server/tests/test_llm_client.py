@@ -1,6 +1,9 @@
 """llm 模块:openai SDK 封装,把 SDK chunk 翻译成统一流事件。"""
 
+import asyncio
+from contextlib import aclosing
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 from server.llm.openai_client import Finish, OpenAIClient, TextDelta, ToolCallDelta
 from server.settings import Settings
@@ -23,9 +26,18 @@ class FakeStream:
 
     def __init__(self, chunks):
         self._chunks = chunks
+        self.closed = False
+        self.consumed = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        self.closed = True
 
     async def __aiter__(self):
         for c in self._chunks:
+            self.consumed += 1
             yield c
 
 
@@ -49,6 +61,25 @@ def _fake_create(chunks):
         return FakeStream(chunks)
 
     return create
+
+
+# 预读队列满时取消:既不能读完整条长流,也不能等 GC 才关 SDK 响应/归还连接。
+async def test_closing_burst_releases_sdk_response_under_backpressure(monkeypatch):
+    from server.agent.loop import agent_loop
+    from server.tools.registry import ToolRegistry
+
+    client = OpenAIClient(SETTINGS)
+    response = FakeStream([_text_chunk("x")] * 1000)
+    monkeypatch.setattr(client._client.chat.completions, "create", AsyncMock(return_value=response))
+    try:
+        async with aclosing(agent_loop([], client, ToolRegistry())) as stream:
+            assert (await anext(stream)).content == "x"
+            assert response.consumed == 1  # 即使 SDK 已缓冲整批,也得先把首段交给写端
+            await asyncio.sleep(0)
+            assert 1 < response.consumed < 1000
+        assert response.closed
+    finally:
+        await client.aclose()
 
 
 # 文本增量:SDK 的 delta.content 映射为 TextDelta 事件,

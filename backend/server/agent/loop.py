@@ -9,6 +9,7 @@ yield 给上层(api 层直接转成 SSE 推给客户端)。
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 from server.agent.context import ToolCall, assistant_message, tool_result_message
 from server.agent.events import (
@@ -19,7 +20,7 @@ from server.agent.events import (
     ToolEndEvent,
     ToolStartEvent,
 )
-from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
+from server.llm.openai_client import Finish, StreamEvent, TextDelta, ToolCallDelta
 
 # finish_reason == "length" 时模型输出被 max_tokens 截断,流里的工具调用参数
 # 可能是不完整的 JSON(甚至“碰巧”能解析)。这类调用一律不执行,统一回填
@@ -65,6 +66,50 @@ def _parse_args(raw: str) -> tuple[dict | None, str | None]:
     return args, None
 
 
+async def _model_events(stream) -> AsyncIterator[StreamEvent]:
+    """只预读当前模型流。首段直发,之后只合并上次持锁写 Stream 期间已到达的相邻文本。"""
+    queue = asyncio.Queue[StreamEvent](maxsize=64)
+    visible = False
+
+    async def read():
+        try:
+            async with aclosing(stream):
+                async for event in stream:
+                    await queue.put(event)
+                    if not visible and isinstance(event, TextDelta) and event.content.strip():
+                        # 已缓冲的 SDK 流和未满的 Queue.put 都可能同步返回,先让写端接手首段。
+                        await asyncio.sleep(0)
+        finally:
+            queue.shutdown()  # 异常也先排空已到达的分片,不往满队列里塞哨兵
+
+    reader = asyncio.create_task(read())
+    try:
+        while True:
+            try:
+                event = await queue.get()
+            except asyncio.QueueShutDown:
+                await reader  # 透传模型错误,此后才能落 assistant 消息和执行工具
+                return
+            if not visible or not isinstance(event, TextDelta):
+                if isinstance(event, TextDelta) and event.content.strip():
+                    visible = True
+                yield event
+                continue
+            parts = [event.content]
+            while not queue.empty():
+                following = queue.get_nowait()
+                if not isinstance(following, TextDelta):
+                    yield TextDelta("".join(parts))
+                    yield following
+                    break
+                parts.append(following.content)
+            else:
+                yield TextDelta("".join(parts))
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
 async def agent_loop(
     messages: list,
     client,
@@ -94,21 +139,20 @@ async def agent_loop(
 
             # 消费一条完整的模型流。registry.schemas() 把工具定义
             # 转成 OpenAI tools 参数;事件已在 llm 层翻译成统一类型。
-            async for event in client.stream(messages, registry.schemas()):
-                match event:
-                    # 文本增量:即时透传给上层(客户端打字机效果),同时留底拼接完整回答
-                    case TextDelta(content=content):
-                        text_parts.append(content)
-                        yield TextDeltaEvent(content=content)
-                    # 工具调用分片:首片带 id/name,后续片只有 arguments 片段 —— 按 index 聚合
-                    case ToolCallDelta(index=index, id=id, name=name, args_fragment=frag):
-                        slot = calls.setdefault(index, {"id": None, "name": None, "fragments": []})
-                        slot["id"] = id or slot["id"]
-                        slot["name"] = name or slot["name"]
-                        slot["fragments"].append(frag)
-                    case Finish(reason=reason, total_tokens=total_tokens):
-                        finish_reason = reason
-                        finish_total_tokens = total_tokens
+            async with aclosing(_model_events(client.stream(messages, registry.schemas()))) as events:
+                async for event in events:
+                    match event:
+                        case TextDelta(content=content):
+                            text_parts.append(content)
+                            yield TextDeltaEvent(content=content)
+                        case ToolCallDelta(index=index, id=id, name=name, args_fragment=frag):
+                            slot = calls.setdefault(index, {"id": None, "name": None, "fragments": []})
+                            slot["id"] = id or slot["id"]
+                            slot["name"] = name or slot["name"]
+                            slot["fragments"].append(frag)
+                        case Finish(reason=reason, total_tokens=total_tokens):
+                            finish_reason = reason
+                            finish_total_tokens = total_tokens
 
             # 流结束:先拼出完整回答文本,再把本轮(连同工具调用)写入历史。
             # 纯空白文本(如模型在 tool_call 前吐出的 "\n\n")按空内容处理,不留空白 assistant 消息。

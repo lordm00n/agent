@@ -85,13 +85,34 @@ async def test_new_db_provider_wins_while_old_client_in_use(tmp_path):
     assert await manager.ensure("s", provider_sandbox_id="new") is new
 
 
+# SDK connect 默认完成 readiness;首次重连不要重复 ping,后续缓存复用仍须验活。
+async def test_reconnect_uses_sdk_readiness_once(monkeypatch):
+    connected = AsyncMock(id="old")
+    connect = AsyncMock(return_value=connected)
+    monkeypatch.setattr(Sandbox, "connect", connect)
+    manager = SandboxManager(load_settings())
+    handle = await manager.ensure("s", provider_sandbox_id="old")
+    assert not connect.await_args.kwargs.get("skip_health_check")
+    connected.is_healthy.assert_not_called()
+    assert await manager.ensure("s", provider_sandbox_id="old") is handle
+    connected.is_healthy.assert_awaited_once()
+    await manager.close()
+    connected.close.assert_awaited_once()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
-# 重连后探活失败或被取消时关掉临时客户端,取消不触发重建。
+# 真 SDK 重连探活失败或取消时释放临时 transport,取消不触发重建。
 async def test_reconnect_disposes_unusable_client(tmp_path, monkeypatch, cancel):
+    from opensandbox.config import ConnectionConfig
+
     settings = replace(load_settings(), sandbox_host_root=str(tmp_path))
-    old = AsyncMock(id="old")
-    old.is_healthy.side_effect = asyncio.CancelledError if cancel else OSError("unavailable")
-    monkeypatch.setattr(Sandbox, "connect", AsyncMock(return_value=old))
+    factory = Mock()
+    factory.create_sandbox_service.return_value.get_sandbox_endpoint = AsyncMock()
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", Mock(return_value=factory))
+    probe = AsyncMock(side_effect=asyncio.CancelledError if cancel else OSError("unavailable"))
+    monkeypatch.setattr(Sandbox, "_check_ready", probe)
+    close = AsyncMock()
+    monkeypatch.setattr(ConnectionConfig, "close_transport_if_owned", close)
     create = AsyncMock(return_value=AsyncMock(id="new"))
     monkeypatch.setattr(Sandbox, "create", create)
     manager = SandboxManager(settings)
@@ -101,8 +122,8 @@ async def test_reconnect_disposes_unusable_client(tmp_path, monkeypatch, cancel)
         create.assert_not_called()
     else:
         assert (await manager.ensure("s", provider_sandbox_id="old")).provider_sandbox_id == "new"
-    old.close.assert_awaited_once()
-    old.kill.assert_not_called()
+    probe.assert_awaited_once()
+    close.assert_awaited_once()
 
 
 # 探活等待期间并发淘汰不能关掉正在探活的客户端或返回已关闭句柄。

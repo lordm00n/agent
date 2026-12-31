@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 
 from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from server.agent.agents_md import sync_up as sync_agents_md_up
 from server.agent.context import task_result_message, user_message
@@ -116,8 +117,8 @@ class RunManager:
 
     async def subscribe(self, run_id: str, after_seq: int = 0) -> AsyncIterator[tuple[int, AgentEvent]]:
         """按游标重放再转实时;断开订阅不取消后台执行(兼容主 Run 与 SubAgent 子 Run)。"""
-        combined = {**self._runs, **self._subagent_runs}
-        async for item in self._stream.subscribe(run_id, after_seq, combined):
+        local = self._runs.get(run_id) or self._subagent_runs.get(run_id)
+        async for item in self._stream.subscribe(run_id, after_seq, local):
             yield item
 
     async def cancel(self, user_id: str, run_id: str) -> str:
@@ -352,6 +353,7 @@ class RunManager:
                 if setup.session is not None:
                     async with self._locked_session_row(s, sid, setup.user_id, lease):
                         undelivered = await task_store.list_undelivered_terminal_tasks(s, sid)
+                        await prepared.stage_records(s, setup)
                     initial_msgs = [task_result_message(undelivered), first_user] if undelivered else [first_user]
                     run = await store.create_run(
                         s, setup.session, prompt=content, initial_messages=initial_msgs,
@@ -362,6 +364,7 @@ class RunManager:
                     )
                     messages = prefix + setup.history + initial_msgs
                 else:
+                    await prepared.stage_records(s, setup)
                     _, run = await store.create_session_and_run(
                         s, user_id=setup.user_id, agent_id=setup.agent_id, session_id=sid,
                         title=derive_title(content, has_attachments=bool(attachment_ids)),
@@ -386,15 +389,18 @@ class RunManager:
             raise RunNotFound(str(exc)) from exc
         except store.SessionBusy as exc:
             raise RunConflict(str(exc)) from exc
-        except BaseException:
+        except BaseException as exc:
             await setup.cleanup_unregistered_run(self._factory, run_id)
+            if isinstance(exc, SQLAlchemyError):
+                logger.exception("run registration failed for session %s", sid)
+                raise RunSetupFailed("暂时无法保存会话和工作区信息，请稍后重试。") from exc
             raise
         return sid, run.id
 
     @retry_lock_conflicts
     async def start_wakeup_run(self, session_id: str) -> str | None:
         """后台任务完成/失败后串行唤醒 Agent;忙或无待投递的完成/失败任务直接空返。"""
-        if self._control.shutting_down:
+        if self._control.shutting_down or session_id in self._active_by_session:
             return None
         async with self._start_guard(session_id, wakeup=True) as lease:
             if self._control.shutting_down or session_id in self._active_by_session:
@@ -424,9 +430,10 @@ class RunManager:
                     if sid in self._active_by_session:
                         return None
                     # 同事务再次捞未投递任务,合并工作区准备期间刚完成的任务(过滤 sub_agent 静默终局)。
-                    undelivered = await task_store.list_wakeup_eligible_tasks(s, sid)
-                if not any(t.status in ("completed", "failed") for t in undelivered):
-                    return None
+                    undelivered = await task_store.list_wakeup_eligible_tasks(s, sid, current=True)
+                    if not any(t.status in ("completed", "failed") for t in undelivered):
+                        return None
+                    await prepared.stage_records(s, setup)
                 tr_msg = task_result_message(undelivered)
                 registry = self._registry_for(
                     setup, prepared, run_id, llm=run_llm, model_supports_image=self._model_supports_image(_model_id),
@@ -530,7 +537,7 @@ class RunManager:
         if self._redis is None:
             return
         # 共享行锁持有到检查点提交或 XADD 完成;reaper 的 UPDATE 与本次写入只能有一个先发生。
-        run = await s.get(Run, state.run_id, with_for_update={"read": True})
+        run = await store.lock_run_owner(s, state.run_id)
         if run is None or run.status != "running" or run.owner_instance_id != self._instance_id:
             if run is not None and run.status != "running":
                 state.final_status = run.status

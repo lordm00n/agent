@@ -6,6 +6,7 @@ agents/{agent_id}/{sha256}/AGENTS.md,先传对象后切指针。旧 hash 可能�
 也可能被再次引用,仅允许停写、排空后按 DB 引用延迟回收。
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -60,13 +61,19 @@ async def fetch_agents_md(storage, agent_id: str, content_hash: str) -> str:
 
 async def _read_marker(workspace) -> str | None:
     """marker 里记的已同步 hash;缺失/损坏/属主不符返回 None(视为未受管)。"""
-    if not await workspace.exists(MARKER):
-        return None
     try:
         data = json.loads(await workspace.read_text(MARKER))
         return data["content_hash"] if isinstance(data, dict) and isinstance(data.get("content_hash"), str) else None
-    except Exception:
+    except json.JSONDecodeError:
         return None
+
+
+async def _local_snapshot(workspace) -> tuple[str | None, bytes | None]:
+    present = await workspace.existing(MARKER, FILE)
+    async with asyncio.TaskGroup() as tg:
+        marker = tg.create_task(_read_marker(workspace)) if MARKER in present else None
+        local = tg.create_task(workspace.read_bytes(FILE)) if FILE in present else None
+    return marker.result() if marker else None, local.result() if local else None
 
 
 async def _write_marker(workspace, content_hash: str) -> None:
@@ -102,23 +109,25 @@ async def _align_to_winner(workspace, storage, session_factory, agent_id: str) -
     return winner
 
 
-async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple[str, str]:
-    """注入沙箱并返回 (prompt 正文, base_hash);脏本地(上次回写失败)先补交。"""
-    remote = await _remote_hash(session_factory, agent_id)
-    marker = await _read_marker(workspace)
-    local = await _local_bytes(workspace)
+async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple[str, str, str]:
+    """返回 (正文, 本地基线, 同步时的 DB 指针);不能再读一次把后来的远端编辑当成本轮基线。"""
+    async with asyncio.TaskGroup() as tg:
+        pointer = tg.create_task(_remote_hash(session_factory, agent_id))
+        snapshot = tg.create_task(_local_snapshot(workspace))
+    remote = pointer.result()
+    marker, local = snapshot.result()
     local_hash = _sha(local) if local is not None else None
 
     if local is not None and marker is not None and local_hash not in (marker, remote):
         # 脏副本:补交后本地可能被胜出版覆盖,统一按补交结果重读
-        await sync_up(workspace, storage, session_factory, agent_id, marker, remote)
+        remote = await sync_up(workspace, storage, session_factory, agent_id, marker, remote)
         local = await _local_bytes(workspace)
         if local is None:
-            return "", await _remote_hash(session_factory, agent_id)
+            return "", remote, remote
         try:
-            return local.decode("utf-8"), _sha(local)
+            return local.decode("utf-8"), _sha(local), remote
         except UnicodeDecodeError:
-            return "", _sha(local)
+            return "", _sha(local), remote
 
     if not remote:
         if marker is not None:
@@ -126,32 +135,31 @@ async def sync_down(workspace, storage, session_factory, agent_id: str) -> tuple
             if local is not None:
                 await workspace.delete_file(FILE)
             await workspace.delete_file(MARKER)
-            return "", ""
+            return "", "", ""
         if local is None:
             logger.info("AGENTS.md not found for agent %s: not configured on agent and absent in workspace", agent_id)
-            return "", ""
+            return "", "", ""
         try:
-            return local.decode("utf-8"), local_hash
+            return local.decode("utf-8"), local_hash, ""
         except UnicodeDecodeError:
-            return "", local_hash
+            return "", local_hash, ""
     if local_hash == remote:
         if marker != remote:
             await _write_marker(workspace, remote)
-        return local.decode("utf-8"), remote
+        return local.decode("utf-8"), remote, remote
     if local is not None and marker is None:
         # 未受管同名项目文件:不覆盖,prompt 用远端正文
         logger.warning("AGENTS.md for agent %s shadowed by unmanaged workspace file", agent_id)
-        return await fetch_agents_md(storage, agent_id, remote), remote
+        return await fetch_agents_md(storage, agent_id, remote), remote, remote
     text = await fetch_agents_md(storage, agent_id, remote)
     await workspace.write_text(FILE, text)
     await _write_marker(workspace, remote)
-    return text, remote
+    return text, remote, remote
 
 
 async def sync_up(workspace, storage, session_factory, agent_id: str, base_hash: str, remote_hash: str) -> str:
     """把沙箱相对 base 的改动回写;返回最终 DB 指针。上传失败留脏待下轮补交。"""
-    marker = await _read_marker(workspace)
-    local = await _local_bytes(workspace)
+    marker, local = await _local_snapshot(workspace)
 
     if local is None:
         if marker is None or not remote_hash:

@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,7 +14,7 @@ from server.db import sessions as session_store
 from server.db import users as user_store
 from server.auth.password import hash_password
 from server.llm.openai_client import Finish, TextDelta, ToolCallDelta
-from server.sandbox.workspace import LocalWorkspaceBackend, SandboxWorkspace
+from server.sandbox.workspace import LocalWorkspaceBackend, OpenSandboxBackend, SandboxWorkspace
 from server.storage.base import StorageError
 from server.storage.local import LocalObjectStorage
 
@@ -87,8 +89,8 @@ async def test_sync_down_injects_remote(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    text, base = await sync_down(ws, storage, session_factory, agent.id)
-    assert (text, base) == ("# v1", agent.agents_md_hash)
+    text, base, remote = await sync_down(ws, storage, session_factory, agent.id)
+    assert (text, base, remote) == ("# v1", agent.agents_md_hash, agent.agents_md_hash)
     assert await ws.read_text("AGENTS.md") == "# v1"
     assert await ws.exists(".agents/.managed-agents-md.json")
 
@@ -100,9 +102,24 @@ async def test_sync_down_skips_download_when_local_matches(session_factory, tmp_
     ws = _ws(tmp_path)
     await sync_down(ws, storage, session_factory, agent.id)
     storage.gets = 0
-    text, base = await sync_down(ws, storage, session_factory, agent.id)
+    text, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     assert (text, base) == ("# v1", agent.agents_md_hash)
     assert storage.gets == 0
+
+
+# 回写前只用一次远端命令探测 marker 和正文;探测失败或响应不完整绝不能误判为删除。
+async def test_remote_agents_snapshot_probes_once_and_fails_closed(session_factory):
+    backend = OpenSandboxBackend(SimpleNamespace())
+    ws = SandboxWorkspace(backend, root="/my project")
+    backend.run = AsyncMock(return_value=(0, "0\n0"))
+    assert await sync_up(ws, None, session_factory, "a", "", "") == ""
+    backend.run.assert_awaited_once()
+    command = backend.run.await_args.args[0]
+    assert "'/my project/AGENTS.md'" in command and "'/my project/.agents/.managed-agents-md.json'" in command
+    for result in ((1, ""), (0, "1")):
+        backend.run.return_value = result
+        with pytest.raises(OSError):
+            await sync_up(ws, None, session_factory, "a", "", "")
 
 
 # 注入:远端为空且本地有未受管项目文件时,本地作 prompt 但不自动上传
@@ -111,8 +128,9 @@ async def test_sync_down_uses_unmanaged_local_without_upload(session_factory, tm
     agent = await _agent(session_factory)
     ws = _ws(tmp_path)
     await ws.write_text("AGENTS.md", "# project")
-    text, base = await sync_down(ws, storage, session_factory, agent.id)
+    text, base, remote = await sync_down(ws, storage, session_factory, agent.id)
     assert text == "# project"
+    assert remote == ""
     assert base == _sha("# project")
     assert storage.puts == 0
     assert await _db_hash(session_factory, agent.id) == ""
@@ -124,7 +142,7 @@ async def test_sync_down_does_not_overwrite_unmanaged_local(session_factory, tmp
     agent = await _agent(session_factory, "# remote", storage)
     ws = _ws(tmp_path)
     await ws.write_text("AGENTS.md", "# project")
-    text, _base = await sync_down(ws, storage, session_factory, agent.id)
+    text, _, _ = await sync_down(ws, storage, session_factory, agent.id)
     assert text == "# remote"
     assert await ws.read_text("AGENTS.md") == "# project"
 
@@ -134,7 +152,7 @@ async def test_sync_up_uploads_edit(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     await ws.write_text("AGENTS.md", "# v2")
     final = await sync_up(ws, storage, session_factory, agent.id, base, agent.agents_md_hash)
     assert final == _sha("# v2")
@@ -148,7 +166,7 @@ async def test_sync_up_no_change_no_put(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     storage.puts = 0
     final = await sync_up(ws, storage, session_factory, agent.id, base, agent.agents_md_hash)
     assert final == agent.agents_md_hash
@@ -160,7 +178,7 @@ async def test_sync_up_agent_deletion_clears_pointer(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     await ws.delete_file("AGENTS.md")
     final = await sync_up(ws, storage, session_factory, agent.id, base, agent.agents_md_hash)
     assert final == ""
@@ -174,7 +192,7 @@ async def test_sync_up_adopts_new_file(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     await ws.write_text("AGENTS.md", "# born in sandbox")
     final = await sync_up(ws, storage, session_factory, agent.id, base, "")
     assert final == _sha("# born in sandbox")
@@ -186,7 +204,7 @@ async def test_sync_up_conflict_preserves_local_copy(session_factory, tmp_path):
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     winner = await publish_agents_md(storage, agent.id, "# from page")
     async with session_factory() as s:
         await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
@@ -204,7 +222,7 @@ async def test_sync_up_uses_run_base_even_if_marker_changes(session_factory, tmp
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "first", storage)
     ws = _ws(tmp_path)
-    _, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     winner = await publish_agents_md(storage, agent.id, "winner")
     async with session_factory() as s:
         await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
@@ -223,15 +241,15 @@ async def test_failed_sync_up_is_retried_on_next_sync_down(session_factory, tmp_
     storage = _CountingStorage(tmp_path / "obj")
     agent = await _agent(session_factory, "# v1", storage)
     ws = _ws(tmp_path)
-    _text, base = await sync_down(ws, storage, session_factory, agent.id)
+    _, base, _ = await sync_down(ws, storage, session_factory, agent.id)
     await ws.write_text("AGENTS.md", "# v2")
     storage.fail_put = True
     final = await sync_up(ws, storage, session_factory, agent.id, base, agent.agents_md_hash)
     assert final == agent.agents_md_hash
     assert await _db_hash(session_factory, agent.id) == agent.agents_md_hash
     storage.fail_put = False
-    text, base2 = await sync_down(ws, storage, session_factory, agent.id)
-    assert (text, base2) == ("# v2", _sha("# v2"))
+    text, base2, remote = await sync_down(ws, storage, session_factory, agent.id)
+    assert (text, base2, remote) == ("# v2", _sha("# v2"), _sha("# v2"))
     assert await _db_hash(session_factory, agent.id) == _sha("# v2")
 
 
@@ -245,7 +263,7 @@ async def test_dirty_retry_respects_original_hash(session_factory, tmp_path):
     winner = await publish_agents_md(storage, agent.id, "winner")
     async with session_factory() as s:
         await agent_store.update_agent(s, agent.id, agents_md_hash=winner)
-    assert await sync_down(ws, storage, session_factory, agent.id) == ("winner", winner)
+    assert await sync_down(ws, storage, session_factory, agent.id) == ("winner", winner, winner)
     assert await ws.read_text("AGENTS.md.conflict") == "dirty"
     assert await _db_hash(session_factory, agent.id) == winner
 
@@ -258,7 +276,7 @@ async def test_remote_clear_retires_only_managed_copy(session_factory, tmp_path)
     await sync_down(ws, storage, session_factory, agent.id)
     async with session_factory() as s:
         await agent_store.set_agents_md_hash(s, agent.id, agent.agents_md_hash, "")
-    assert await sync_down(ws, storage, session_factory, agent.id) == ("", "")
+    assert await sync_down(ws, storage, session_factory, agent.id) == ("", "", "")
     assert not await ws.exists("AGENTS.md")
     assert await fetch_agents_md(storage, agent.id, agent.agents_md_hash) == "old"
 
@@ -334,13 +352,13 @@ async def test_sync_down_logs_missing_reason_only_when_unconfigured(session_fact
 
     unconfigured = await _agent(session_factory)
     with caplog.at_level(logging.INFO, logger="server.agent.agents_md"):
-        assert await sync_down(_ws(tmp_path, "ws1"), storage, session_factory, unconfigured.id) == ("", "")
+        assert await sync_down(_ws(tmp_path, "ws1"), storage, session_factory, unconfigured.id) == ("", "", "")
     assert any("AGENTS.md not found" in r.message and "not configured" in r.message for r in caplog.records)
 
     caplog.clear()
     configured = await _agent(session_factory, "# configured", storage)
     with caplog.at_level(logging.INFO, logger="server.agent.agents_md"):
-        text, _ = await sync_down(_ws(tmp_path, "ws2"), storage, session_factory, configured.id)
+        text, _, _ = await sync_down(_ws(tmp_path, "ws2"), storage, session_factory, configured.id)
     assert text == "# configured"
     assert not any("not found" in r.message for r in caplog.records)
 

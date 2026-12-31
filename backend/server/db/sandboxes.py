@@ -10,8 +10,12 @@ async def get_binding(session: AsyncSession, session_id: str) -> SandboxBinding 
     return await session.get(SandboxBinding, session_id)
 
 
-async def upsert_binding(session: AsyncSession, session_id: str, user_id: str, agent_id: str, provider_sandbox_id: str | None, host_path: str, workspace_path: str = "/workspace", status: str = "ready") -> SandboxBinding:
-    row = await get_binding(session, session_id)
+async def upsert_binding(
+    session: AsyncSession, session_id: str, user_id: str, agent_id: str, provider_sandbox_id: str | None,
+    host_path: str, workspace_path: str = "/workspace", status: str = "ready", *,
+    commit: bool = True, new_session: bool = False,
+) -> SandboxBinding:
+    row = None if new_session else await get_binding(session, session_id)
     if row is None:
         row = SandboxBinding(session_id=session_id, user_id=user_id, agent_id=agent_id, provider_sandbox_id=provider_sandbox_id, host_path=host_path, workspace_path=workspace_path, status=status)
         session.add(row)
@@ -21,8 +25,9 @@ async def upsert_binding(session: AsyncSession, session_id: str, user_id: str, a
             row.provider_sandbox_id = provider_sandbox_id
         row.host_path, row.workspace_path, row.status = host_path, workspace_path, status
         row.last_used_at = func.now()
-    await session.commit()
-    await session.refresh(row)
+    if commit:
+        await session.commit()
+        await session.refresh(row)
     return row
 
 
@@ -30,15 +35,19 @@ async def get_skill_state(session: AsyncSession, session_id: str) -> SessionSkil
     return await session.get(SessionSkillState, session_id)
 
 
-async def upsert_skill_state(session: AsyncSession, session_id: str, manifest: dict, manifest_hash: str) -> SessionSkillState:
-    row = await get_skill_state(session, session_id)
+async def upsert_skill_state(
+    session: AsyncSession, session_id: str, manifest: dict, manifest_hash: str, *,
+    commit: bool = True, new_session: bool = False,
+) -> SessionSkillState:
+    row = None if new_session else await get_skill_state(session, session_id)
     if row is None:
         row = SessionSkillState(session_id=session_id, manifest=manifest, manifest_hash=manifest_hash)
         session.add(row)
     else:
         row.manifest, row.manifest_hash, row.applied_at = manifest, manifest_hash, func.now()
-    await session.commit()
-    await session.refresh(row)
+    if commit:
+        await session.commit()
+        await session.refresh(row)
     return row
 
 

@@ -1,6 +1,10 @@
 """图片规范化、GIF 合成抽帧、AttachmentStore 缓存与 DB 附件归属/绑定测试。"""
 
+import asyncio
+import base64
 import io
+from unittest.mock import Mock
+
 import pytest
 from PIL import Image, ImageDraw
 
@@ -69,6 +73,8 @@ def test_normalize_static_images_and_downscale():
     assert norm.height == 640
     assert norm.byte_size == len(norm.data)
     assert len(norm.sha256) == 64
+    with Image.open(io.BytesIO(norm.data)) as output:
+        assert output.mode == "RGBA" and output.getpixel((0, 0)) == (255, 0, 0, 180)
 
     small_jpg = _make_image_bytes(size=(320, 240), fmt="JPEG", color=(40, 80, 120))
     norm_jpg = normalize_static_image(small_jpg)
@@ -139,6 +145,20 @@ def test_extract_gif_keyframes_dedups_and_supports_time_window():
     assert all("(t=2." in (f.label or "") or "(t=3." in (f.label or "") or "(t=4.0s)" in (f.label or "") for f in sub_frames)
 
 
+# 动图合成缓存仅容一帧时仍须保留全片时轴、原色和局部窗口,单帧上限不能因为保留首尾变成两张。
+def test_gif_bounded_composites_and_single_frame_limit(monkeypatch):
+    colors = [(20, 20, 20), (220, 220, 220), (60, 60, 60), (160, 160, 160)]
+    raw = _make_animated_gif([(c, 500, None) for c in colors])
+    monkeypatch.setattr("server.attachments.image_ops.MAX_DECODE_PIXELS", 120 * 80)
+    frames, meta = extract_gif_keyframes(raw, max_frames=4)
+    assert meta["duration_sec"] == 2.0
+    assert [Image.open(io.BytesIO(f.data)).getpixel((5, 5)) for f in frames] == colors
+    [frame], _ = extract_gif_keyframes(raw, max_frames=1, start_sec=0.5)
+    assert frame.label == "Frame 1/1 (t=0.5s)"
+    [last], _ = extract_gif_keyframes(raw, start_sec=5)
+    assert last.label == "Frame 1/1 (t=1.5s)"
+
+
 # AttachmentStore:不可变落 S3 + 有界 LRU 缓存命中减少重复拉取,GIF 投影绝不输出 data:image/gif
 async def test_attachment_store_lru_and_gif_wire_projection():
     storage = MemoryObjectStorage()
@@ -173,6 +193,33 @@ async def test_attachment_store_lru_and_gif_wire_projection():
     assert len(frames) == 2
     assert all(url.startswith("data:image/png;base64,") for url, _ in frames)
     assert all(label and label.startswith("Frame ") for _, label in frames)
+
+
+# 同一张不可变静图在并发/多轮投影中只取一次、编码一次,各自的标签不串;过大数据不驻留 wire 缓存。
+async def test_wire_projection_reuses_encoding_with_a_byte_budget(monkeypatch):
+    storage = MemoryObjectStorage()
+    store = AttachmentStore(storage, max_cache_bytes=1024)
+    key = storage.full_key("attachments/frame.png")
+    await storage.put(key, _make_image_bytes((16, 16)))
+    get = storage.get
+
+    async def slow_get(key):
+        await asyncio.sleep(0)
+        return await get(key)
+
+    monkeypatch.setattr(storage, "get", slow_get)
+    encode = Mock(wraps=base64.b64encode)
+    monkeypatch.setattr(base64, "b64encode", encode)
+    ref = {"storage_key": key, "media_type": "image/png"}
+    a, b = await asyncio.gather(*(store.get_wire_frames({**ref, "label": x}) for x in ["one", "two"]))
+    assert a[0][0] == b[0][0] and (a[0][1], b[0][1]) == ("one", "two")
+    assert (await store.get_wire_frames(ref))[0] == (a[0][0], None)
+    assert storage.get_count == encode.call_count == 1
+    large = storage.full_key("attachments/large.png")
+    await storage.put(large, _make_image_bytes((600, 600)))
+    for _ in range(2):
+        await store.get_wire_frames({**ref, "storage_key": large})
+    assert encode.call_count == 3
 
 
 # DB 附件归属与 CAS 绑定:草稿附件只能绑定一次,跨用户拒绝,纯图 user 消息可落库,删会话清 DB 不删 S3

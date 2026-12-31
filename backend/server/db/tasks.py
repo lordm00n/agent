@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.db.models import BackgroundTask, ChatSession, Message, Run
+from server.db.models import Agent, BackgroundTask, ChatSession, Message, Run
 from server.db.session_lock import SessionBusy, session_write
 
 
@@ -402,41 +402,63 @@ async def list_run_tasks_to_stop(session: AsyncSession, session_id: str, origin_
     return list(rows)
 
 
-async def list_undelivered_task_results(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
-    """忙时安全点专用:查本会话所有未投递且已 completed/failed 的后台任务(不含 cancelled/interrupted 静默终局)。"""
-    rows = await session.scalars(
-        select(BackgroundTask)
-        .where(
-            BackgroundTask.session_id == session_id,
-            BackgroundTask.status.in_(("completed", "failed")),
-            BackgroundTask.notice_delivered.is_(False),
-        )
-        .order_by(BackgroundTask.finished_at, BackgroundTask.id)
+def _undelivered(session_id: str):
+    return select(BackgroundTask).where(
+        BackgroundTask.session_id == session_id,
+        BackgroundTask.notice_delivered.is_(False),
     )
+
+
+def pending_results(session_id: str):
+    return _undelivered(session_id).where(BackgroundTask.status.in_(("completed", "failed")))
+
+
+async def list_undelivered_task_results(
+    session: AsyncSession, session_id: str, *, current: bool = False,
+) -> list[BackgroundTask]:
+    """忙时安全点专用:不含 cancelled/interrupted 静默终局。"""
+    stmt = pending_results(session_id).order_by(BackgroundTask.finished_at, BackgroundTask.id)
+    rows = await session.scalars(stmt.with_for_update().execution_options(populate_existing=True) if current else stmt)
     return list(rows)
 
 
-async def list_wakeup_eligible_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
-    """空闲唤醒专用:过滤 sub_agent 的静默终局(cancelled/interrupted)以及已被用户显式取消的父 Run 所派生的子结果。"""
-    undelivered = await list_undelivered_terminal_tasks(session, session_id)
-    if not undelivered:
-        return []
-    sub_origin_ids = {t.origin_run_id for t in undelivered if t.tool_name == "sub_agent"}
-    cancelled_runs: set[str] = set()
-    if sub_origin_ids:
-        rows = await session.scalars(
-            select(Run.id).where(Run.id.in_(sub_origin_ids), Run.status == "cancelled")
-        )
-        cancelled_runs = set(rows)
-    eligible: list[BackgroundTask] = []
-    for t in undelivered:
-        if t.tool_name == "sub_agent":
-            if t.status not in ("completed", "failed"):
-                continue
-            if t.origin_run_id in cancelled_runs:
-                continue
-        eligible.append(t)
-    return eligible
+def _wakeup_candidates(session_id: str):
+    # 普通工具的静默终局可随其他结果一起交付;子任务还要排除已取消的父 Run。
+    cancelled_parent = select(Run.id).where(
+        Run.id == BackgroundTask.origin_run_id, Run.status == "cancelled",
+    ).exists()
+    return _undelivered(session_id).where(
+        BackgroundTask.status != "running",
+        or_(
+            BackgroundTask.tool_name != "sub_agent",
+            and_(BackgroundTask.status.in_(("completed", "failed")), ~cancelled_parent),
+        ),
+    )
+
+
+def _has_wakeup(session_id: str):
+    return _wakeup_candidates(session_id).where(BackgroundTask.status.in_(("completed", "failed"))).exists()
+
+
+async def has_wakeup(session: AsyncSession, session_id: str) -> bool:
+    return bool(await session.scalar(select(_has_wakeup(session_id))))
+
+
+async def wakeup_context(session: AsyncSession, session_id: str):
+    """租约下预检只读启动信息,大字段 result 留到真正领取时再取。"""
+    running = select(Run.id).where(Run.session_id == session_id, Run.status == "running").exists()
+    result = await session.execute(
+        select(ChatSession, Agent.agents_md_hash).join(Agent, Agent.id == ChatSession.agent_id)
+        .where(ChatSession.id == session_id, ~running, _has_wakeup(session_id))
+    )
+    return result.one_or_none()
+
+
+async def list_wakeup_eligible_tasks(
+    session: AsyncSession, session_id: str, *, current: bool = False,
+) -> list[BackgroundTask]:
+    stmt = _wakeup_candidates(session_id).order_by(BackgroundTask.finished_at, BackgroundTask.id)
+    return list(await session.scalars(stmt.with_for_update() if current else stmt))
 
 
 async def list_sessions_with_pending_subagent_wakeups(session: AsyncSession, limit: int = 50) -> list[str]:
@@ -488,12 +510,7 @@ async def finish_task(
 
 async def list_undelivered_terminal_tasks(session: AsyncSession, session_id: str) -> list[BackgroundTask]:
     result = await session.execute(
-        select(BackgroundTask)
-        .where(
-            BackgroundTask.session_id == session_id,
-            BackgroundTask.status != "running",
-            BackgroundTask.notice_delivered.is_(False),
-        )
+        _undelivered(session_id).where(BackgroundTask.status != "running")
         .order_by(BackgroundTask.finished_at, BackgroundTask.id)
     )
     return list(result.scalars())

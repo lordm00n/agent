@@ -61,11 +61,11 @@ class RunStream:
             state.condition.notify_all()
 
     def subscribe(
-        self, run_id: str, after_seq: int, runs: dict[str, RunState],
+        self, run_id: str, after_seq: int, local: RunState | None,
     ) -> AsyncIterator[tuple[int, AgentEvent]]:
         if self._redis is not None:
             return self._read_stream(run_id, after_seq)
-        return self._read_local(run_id, after_seq, runs.get(run_id))
+        return self._read_local(run_id, after_seq, local)
 
     async def _read_local(
         self, run_id: str, after_seq: int, state: RunState | None,

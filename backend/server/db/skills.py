@@ -108,6 +108,21 @@ async def list_agent_skills(session: AsyncSession, agent_id: str, *, current=Fal
     return list(result.all())
 
 
+async def skill_summaries(session: AsyncSession, agent_ids: list[str]) -> dict[str, list[dict]]:
+    """批量读取编排目标的提示词字段,不加载每个版本的文件清单。"""
+    by_agent = {aid: [] for aid in agent_ids}
+    if agent_ids:
+        rows = await session.execute(
+            select(AgentSkill.agent_id, Skill.name, Skill.description)
+            .join(Skill, Skill.id == AgentSkill.skill_id)
+            .where(AgentSkill.agent_id.in_(agent_ids))
+            .order_by(AgentSkill.agent_id, AgentSkill.position)
+        )
+        for aid, name, description in rows:
+            by_agent[aid].append({"name": name, "description": description})
+    return by_agent
+
+
 async def list_bindings_for_skill(session: AsyncSession, skill_id: str):
     """返回 [(AgentSkill, SkillVersion)],供详情页看绑定 Agents。"""
     result = await session.execute(
