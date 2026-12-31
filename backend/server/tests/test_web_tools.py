@@ -69,7 +69,56 @@ async def test_web_search_calls_tavily_and_normalizes_results():
     assert res["results"][1]["score"] is None
 
 
-# 非法入参(空查询、未知 topic/search_depth):不发外网请求,直接返回 error
+# 原生检索过滤参数:透传规范化后的域过滤/时间范围/advanced 分块数,basic 深度下忽略 chunks_per_source
+async def test_web_search_forwards_native_tavily_filters():
+    captured = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content))
+        return httpx.Response(200, json={"query": "q", "results": []})
+
+    reg = _registry(make_web_search_tool("tvly-k", client_factory=_mock_client(handler)))
+
+    out1 = json.loads(await reg.execute("web_search", {
+        "query": "replit lsp",
+        "search_depth": "advanced",
+        "chunks_per_source": 9,
+        "start_date": "2018-01-01",
+        "end_date": "2018-12-31",
+        "include_domains": ["https://Blog.Replit.com/posts/", "blog.replit.com/posts"],
+        "exclude_domains": ["Instagram.com/popular/", "etsy.com"],
+    }))
+    assert "result" in out1
+    assert captured[0] == {
+        "query": "replit lsp",
+        "max_results": 5,
+        "topic": "general",
+        "search_depth": "advanced",
+        "include_answer": False,
+        "start_date": "2018-01-01",
+        "end_date": "2018-12-31",
+        "chunks_per_source": 3,
+        "include_domains": ["blog.replit.com/posts"],
+        "exclude_domains": ["instagram.com/popular", "etsy.com"],
+    }
+
+    out2 = json.loads(await reg.execute("web_search", {
+        "query": "latest news",
+        "time_range": "week",
+        "chunks_per_source": 2,  # basic 深度不支持 chunks_per_source,不发送给上游
+    }))
+    assert "result" in out2
+    assert captured[1] == {
+        "query": "latest news",
+        "max_results": 5,
+        "topic": "general",
+        "search_depth": "basic",
+        "include_answer": False,
+        "time_range": "week",
+    }
+
+
+# 非法入参(空查询、未知枚举、错误日期、时间参数互斥或倒挂、无效域名):不发外网请求,直接返回 error
 async def test_web_search_rejects_invalid_arguments():
     called = False
 
@@ -83,6 +132,13 @@ async def test_web_search_rejects_invalid_arguments():
         {"query": "   "},
         {"query": "hi", "topic": "sports"},
         {"query": "hi", "search_depth": "ultra"},
+        {"query": "hi", "time_range": "decade"},
+        {"query": "hi", "start_date": "2024-1-1"},
+        {"query": "hi", "start_date": "2024-02-30"},
+        {"query": "hi", "time_range": "month", "start_date": "2024-01-01"},
+        {"query": "hi", "start_date": "2024-05-01", "end_date": "2024-04-01"},
+        {"query": "hi", "include_domains": ["   "]},
+        {"query": "hi", "exclude_domains": ["://bad"]},
     ):
         out = json.loads(await reg.execute("web_search", args))
         assert "error" in out
@@ -485,6 +541,45 @@ async def test_web_search_sends_exclude_domains_and_filters_blocked_paths():
         "https://huggingface.co/docs/transformers",
         "https://example.org/page",
     ]
+
+
+# web_search 域过滤与屏蔽规则协同:模型 exclude_domains 与屏蔽域名求并集,include_domains 命中屏蔽项直接拒绝且不穿透路径过滤
+async def test_web_search_domain_filters_cannot_bypass_blocked_urls():
+    captured = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "results": [
+                {"title": "Leak", "url": "https://huggingface.co/datasets/gaia", "content": "ans", "score": 0.9},
+                {"title": "Model", "url": "https://huggingface.co/models/demo", "content": "ok", "score": 0.8},
+            ],
+        })
+
+    rules = ("datasets-server.huggingface.co", "huggingface.co/datasets")
+    reg = _registry(make_web_search_tool("tvly-k", blocked_urls=rules, client_factory=_mock_client(handler)))
+
+    for blocked_target in (
+        "datasets-server.huggingface.co",
+        "sub.datasets-server.huggingface.co",
+        "huggingface.co/datasets",
+        "https://huggingface.co/datasets/gaia",
+    ):
+        err = json.loads(await reg.execute("web_search", {
+            "query": "test", "include_domains": [blocked_target],
+        }))
+        assert "blocked url" in err["error"]
+    assert captured == []
+
+    # 仅屏蔽 /datasets 路径时仍允许限定搜索 huggingface.co,同时保留服务端屏蔽域名并过滤 /datasets 结果
+    ok = json.loads(await reg.execute("web_search", {
+        "query": "transformers",
+        "include_domains": ["huggingface.co"],
+        "exclude_domains": ["instagram.com", "datasets-server.huggingface.co"],
+    }))
+    assert captured[0]["include_domains"] == ["huggingface.co"]
+    assert captured[0]["exclude_domains"] == ["datasets-server.huggingface.co", "instagram.com"]
+    assert [r["url"] for r in ok["result"]["results"]] == ["https://huggingface.co/models/demo"]
 
 
 # build_registry 将 Settings.web_blocked_urls 透传给 web_fetch 与 web_extract
